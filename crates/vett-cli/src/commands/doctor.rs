@@ -179,7 +179,7 @@ async fn gather(ctx: &Ctx, interactive: bool) -> DoctorReport {
         None
     };
 
-    let mut issues = collect_issues(
+    let issues = collect_issues(
         &build,
         &install,
         repo_head.as_deref(),
@@ -191,7 +191,6 @@ async fn gather(ctx: &Ctx, interactive: bool) -> DoctorReport {
         gh_authenticated,
         interactive,
     );
-    issues.extend(package_issues(&ctx.paths.lua_dir()));
     let ok = !issues.iter().any(|i| i.severity == Severity::Error);
 
     DoctorReport {
@@ -209,75 +208,6 @@ async fn gather(ctx: &Ctx, interactive: bool) -> DoctorReport {
         fixes_applied: Vec::new(),
         fix_errors: Vec::new(),
     }
-}
-
-/// The user's package directory against this binary's first-party packages.
-fn package_issues(dir: &Path) -> Vec<DoctorIssue> {
-    let issue = |id: &str, severity, message: String, hint: &str| DoctorIssue {
-        id: id.to_owned(),
-        severity,
-        message,
-        fixable: false,
-        hint: Some(hint.to_owned()),
-    };
-    let st = match vett_packages::status(dir) {
-        Ok(st) => st,
-        Err(e) => {
-            return vec![issue(
-                "packages.unreadable",
-                Severity::Warning,
-                format!("cannot read packages: {e}"),
-                "check the directory's permissions",
-            )];
-        }
-    };
-    if !st.has_root {
-        return vec![issue(
-            "packages.no_root",
-            Severity::Warning,
-            format!(
-                "no packages: {} has no init.luau, so no tabs load",
-                dir.display()
-            ),
-            "run `vett lua sync`",
-        )];
-    }
-    let mut out = Vec::new();
-    let (kept, stale): (Vec<_>, Vec<_>) = st.pending.iter().partition(|a| {
-        matches!(
-            a,
-            vett_packages::Action::KeptEdit(_) | vett_packages::Action::KeptRemoved(_)
-        )
-    });
-    if !stale.is_empty() {
-        out.push(issue(
-            "packages.outdated",
-            Severity::Warning,
-            format!(
-                "{} first-party package file(s) differ from this vett's (last synced by {})",
-                stale.len(),
-                st.synced_version.as_deref().unwrap_or("nothing")
-            ),
-            "run `vett lua sync`",
-        ));
-    }
-    for k in kept {
-        out.push(issue(
-            "packages.edited",
-            Severity::Info,
-            k.to_string(),
-            "your edit is kept; `vett lua sync --force <package>` replaces it",
-        ));
-    }
-    for n in &st.not_listed {
-        out.push(issue(
-            "packages.not_listed",
-            Severity::Info,
-            format!("first-party package `{n}` is not in packages in init.luau"),
-            "add it to `packages` to load it, or to `exclude` to silence this",
-        ));
-    }
-    out
 }
 
 fn check_config(path: &Path) -> ConfigHealth {

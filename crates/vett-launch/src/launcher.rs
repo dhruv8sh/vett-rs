@@ -1,7 +1,7 @@
 //! Generic, plug-and-play interactive launcher trait and registry.
 //!
-//! Built-in launchers (`claude`, `codex`, `vscode-claude`, `vscode-codex`) and future
-//! Lua launchers implement [`Launcher`] and register in [`LauncherRegistry`].
+//! Built-in launchers (`claude`, `codex`, `vscode-claude`, `vscode-codex`)
+//! implement [`Launcher`] and register in [`LauncherRegistry`].
 
 use std::ffi::OsString;
 use std::os::unix::process::CommandExt;
@@ -48,7 +48,6 @@ impl PromptDelivery {
 #[serde(rename_all = "snake_case")]
 pub enum LauncherSource {
     Builtin,
-    Lua { layer: String, path: PathBuf },
 }
 
 /// What a launcher accepts and supports.
@@ -251,8 +250,7 @@ impl LaunchError {
     }
 }
 
-/// Plug-and-play launcher interface for terminal CLIs, IDE extensions, desktop apps, and
-/// future Lua launchers.
+/// Plug-and-play launcher interface for terminal CLIs, IDE extensions and desktop apps.
 pub trait Launcher: Send + Sync {
     fn id(&self) -> &str;
     fn description(&self) -> &str;

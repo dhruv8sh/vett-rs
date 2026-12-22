@@ -476,7 +476,7 @@ async fn identity_is_saved_to_config() {
     let (status, body) = call(&h.app, "POST", "/v1/setup/identity", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["login"], "octocat");
-    let saved = Config::load(&h.state.paths.config_file()).unwrap();
+    let saved = Config::load_user(&h.state.paths).unwrap();
     assert_eq!(saved.user.login.as_deref(), Some("octocat"));
 }
 
@@ -607,6 +607,7 @@ async fn run_serves_on_a_private_socket_and_refuses_a_second_instance() {
     std::fs::write(paths.socket(), "stale").unwrap();
 
     let first = tokio::spawn(vett_daemon::run(vett_daemon::RunOptions {
+        packages: std::sync::Arc::new(vett_daemon::packages::NoPackages),
         paths: paths.clone(),
     }));
     let socket = paths.socket();
@@ -628,6 +629,7 @@ async fn run_serves_on_a_private_socket_and_refuses_a_second_instance() {
     assert_eq!(run_mode, 0o700);
 
     let second = vett_daemon::run(vett_daemon::RunOptions {
+        packages: std::sync::Arc::new(vett_daemon::packages::NoPackages),
         paths: paths.clone(),
     })
     .await
@@ -744,6 +746,7 @@ async fn failed_start_leaves_no_socket_and_records_its_error() {
     std::fs::write(paths.config_file(), "[user]\nlogn = \"typo\"\n").unwrap();
 
     let err = vett_daemon::run(vett_daemon::RunOptions {
+        packages: std::sync::Arc::new(vett_daemon::packages::NoPackages),
         paths: paths.clone(),
     })
     .await
@@ -759,6 +762,7 @@ async fn failed_start_leaves_no_socket_and_records_its_error() {
     // Fixing the config lets the next start succeed, and it clears the recorded error.
     std::fs::remove_file(paths.config_file()).unwrap();
     let daemon = tokio::spawn(vett_daemon::run(vett_daemon::RunOptions {
+        packages: std::sync::Arc::new(vett_daemon::packages::NoPackages),
         paths: paths.clone(),
     }));
     let socket = paths.socket();
@@ -860,6 +864,7 @@ async fn refused_runtime_dir_gets_no_error_file_and_symlinks_are_not_followed() 
     std::os::unix::fs::symlink(&victim, &tmp).unwrap();
 
     let err = vett_daemon::run(vett_daemon::RunOptions {
+        packages: std::sync::Arc::new(vett_daemon::packages::NoPackages),
         paths: paths.clone(),
     })
     .await

@@ -1,62 +1,47 @@
-//! Package executables end to end in the daemon: the frontend routes, primitives under the
-//! approved capabilities, confirmation, events. The package is a shell script, so this
-//! also holds the protocol to what a program not built on the SDK would speak.
+//! The daemon's package side end to end: a package host behind
+//! [`vett_daemon::packages::PackageHost`], commands, hooks, REST, and the tab-model socket.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tower::ServiceExt;
+use vett_api::ScriptPackageDto;
 use vett_core::event::{EventKind, NewEvent};
 use vett_daemon::agent::FixedAgents;
 use vett_daemon::config::Config;
+use vett_daemon::packages::{HostContext, NoPackages, PackageHost, PackageRuntime, Packages};
 use vett_daemon::state::{AppState, Ports};
+use vett_engine::{CallOpts, Caller, Caps, Cx, ErrKind, PrimError, Source};
+use vett_model::{CodeFuture, TabCode, TabDecl};
 use vett_paths::Paths;
+use vett_protocol::{Diagnostic, ServerMsg, TabId};
+use vett_testkit::builders::repo_info;
 use vett_testkit::fakes::{
     FakeBaseAdvisor, FakeDraftWriter, FakeForge, FakeInhibitor, FakeLoad, FakeRemoteRunner,
     FakeReviewAgent, FakeRunner, FakeVcs, FixedClock, MemStore, SeqIds,
 };
 
-/// Answers `init`, `source` and events; a command or action runs the primitive its
-/// arguments name and passes the answer on.
-const SCRIPT: &str = r#"#!/bin/sh
-next=0
-respond() { printf '{"type":"response","id":%s,%s}\n' "$1" "$2"; }
-while IFS= read -r line; do
-  case $line in
-    '{"type":"request"'*) ;;
-    *) continue ;;
-  esac
-  id=${line#*\"id\":}; id=${id%%,*}
-  case $line in
-    *'"method":"init"'*)
-      respond "$id" '"ok":{"protocol":1,"tabs":{"sh":{"title":"Sh"}},"commands":[{"tab":"sh","name":"go","short":"go","help":"Go","keys":["g"]}],"events":["task.*"]}' ;;
-    *'"method":"source"'*) respond "$id" '"ok":[{"n":1}]' ;;
-    *'"method":"event"'*) printf '%s\n' "$line" >> events; respond "$id" '"ok":null' ;;
-    *'"method":"shutdown"'*) respond "$id" '"ok":null'; exit 0 ;;
-    *'"method":"command"'*|*'"method":"action"'*)
-      name=${line#*\"primitive\":\"}; name=${name%%\"*}
-      args=${line#*\"primitive_args\":}; args=${args%%,\"zz\":*}
-      next=$((next + 1))
-      printf '{"type":"request","id":%s,"parent":%s,"method":"primitive","params":{"name":"%s","args":%s}}\n' "$next" "$id" "$name" "$args"
-      IFS= read -r reply
-      respond "$id" "${reply#*\"id\":$next,}" | sed 's/}}$/}/' ;;
-  esac
-done
-"#;
-
 struct H {
     home: tempfile::TempDir,
+    host: Arc<FakeHost>,
+    project: tempfile::TempDir,
     state: AppState,
     app: Router,
+    vcs: Arc<FakeVcs>,
 }
 
 fn harness() -> H {
     let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    let vcs = Arc::new(FakeVcs::default());
     let store = Arc::new(MemStore::default());
     let ports = Ports {
         store: store.clone(),
@@ -71,7 +56,7 @@ fn harness() -> H {
         runner: Arc::new(FakeRunner::default()),
         load: Arc::new(FakeLoad::idle()),
         forge: Arc::new(FakeForge::with_user("octocat")),
-        vcs: Arc::new(FakeVcs::default()),
+        vcs: vcs.clone(),
         clock: Arc::new(FixedClock::default()),
         ids: Arc::new(SeqIds::default()),
         inhibitor: Arc::new(FakeInhibitor::default()),
@@ -85,159 +70,419 @@ fn harness() -> H {
         }),
         releases: Arc::new(vett_testkit::fakes::FakeReleases::default()),
     };
-    let paths = Paths::from_home(home.path());
-    let state = AppState::new(ports, paths, Config::default()).unwrap();
+    let state = AppState::new(ports, Paths::from_home(home.path()), Config::default()).unwrap();
     let app = vett_daemon::app(state.clone());
-    H { home, state, app }
+    H {
+        host: Arc::new(FakeHost::default()),
+        home,
+        project,
+        state,
+        app,
+        vcs,
+    }
+}
+
+async fn call(app: &Router, method: &str, uri: &str, body: Option<Value>) -> (StatusCode, Value) {
+    let req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("content-type", "application/json")
+        .body(Body::from(body.map(|b| b.to_string()).unwrap_or_default()))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let v = serde_json::from_slice(&bytes)
+        .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into()));
+    (status, v)
 }
 
 impl H {
-    fn paths(&self) -> Paths {
-        Paths::from_home(self.home.path())
+    fn root(&self) -> String {
+        std::fs::canonicalize(self.project.path())
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
     }
 
-    /// Installs and approves the script package with `permissions`.
-    fn install(&self, permissions: &str) {
-        let source = self.home.path().join("src");
-        std::fs::create_dir_all(&source).unwrap();
-        std::fs::write(source.join("run.sh"), SCRIPT).unwrap();
-        std::fs::write(
-            source.join("package.ron"),
-            format!(
-                "(name: \"sh\", version: \"1\", binary: \"run.sh\", permissions: {permissions})"
-            ),
+    async fn register(&self) {
+        let root = self.root();
+        self.vcs.add_repo(&root, repo_info(&root, Some("o/demo")));
+        let (s, b) = call(
+            &self.app,
+            "POST",
+            "/v1/projects",
+            Some(json!({ "path": root })),
         )
-        .unwrap();
-        vett_host::install::add(&self.paths(), &source, None, Vec::new(), false).unwrap();
-        let (_, caps, hash) = vett_host::install::pending_approval(&self.paths(), "sh").unwrap();
-        vett_host::install::approve(&self.paths(), "sh", &hash, caps).unwrap();
+        .await;
+        assert_eq!(s, StatusCode::OK, "{b}");
     }
 
-    async fn start(&self) {
-        let p = vett_daemon::packages::start(&self.state).await.unwrap();
-        p.host.settle(Duration::from_secs(20)).await;
-    }
-
-    async fn call(&self, method: &str, uri: &str, body: Value) -> (StatusCode, Value) {
-        let req = Request::builder()
-            .method(method)
-            .uri(uri)
-            .header("content-type", "application/json")
-            .body(Body::from(if body.is_null() {
-                String::new()
-            } else {
-                body.to_string()
-            }))
-            .unwrap();
-        let resp = self.app.clone().oneshot(req).await.unwrap();
-        let status = resp.status();
-        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-        let v = serde_json::from_slice(&bytes)
-            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into()));
-        (status, v)
-    }
-
-    async fn action(
-        &self,
-        primitive: &str,
-        args: Value,
-        dry_run: bool,
-        confirmed: bool,
-    ) -> (StatusCode, Value) {
-        let body = json!({
-            "tab": "sh",
-            "action": "run",
-            "args": { "primitive": primitive, "primitive_args": args, "zz": 0 },
-            "dry_run": dry_run,
-            "confirmed": confirmed,
-        });
-        self.call("POST", "/v1/packages/action", body).await
+    async fn start(&self) -> Arc<PackageRuntime> {
+        PackageRuntime::start(&self.state, self.host.clone()).await
     }
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn frontends_reach_packages_through_the_daemon() {
+/// A host with one package: a `note` command, a hook on `task.created`, and a `cargo` tab
+/// with one row. `installed` is what the next load finds.
+#[derive(Default)]
+struct FakeHost {
+    installed: AtomicBool,
+}
+
+#[async_trait]
+impl PackageHost for FakeHost {
+    async fn load(&self, context: HostContext) -> Arc<dyn Packages> {
+        if !self.installed.load(Ordering::SeqCst) {
+            return Arc::new(NoPackages);
+        }
+        Arc::new(Notes(context))
+    }
+}
+
+struct Notes(HostContext);
+
+impl Notes {
+    async fn write(&self, path: &str, text: Value, opts: CallOpts) -> Result<Value, PrimError> {
+        let cx = Cx::new(
+            self.0.services.clone(),
+            self.0.journal.clone(),
+            Caller::new("notes", Source::UserGlobal),
+            Caps::all(),
+        )
+        .with_initiator(opts.initiator)
+        .with_mode(opts.mode)
+        .with_trace(opts.trace.unwrap_or_else(|| self.0.journal.new_trace()));
+        let args = json!({ "path": path, "text": text, "create": true });
+        self.0.registry.call(cx, "fs.write", args).await
+    }
+}
+
+struct Manifests;
+
+impl TabCode for Manifests {
+    fn source(&self, _opts: CallOpts) -> CodeFuture<'_> {
+        Box::pin(async { Ok(json!([{ "id": "Cargo.toml" }])) })
+    }
+
+    fn action<'a>(&'a self, _name: &'a str, _input: Value, _opts: CallOpts) -> CodeFuture<'a> {
+        Box::pin(async { Ok(Value::Null) })
+    }
+}
+
+#[async_trait]
+impl Packages for Notes {
+    fn list(&self) -> Vec<ScriptPackageDto> {
+        vec![ScriptPackageDto {
+            name: "notes".into(),
+            version: "1.0.0".into(),
+            layer: "user".into(),
+            location: "notes".into(),
+            declared: Vec::new(),
+            granted: Vec::new(),
+            tabs: vec!["cargo".into()],
+            commands: vec!["note".into()],
+            views: Vec::new(),
+        }]
+    }
+
+    fn tabs(&self) -> Vec<TabDecl> {
+        vec![TabDecl {
+            name: "cargo".into(),
+            package: "notes".into(),
+            spec: json!({
+                "title": "Cargo",
+                "fields": [{ "key": "id", "kind": "text" }],
+                "columns": [{ "key": "id" }],
+                "refresh_on": ["project.*"],
+            }),
+            code: Arc::new(Manifests),
+        }]
+    }
+
+    fn tab_order(&self) -> Option<Vec<String>> {
+        None
+    }
+
+    fn diagnostics(&self) -> Vec<Diagnostic> {
+        Vec::new()
+    }
+
+    async fn run_command(
+        &self,
+        name: &str,
+        args: Value,
+        opts: CallOpts,
+    ) -> Result<Value, PrimError> {
+        if name != "note" {
+            return Err(PrimError::new(ErrKind::NotFound, "no such command"));
+        }
+        self.write("note.txt", args["text"].clone(), opts).await
+    }
+
+    async fn on_event(&self, kind: &str, _payload: Value) {
+        if kind == "task.created" {
+            let _ = self
+                .write("hooked.txt", json!(kind), CallOpts::default())
+                .await;
+        }
+    }
+}
+
+async fn eventually<F: Fn() -> bool>(what: &str, f: F) {
+    for _ in 0..200 {
+        if f() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("timed out waiting for {what}");
+}
+
+#[tokio::test]
+async fn no_packages_means_no_tabs_and_no_commands() {
     let h = harness();
-    h.install("[\"store_read\", \"forge_write\"]");
-    h.start().await;
+    let rt = PackageRuntime::start(&h.state, Arc::new(NoPackages)).await;
+    assert_eq!(rt.loaded().models.catalogue().tabs, []);
+    assert_eq!(rt.diagnostics(), []);
+    let (s, b) = call(&h.app, "GET", "/v1/scripts", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(b["packages"], json!([]));
+    let (s, b) = call(
+        &h.app,
+        "POST",
+        "/v1/scripts/run",
+        Some(json!({"command": "note"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+}
 
-    let (s, b) = h.call("GET", "/v1/packages", Value::Null).await;
+#[tokio::test]
+async fn commands_preview_then_run_and_are_journaled() {
+    let h = harness();
+    h.register().await;
+    h.host.installed.store(true, Ordering::SeqCst);
+    let _rt = h.start().await;
+    let note = h.project.path().join("note.txt");
+    let (s, b) = call(
+        &h.app,
+        "POST",
+        "/v1/scripts/run",
+        Some(json!({"command": "note", "args": {"text": "hi"}, "dry_run": true})),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    let p = &b["packages"][0];
-    assert_eq!(p["state"], "running", "{b}");
-    assert_eq!(p["tabs"]["sh"]["title"], "Sh");
-    assert_eq!(p["commands"][0]["keys"], json!(["g"]));
-
-    let (s, b) = h
-        .call("POST", "/v1/packages/source", json!({ "tab": "sh" }))
-        .await;
-    assert_eq!((s, &b), (StatusCode::OK, &json!([{ "n": 1 }])));
-
-    // A granted primitive runs.
-    let (s, b) = h.action("project.list", json!({}), false, false).await;
+    assert_eq!(b["outcome"], "preview");
+    assert_eq!(b["effects"][0]["primitive"], "fs.write");
+    assert!(!note.exists(), "a preview wrote the file");
+    // A write is not destructive: it runs at once.
+    let (s, b) = call(
+        &h.app,
+        "POST",
+        "/v1/scripts/run",
+        Some(json!({"command": "note", "args": {"text": "hi"}})),
+    )
+    .await;
     assert_eq!(s, StatusCode::OK, "{b}");
     assert_eq!(b["outcome"], "done");
-    assert_eq!(b["result"], json!([]));
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "hi");
+    let (_, j) = call(&h.app, "GET", "/v1/journal", None).await;
+    let modes: Vec<&str> = j
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|e| e["primitive"] == "fs.write")
+        .map(|e| e["mode"].as_str().unwrap())
+        .collect();
+    assert!(modes.contains(&"dry_run") && modes.contains(&"live"), "{j}");
+    let (s, b) = call(
+        &h.app,
+        "POST",
+        "/v1/scripts/run",
+        Some(json!({"command": "nope"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::NOT_FOUND, "{b}");
+}
 
-    // One whose capability was not approved is refused.
-    let (s, b) = h
-        .action(
-            "notify.send",
-            json!({ "title": "t", "body": "b" }),
-            false,
-            false,
-        )
-        .await;
-    assert_eq!(
-        (s, &b["error"]["code"]),
-        (StatusCode::CONFLICT, &json!("refused")),
-        "{b}"
-    );
-    assert!(
-        b["error"]["message"].as_str().unwrap().contains("ui"),
-        "{b}"
-    );
-
-    // A destructive one asks first, previews on a dry run, and runs once confirmed.
-    let comment = json!({ "repo": "o/demo", "number": 1, "body": "hi" });
-    let (s, b) = h
-        .action("forge.comment", comment.clone(), false, false)
-        .await;
-    assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(b["outcome"], "needs_confirmation", "{b}");
-    assert_eq!(b["effects"][0]["primitive"], "forge.comment");
-    assert_eq!(b["effects"][0]["preview"]["would_call"], "forge.comment");
-    let (s, b) = h
-        .action("forge.comment", comment.clone(), true, false)
-        .await;
-    assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(b["outcome"], "done", "{b}");
-    assert_eq!(b["result"]["dry_run"], true);
-    let (_, b) = h.action("forge.comment", comment, false, true).await;
-    assert_ne!(b["outcome"], "needs_confirmation", "{b}");
-
-    let (s, b) = h.call("GET", "/v1/ui", Value::Null).await;
-    assert_eq!(s, StatusCode::OK, "{b}");
-    assert_eq!(b["global"]["help"], json!(["?"]));
-
-    // Events reach subscribers.
+#[tokio::test]
+async fn daemon_events_run_hooks() {
+    let h = harness();
+    h.register().await;
+    h.host.installed.store(true, Ordering::SeqCst);
+    let _rt = h.start().await;
     h.state
         .events
         .emit(NewEvent {
             kind: EventKind::TaskCreated,
             project: None,
-            payload: json!({ "slug": "x" }),
+            payload: json!({}),
         })
         .await
         .unwrap();
-    let log = h.paths().packages_dir().join("sh/events");
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while !std::fs::read_to_string(&log).is_ok_and(|s| s.contains("task.created")) {
-        assert!(Instant::now() < deadline, "no event");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
+    let f = h.project.path().join("hooked.txt");
+    eventually("the hook to write", || f.exists()).await;
+    assert_eq!(std::fs::read_to_string(f).unwrap(), "task.created");
+}
 
-    let (s, b) = h.call("POST", "/v1/packages/reload", Value::Null).await;
+#[tokio::test]
+async fn reload_picks_up_new_packages() {
+    let h = harness();
+    let rt = h.start().await;
+    let before = rt.loaded().generation;
+    h.host.installed.store(true, Ordering::SeqCst);
+    let (s, b) = call(&h.app, "POST", "/v1/scripts/reload", None).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    h.state.packages.get().unwrap().host.shutdown().await;
+    assert_eq!(b["generation"], before + 1);
+    assert_eq!(b["packages"][0]["name"], "notes");
+    assert_ne!(rt.loaded().models.catalogue().tabs, []);
+}
+
+async fn line(r: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> ServerMsg {
+    let mut s = String::new();
+    tokio::time::timeout(Duration::from_secs(5), r.read_line(&mut s))
+        .await
+        .unwrap()
+        .unwrap();
+    serde_json::from_str(&s).unwrap_or_else(|e| panic!("{e}: {s}"))
+}
+
+#[tokio::test]
+async fn model_socket_speaks_the_protocol() {
+    let h = harness();
+    h.host.installed.store(true, Ordering::SeqCst);
+    let sc = h.start().await;
+    let sock = h.home.path().join("m.sock");
+    let l = vett_daemon::models_server::bind(&sock).unwrap();
+    tokio::spawn(vett_daemon::models_server::serve(
+        l,
+        sc,
+        h.state.shutdown.subscribe(),
+    ));
+    let s = tokio::net::UnixStream::connect(&sock).await.unwrap();
+    let (rd, mut wr) = s.into_split();
+    let mut rd = BufReader::new(rd);
+    // Before hello.
+    wr.write_all(b"{\"type\":\"ping\",\"nonce\":1}\n")
+        .await
+        .unwrap();
+    assert!(
+        matches!(line(&mut rd).await, ServerMsg::Error(e) if e.code == vett_protocol::ErrorCode::HandshakeRequired)
+    );
+    wr.write_all(
+        b"{\"type\":\"hello\",\"version\":1,\"client\":{\"surface\":\"tui\",\"version\":\"t\"}}\n",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(line(&mut rd).await, ServerMsg::Welcome(_)));
+    assert!(
+        matches!(line(&mut rd).await, ServerMsg::Catalogue(c) if c.tabs.iter().any(|t| t.id.0 == "cargo"))
+    );
+    assert!(matches!(line(&mut rd).await, ServerMsg::Diagnostics { .. }));
+    wr.write_all(b"not json\n").await.unwrap();
+    assert!(
+        matches!(line(&mut rd).await, ServerMsg::Error(e) if e.code == vett_protocol::ErrorCode::BadRequest)
+    );
+    wr.write_all(b"{\"type\":\"subscribe\",\"tab\":\"carg\"}\n")
+        .await
+        .unwrap();
+    assert!(
+        matches!(line(&mut rd).await, ServerMsg::Error(e) if e.message.contains("did you mean `cargo`"))
+    );
+    wr.write_all(b"{\"type\":\"subscribe\",\"tab\":\"cargo\"}\n")
+        .await
+        .unwrap();
+    assert!(matches!(line(&mut rd).await, ServerMsg::Snapshot(s) if s.tab.0 == "cargo"));
+    wr.write_all(b"{\"type\":\"ping\",\"nonce\":7}\n")
+        .await
+        .unwrap();
+    // Deltas from the initial refresh may come first.
+    loop {
+        match line(&mut rd).await {
+            ServerMsg::Pong { nonce } => {
+                assert_eq!(nonce, 7);
+                break;
+            }
+            ServerMsg::Delta(_) | ServerMsg::Event { .. } => {}
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_client_library_talks_to_the_server() {
+    let h = harness();
+    h.host.installed.store(true, Ordering::SeqCst);
+    h.register().await;
+    let sc = h.start().await;
+    let sock = h.home.path().join("c.sock");
+    let l = vett_daemon::models_server::bind(&sock).unwrap();
+    tokio::spawn(vett_daemon::models_server::serve(
+        l,
+        sc,
+        h.state.shutdown.subscribe(),
+    ));
+    let mut s = vett_client::models::connect(
+        &sock,
+        vett_protocol::ClientInfo {
+            surface: vett_protocol::Surface::Gui,
+            version: "t".into(),
+        },
+    )
+    .await
+    .unwrap();
+    assert!(s.catalogue.tabs.iter().any(|t| t.id.0 == "cargo"));
+    s.sender.subscribe(TabId("cargo".into())).await.unwrap();
+    // The snapshot, then deltas until the manifest shows (the first refresh is async).
+    let mut snap = None;
+    while snap
+        .as_ref()
+        .is_none_or(|s: &vett_protocol::ModelSnapshot| s.rows.is_empty())
+    {
+        match tokio::time::timeout(Duration::from_secs(5), s.messages.recv())
+            .await
+            .unwrap()
+            .unwrap()
+        {
+            ServerMsg::Snapshot(x) => snap = Some(x),
+            ServerMsg::Delta(d) => snap.as_mut().unwrap().apply(&d).unwrap(),
+            _ => {}
+        }
+    }
+    assert_eq!(snap.unwrap().rows.len(), 1);
+}
+
+/// Tabs nobody watches are not refreshed (their sources may call GitHub); subscribing
+/// refreshes them.
+#[tokio::test]
+async fn only_watched_tabs_refresh() {
+    let h = harness();
+    h.host.installed.store(true, Ordering::SeqCst);
+    h.register().await;
+    let sc = h.start().await;
+    let cargo = TabId("cargo".into());
+    sc.schedule(cargo.clone());
+    h.state
+        .events
+        .emit(NewEvent {
+            kind: EventKind::ProjectRemoved,
+            project: None,
+            payload: json!({}),
+        })
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let models = sc.loaded().models.clone();
+    assert_eq!(
+        models.snapshot(&cargo).unwrap().rev,
+        0,
+        "an unwatched tab refreshed"
+    );
+    let (_snap, _rx) = models.subscribe(&cargo).unwrap();
+    sc.schedule(cargo.clone());
+    eventually("the watched tab to refresh", || {
+        models.snapshot(&cargo).unwrap().rev > 0
+    })
+    .await;
 }

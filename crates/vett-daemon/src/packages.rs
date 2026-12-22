@@ -1,149 +1,365 @@
-//! Package executables: the host that runs them, wired to the daemon's primitives, event
-//! bus and frontends. See `docs/packages.md`.
+//! What installed packages add to the daemon, and what drives their tab models.
+//!
+//! - A [`PackageHost`] is where packages come from. It names the method plugins to start
+//!   (their methods become `plugin.*` primitives), then loads one generation of
+//!   [`Packages`]: tabs, commands, event hooks.
+//! - Daemon events run the packages' hooks and refresh the tabs that listen for them;
+//!   bursts are coalesced. `refresh_every` timers refresh the rest.
+//! - Registering or removing a project, or `POST /v1/scripts/reload`, loads everything
+//!   again: the new packages and models replace the old ones in one step, and model
+//!   clients are told.
 
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
 
+use async_trait::async_trait;
 use serde_json::Value;
-use tokio::sync::broadcast;
-use vett_api::PackageNotice;
-use vett_engine::{Caller as EngineCaller, Cx, Mode, Registry, Services, Source};
-use vett_host::{Backend, Caller, Context, Error, Host, Options, ProjectRef};
+use tokio::sync::{broadcast, watch};
+use tokio::task::JoinHandle;
+use vett_api::ScriptPackageDto;
+use vett_engine::{CallOpts, ErrKind, Journal, PrimError, Registry, Services};
+use vett_model::{Models, TabDecl};
+use vett_plugin::PluginSpec;
+use vett_protocol::{Diagnostic, ServerMsg, TabId};
 
 use crate::state::{AppState, WeakState};
 
-/// Notices a slow frontend may fall behind by.
-const NOTICE_BACKLOG: usize = 256;
+/// How long a refresh waits for more triggers of the same tab before running.
+pub const COALESCE: Duration = Duration::from_millis(200);
+/// Journal entries kept (mutating calls and previews).
+pub const JOURNAL_CAP: usize = 10_000;
 
-/// The running packages.
-pub struct Packages {
-    pub host: Host,
-    notices: broadcast::Sender<PackageNotice>,
+/// What a [`PackageHost`] loads packages against.
+pub struct HostContext {
+    /// Every primitive, plugin methods included.
+    pub registry: Registry,
+    /// The services primitives run over.
+    pub services: Arc<Services>,
+    /// Where mutating calls and previews are recorded.
+    pub journal: Arc<Journal>,
 }
 
-impl Packages {
-    /// What frontends should hear about.
-    pub fn notices(&self) -> broadcast::Receiver<PackageNotice> {
-        self.notices.subscribe()
+/// Where packages come from.
+#[async_trait]
+pub trait PackageHost: Send + Sync {
+    /// The method plugins the installed packages declare, started before [`Self::load`].
+    async fn plugins(&self) -> Vec<PluginSpec> {
+        Vec::new()
+    }
+
+    /// Loads the installed packages: one generation.
+    async fn load(&self, context: HostContext) -> Arc<dyn Packages>;
+
+    /// Called once, after the first generation loaded: a host that notices changes by
+    /// itself asks `runtime` to reload from here.
+    fn attach(self: Arc<Self>, _state: &AppState, _runtime: &Arc<PackageRuntime>) {}
+
+    /// Stops whatever the host runs (daemon shutdown).
+    async fn stop(&self) {}
+}
+
+/// One loaded generation of packages. Problems loading them are diagnostics, not errors:
+/// one broken package never stops the others.
+#[async_trait]
+pub trait Packages: Send + Sync {
+    /// What loaded.
+    fn list(&self) -> Vec<ScriptPackageDto>;
+
+    /// The tabs the packages declare.
+    fn tabs(&self) -> Vec<TabDecl>;
+
+    /// The person's choice and order of tabs; `None` shows them all.
+    fn tab_order(&self) -> Option<Vec<String>>;
+
+    /// Problems found loading or running packages.
+    fn diagnostics(&self) -> Vec<Diagnostic>;
+
+    /// Runs the command `name` under `opts`, which its primitive calls must honor.
+    async fn run_command(
+        &self,
+        name: &str,
+        args: Value,
+        opts: CallOpts,
+    ) -> Result<Value, PrimError>;
+
+    /// Runs the hooks listening for the daemon event `kind`.
+    async fn on_event(&self, kind: &str, payload: Value);
+}
+
+/// The host of a daemon with no packages installed: no tabs, commands or hooks.
+pub struct NoPackages;
+
+#[async_trait]
+impl PackageHost for NoPackages {
+    async fn load(&self, _context: HostContext) -> Arc<dyn Packages> {
+        Arc::new(NoPackages)
     }
 }
 
-struct Daemon {
-    state: WeakState,
-    registry: Registry,
-    notices: broadcast::Sender<PackageNotice>,
-}
+#[async_trait]
+impl Packages for NoPackages {
+    fn list(&self) -> Vec<ScriptPackageDto> {
+        Vec::new()
+    }
 
-fn code<T: serde::Serialize>(kind: T) -> String {
-    serde_json::to_value(kind)
-        .ok()
-        .and_then(|v| v.as_str().map(str::to_owned))
-        .unwrap_or_else(|| "failed".into())
-}
+    fn tabs(&self) -> Vec<TabDecl> {
+        Vec::new()
+    }
 
-#[async_trait::async_trait]
-impl Backend for Daemon {
-    async fn primitive(
+    fn tab_order(&self) -> Option<Vec<String>> {
+        None
+    }
+
+    fn diagnostics(&self) -> Vec<Diagnostic> {
+        Vec::new()
+    }
+
+    async fn run_command(
         &self,
-        caller: &Caller,
-        context: &Context,
         name: &str,
-        args: Value,
-    ) -> Result<Value, Error> {
-        let Some(state) = self.state.upgrade() else {
-            return Err(Error::new("unavailable", "the daemon is stopping"));
+        _args: Value,
+        _opts: CallOpts,
+    ) -> Result<Value, PrimError> {
+        Err(PrimError::new(
+            ErrKind::NotFound,
+            format!("no command `{name}`: no packages are installed"),
+        ))
+    }
+
+    async fn on_event(&self, _kind: &str, _payload: Value) {}
+}
+
+/// One generation of the packages and their models.
+pub struct Loaded {
+    pub packages: Arc<dyn Packages>,
+    pub models: Arc<Models>,
+    pub generation: u64,
+}
+
+pub struct PackageRuntime {
+    state: WeakState,
+    pub journal: Arc<Journal>,
+    host: Arc<dyn PackageHost>,
+    plugins: vett_plugin::PluginHost,
+    loaded: RwLock<Arc<Loaded>>,
+    reload_lock: tokio::sync::Mutex<()>,
+    /// Bumped on every reload; model sessions resend the catalogue and resubscribe.
+    generation: watch::Sender<u64>,
+    /// Daemon and plugin events for model clients.
+    events: broadcast::Sender<ServerMsg>,
+    /// Tabs with a refresh scheduled.
+    scheduled: Mutex<HashSet<(u64, TabId)>>,
+    /// The current generation's `refresh_every` timers.
+    timers: Mutex<Vec<JoinHandle<()>>>,
+}
+
+fn read<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl PackageRuntime {
+    /// Loads everything, installs itself in the state, and starts the event bridge.
+    pub async fn start(state: &AppState, host: Arc<dyn PackageHost>) -> Arc<PackageRuntime> {
+        let (generation, _) = watch::channel(0);
+        let (events, _) = broadcast::channel(256);
+        let journal = Arc::new(Journal::new(JOURNAL_CAP));
+        let plugins = vett_plugin::PluginHost::new(env!("CARGO_PKG_VERSION"));
+        let first = Self::build(state, host.as_ref(), &journal, &plugins, 1).await;
+        let s = Arc::new(PackageRuntime {
+            state: state.downgrade(),
+            journal,
+            host,
+            plugins,
+            loaded: RwLock::new(Arc::new(first)),
+            reload_lock: tokio::sync::Mutex::new(()),
+            generation,
+            events,
+            scheduled: Mutex::new(HashSet::new()),
+            timers: Mutex::new(Vec::new()),
+        });
+        if state.packages.set(s.clone()).is_err() {
+            tracing::error!("the package runtime started twice");
+        }
+        s.arm_timers();
+        s.host.clone().attach(state, &s);
+        tokio::spawn(s.clone().bridge_events(state.bus.subscribe()));
+        tokio::spawn(s.clone().bridge_plugins());
+        s
+    }
+
+    async fn build(
+        state: &AppState,
+        host: &dyn PackageHost,
+        journal: &Arc<Journal>,
+        plugins: &vett_plugin::PluginHost,
+        generation: u64,
+    ) -> Loaded {
+        let base = crate::prims::registry().expect("daemon primitives are sound (tested)");
+        let methods = Self::start_plugins(plugins, host.plugins().await).await;
+        let registry = match base.with_dynamic(methods) {
+            Ok(registry) => registry,
+            Err(e) => {
+                tracing::error!(error = %e, "plugin methods clash with primitives");
+                base
+            }
         };
         let services = Services::new()
             .with(Arc::new(state.downgrade()))
             .with(Arc::new(crate::prims::local::Notifier(
                 state.notifier.clone(),
             )));
-        // The person approved this exact binary, which runs as them anyway: the grant is
-        // what they approved, with no narrower ceiling.
-        let cx = Cx::new(
-            Arc::new(services),
-            state.journal.clone(),
-            EngineCaller::new(caller.package.as_str(), Source::UserGlobal),
-            caller.caps,
-        )
-        .with_initiator(context.initiator())
-        .with_mode(if context.dry_run() {
-            Mode::DryRun
-        } else {
-            Mode::Live
-        })
-        .with_trace(context.trace())
-        .with_depth(context.depth())
-        .map_err(|e| Error::new(code(e.kind), e.message.to_string()))?;
-        // A primitive without arguments wants `null`; packages may well send `{}`, and the
-        // other way round. Decoding fails before anything runs, so trying again is safe.
-        let other = match &args {
-            Value::Null => Some((Value::Object(serde_json::Map::new()), "invalid type: null")),
-            Value::Object(o) if o.is_empty() => Some((Value::Null, "expected unit")),
-            _ => None,
-        };
-        let mut result = self.registry.call(cx.clone(), name, args).await;
-        if let (Err(e), Some((args, reason))) = (&result, other)
-            && e.message.contains(reason)
-        {
-            result = self.registry.call(cx, name, args).await;
-        }
-        result.map_err(|e| Error::new(code(e.kind), e.message.to_string()))
-    }
-
-    fn notice(&self, notice: PackageNotice) {
-        // An error only means no frontend is listening.
-        let _ = self.notices.send(notice);
-    }
-}
-
-async fn projects(state: &AppState) -> Vec<ProjectRef> {
-    match state.projects.list().await {
-        Ok(projects) => projects
-            .into_iter()
-            .map(|p| ProjectRef {
-                id: p.id.to_string(),
-                name: p.name,
-                root: p.root,
-                repo: p.repo.map(|r| r.to_string()),
+        let packages = host
+            .load(HostContext {
+                registry,
+                services: Arc::new(services),
+                journal: journal.clone(),
             })
-            .collect(),
-        Err(e) => {
-            tracing::warn!(%e, "cannot list projects for package events");
-            Vec::new()
+            .await;
+        let models = Models::load(
+            packages.tabs(),
+            packages.tab_order().as_deref(),
+            journal.clone(),
+            state.clock.now(),
+        );
+        Loaded {
+            packages,
+            models: Arc::new(models),
+            generation,
         }
     }
-}
 
-/// Delivers daemon events to the packages that subscribe to them.
-async fn bridge_events(
-    state: WeakState,
-    host: Host,
-    mut events: broadcast::Receiver<vett_core::event::Event>,
-) {
-    loop {
-        let e = match events.recv().await {
-            Ok(e) => e,
-            Err(broadcast::error::RecvError::Lagged(missed)) => {
-                tracing::warn!(missed, "package events lagged");
-                continue;
+    async fn start_plugins(
+        plugins: &vett_plugin::PluginHost,
+        specs: Vec<PluginSpec>,
+    ) -> Vec<vett_engine::DynPrimitive> {
+        plugins.stop_all().await;
+        let mut out = Vec::new();
+        for spec in specs {
+            let name = spec.name.clone();
+            match plugins.start(spec).await {
+                Ok(methods) => out.extend(methods),
+                Err(e) => tracing::warn!(plugin = %name, error = %e, "plugin failed to start"),
             }
-            Err(broadcast::error::RecvError::Closed) => return,
+        }
+        out
+    }
+
+    /// The current packages and models.
+    pub fn loaded(&self) -> Arc<Loaded> {
+        read(&self.loaded).clone()
+    }
+
+    pub fn generation(&self) -> watch::Receiver<u64> {
+        self.generation.subscribe()
+    }
+
+    pub fn events(&self) -> broadcast::Receiver<ServerMsg> {
+        self.events.subscribe()
+    }
+
+    /// Package and model problems, for clients.
+    pub fn diagnostics(&self) -> Vec<Diagnostic> {
+        let l = self.loaded();
+        let mut d = l.packages.diagnostics();
+        d.extend(l.models.diagnostics().iter().cloned());
+        d
+    }
+
+    /// Builds a new generation and swaps it in. Concurrent reloads run one after another.
+    pub async fn reload(self: &Arc<Self>) {
+        let _one = self.reload_lock.lock().await;
+        let Some(state) = self.state.upgrade() else {
+            return;
         };
-        let Some(state) = state.upgrade() else { return };
-        let project = match &e.project {
-            Some(id) => {
-                let id = id.to_string();
-                let found = projects(&state).await.into_iter().find(|p| p.id == id);
-                // A removed project still scopes: only unscoped packages hear of it.
-                Some(found.unwrap_or(ProjectRef {
-                    name: id.clone(),
-                    id,
-                    root: std::path::PathBuf::new(),
-                    repo: None,
-                }))
+        let generation = self.loaded().generation + 1;
+        let next = Self::build(
+            &state,
+            self.host.as_ref(),
+            &self.journal,
+            &self.plugins,
+            generation,
+        )
+        .await;
+        *self
+            .loaded
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Arc::new(next);
+        self.arm_timers();
+        // Sessions resubscribe on the new generation, which refreshes what they watch.
+        self.generation.send_replace(generation);
+        tracing::info!(generation, "packages reloaded");
+    }
+
+    fn arm_timers(self: &Arc<Self>) {
+        let l = self.loaded();
+        let mut timers = Vec::new();
+        for (tab, every) in l.models.timers() {
+            let me = Arc::downgrade(self);
+            timers.push(tokio::spawn(async move {
+                let mut tick = tokio::time::interval(every);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    let Some(me) = me.upgrade() else { return };
+                    me.schedule(tab.clone());
+                }
+            }));
+        }
+        for old in std::mem::replace(&mut *lock(&self.timers), timers) {
+            old.abort();
+        }
+    }
+
+    /// Refreshes every watched tab.
+    fn refresh_all(self: &Arc<Self>) {
+        for t in self.loaded().models.catalogue().tabs {
+            self.schedule(t.id);
+        }
+    }
+
+    /// Refreshes `tab` soon if anyone watches it; triggers within [`COALESCE`] of each
+    /// other run it once. A tab nobody subscribes to is left alone: subscribing refreshes it.
+    pub fn schedule(self: &Arc<Self>, tab: TabId) {
+        let l = self.loaded();
+        if !l.models.is_watched(&tab) {
+            return;
+        }
+        if !lock(&self.scheduled).insert((l.generation, tab.clone())) {
+            return;
+        }
+        let me = self.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(COALESCE).await;
+            lock(&me.scheduled).remove(&(l.generation, tab.clone()));
+            if let Err(e) = l.models.refresh(&tab).await {
+                tracing::warn!(%tab, error = %e.message, "tab refresh failed");
             }
-            None => None,
-        };
+        });
+    }
+
+    async fn bridge_events(self: Arc<Self>, mut rx: broadcast::Receiver<vett_core::event::Event>) {
+        loop {
+            match rx.recv().await {
+                Ok(e) => self.on_event(&e),
+                Err(broadcast::error::RecvError::Lagged(n)) => {
+                    tracing::warn!(
+                        missed = n,
+                        "package event bridge lagged; refreshing every tab"
+                    );
+                    self.refresh_all();
+                }
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
+    }
+
+    fn on_event(self: &Arc<Self>, e: &vett_core::event::Event) {
         let kind = e.kind.as_str();
         let payload = serde_json::json!({
             "seq": e.seq,
@@ -152,24 +368,48 @@ async fn bridge_events(
             "project": e.project.as_ref().map(ToString::to_string),
             "payload": e.payload,
         });
-        host.emit(kind, &payload, project.as_ref());
+        let _ = self.events.send(ServerMsg::Event {
+            kind: kind.to_owned(),
+            payload: payload.clone(),
+        });
+        if matches!(kind, "project.registered" | "project.removed") {
+            let me = self.clone();
+            tokio::spawn(async move { me.reload().await });
+            return;
+        }
+        let l = self.loaded();
+        for tab in l.models.tabs_for_event(kind) {
+            self.schedule(tab);
+        }
+        // Hooks run apart from the bus so a slow hook never delays events.
+        let packages = l.packages.clone();
+        let kind = kind.to_owned();
+        tokio::spawn(async move { packages.on_event(&kind, payload).await });
     }
-}
 
-/// Starts the packages of `vett.ron` and installs them in the state.
-pub async fn start(state: &AppState) -> anyhow::Result<Arc<Packages>> {
-    let (notices, _) = broadcast::channel(NOTICE_BACKLOG);
-    let backend = Arc::new(Daemon {
-        state: state.downgrade(),
-        registry: crate::prims::registry()?,
-        notices: notices.clone(),
-    });
-    let events = state.bus.subscribe();
-    let host = Host::start(Options::new(state.paths.clone()), backend).await;
-    tokio::spawn(bridge_events(state.downgrade(), host.clone(), events));
-    let packages = Arc::new(Packages { host, notices });
-    if state.packages.set(packages.clone()).is_err() {
-        anyhow::bail!("packages started twice");
+    async fn bridge_plugins(self: Arc<Self>) {
+        let mut rx = self.plugins.subscribe();
+        loop {
+            match rx.recv().await {
+                Ok(ev) => {
+                    let payload = serde_json::to_value(&ev.kind).unwrap_or_default();
+                    let _ = self.events.send(ServerMsg::Event {
+                        kind: format!("plugin.{}", ev.plugin),
+                        payload,
+                    });
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => {}
+                Err(broadcast::error::RecvError::Closed) => return,
+            }
+        }
     }
-    Ok(packages)
+
+    /// Stops the packages and plugins (daemon shutdown).
+    pub async fn stop(&self) {
+        for t in lock(&self.timers).drain(..) {
+            t.abort();
+        }
+        self.host.stop().await;
+        self.plugins.stop_all().await;
+    }
 }

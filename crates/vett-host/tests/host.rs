@@ -103,8 +103,8 @@ impl H {
     }
 
     fn approve(&self, name: &str) {
-        let (_, caps, hash) = install::pending_approval(&self.paths, name).unwrap();
-        install::approve(&self.paths, name, &hash, caps).unwrap();
+        let (_, grant, hash) = install::pending_approval(&self.paths, name).unwrap();
+        install::approve(&self.paths, name, &hash, &grant).unwrap();
     }
 
     fn package(&self, name: &str, permissions: &[&str]) -> PathBuf {
@@ -499,7 +499,6 @@ async fn reload_follows_vett_ron_and_shutdown_stops_processes() {
     host.settle(Duration::from_secs(10)).await;
     assert_eq!(status(&host, "b").state, PackageState::Running);
     assert_eq!(call(&host, "a.pid", Value::Null).await.unwrap(), json!(pid));
-    install::remove(&h.paths, "b", true).unwrap();
     // A broken vett.ron keeps what runs and says why.
     let root = h.paths.root_config_file();
     let good = fs::read_to_string(&root).unwrap();
@@ -508,8 +507,54 @@ async fn reload_follows_vett_ron_and_shutdown_stops_processes() {
     assert_eq!(host.status().packages.len(), 2);
     assert!(host.status().diagnostics[0].contains("vett.ron"));
     fs::write(&root, good).unwrap();
+    install::remove(&h.paths, "b", true).unwrap();
     host.reload().await;
     assert_eq!(host.status().packages.len(), 1);
     host.shutdown().await;
     assert!(!PathBuf::from(format!("/proc/{pid}/exe")).exists() || cfg!(not(target_os = "linux")));
+}
+
+#[test]
+fn programs_and_method_plugins_are_part_of_the_approval() {
+    let h = H::new();
+    let dir = h.add("a", &["exec", "plugin"], &[]);
+    let source = h.paths.data_dir.join("src/a/package.ron");
+    let manifest = fs::read_to_string(source).unwrap();
+    let with = |more: &str| {
+        let text = format!("{}, {more})", manifest.strip_suffix(')').unwrap());
+        fs::write(dir.join("package.ron"), text).unwrap();
+    };
+    let ready = || install::method_plugins(&h.paths).unwrap();
+
+    fs::write(dir.join("jira"), "one").unwrap();
+    with("exec: [\"git\"], plugins: [(name: \"jira\", command: [\"./jira\", \"serve\"])]");
+    assert!(ready().is_empty(), "not approved yet");
+    let (_, grant, hash) = install::pending_approval(&h.paths, "a").unwrap();
+    assert!(grant.exec.contains("git"));
+    assert!(
+        grant
+            .plugins
+            .iter()
+            .any(|p| p.contains("./jira serve") && p.contains("sha256"))
+    );
+    install::approve(&h.paths, "a", &hash, &grant).unwrap();
+    assert_eq!(ready()[0].plugin.name, "jira");
+
+    // A shipped plugin program that changes needs approval again, as does a new program.
+    fs::write(dir.join("jira"), "two").unwrap();
+    assert!(ready().is_empty());
+    fs::write(dir.join("jira"), "one").unwrap();
+    assert_eq!(ready().len(), 1);
+    with("exec: [\"git\", \"rm\"]");
+    let state = install::list(&h.paths).unwrap().packages[0].state;
+    assert_eq!(state, PackageState::NeedsApproval);
+
+    // Listing programs or plugins needs the matching permission.
+    fs::write(
+        dir.join("package.ron"),
+        "(name: \"a\", version: \"1\", binary: \"bin\", exec: [\"git\"])",
+    )
+    .unwrap();
+    let state = install::list(&h.paths).unwrap().packages[0].state;
+    assert_eq!(state, PackageState::Broken);
 }

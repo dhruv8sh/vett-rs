@@ -55,7 +55,6 @@ async fn list(ctx: &Ctx) -> CmdResult {
     for item in &items {
         let source = match &item.source {
             LauncherSource::Builtin => "builtin".to_string(),
-            LauncherSource::Lua { layer, .. } => format!("lua ({layer})"),
         };
         let status = match &item.unavailable_reason {
             None => "ready".to_string(),

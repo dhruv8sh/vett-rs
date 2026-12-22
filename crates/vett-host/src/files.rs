@@ -215,6 +215,71 @@ pub struct Manifest {
     /// Overrides how long one request may take (seconds).
     #[serde(default)]
     pub timeout_secs: Option<u64>,
+    /// Programs it may run through `exec.run` (needs the `exec` permission): a bare name
+    /// matches by name, a path must be written exactly.
+    #[serde(default)]
+    pub exec: Vec<String>,
+    /// Method plugins vett starts for it (needs the `plugin` permission); their methods
+    /// become `plugin.<name>.<method>` primitives.
+    #[serde(default)]
+    pub plugins: Vec<MethodPlugin>,
+}
+
+/// A program speaking the method-plugin protocol.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MethodPlugin {
+    pub name: String,
+    /// The program and its arguments, run directly. A relative path with a `/` is inside
+    /// the package directory.
+    pub command: Vec<String>,
+    /// Variables passed through from vett's environment when set.
+    #[serde(default)]
+    pub env: Vec<String>,
+}
+
+impl MethodPlugin {
+    /// The program's file when it lives in the package directory.
+    pub fn local_program(&self, dir: &Path) -> Option<PathBuf> {
+        let program = self.command.first()?;
+        (program.contains('/') && Path::new(program).is_relative()).then(|| dir.join(program))
+    }
+
+    /// `name: command line`, with the variables it is given.
+    pub fn describe(&self) -> String {
+        let mut out = format!("{}: {}", self.name, self.command.join(" "));
+        if !self.env.is_empty() {
+            let _ = write!(out, " (env: {})", self.env.join(", "));
+        }
+        out
+    }
+
+    fn check(&self) -> Result<(), String> {
+        let name = &self.name;
+        let mut chars = name.chars();
+        if !(chars.next().is_some_and(|c| c.is_ascii_lowercase())
+            && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+        {
+            return Err(format!("plugin name `{name}` must be `[a-z][a-z0-9_]*`"));
+        }
+        let program = self
+            .command
+            .first()
+            .filter(|p| !p.is_empty())
+            .ok_or_else(|| format!("plugin `{name}` has an empty command"))?;
+        let path = Path::new(program);
+        if program.contains('/')
+            && path.is_relative()
+            && !path
+                .components()
+                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
+        {
+            return Err(format!(
+                "plugin `{name}`: `{program}` must be a path inside the package directory"
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub const MANIFEST_FILE: &str = "package.ron";
@@ -244,7 +309,25 @@ impl Manifest {
                 m.binary
             )));
         }
-        m.caps().map_err(bad)?;
+        let caps = m.caps().map_err(bad)?;
+        if !m.exec.is_empty() && !caps.contains(Caps::EXEC) {
+            return Err(bad(
+                "`exec` lists programs without the `exec` permission".into()
+            ));
+        }
+        if m.exec.iter().any(String::is_empty) {
+            return Err(bad("`exec` has an empty program name".into()));
+        }
+        if !m.plugins.is_empty() && !caps.contains(Caps::PLUGIN) {
+            return Err(bad("`plugins` needs the `plugin` permission".into()));
+        }
+        let mut names = std::collections::HashSet::new();
+        for p in &m.plugins {
+            p.check().map_err(bad)?;
+            if !names.insert(&p.name) {
+                return Err(bad(format!("plugin `{}` is declared twice", p.name)));
+            }
+        }
         if m.timeout_secs == Some(0) {
             return Err(bad("timeout_secs must be at least 1".into()));
         }

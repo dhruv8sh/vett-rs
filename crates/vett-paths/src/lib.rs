@@ -95,16 +95,6 @@ impl Paths {
         self.runtime_dir.join("vett-models.sock")
     }
 
-    /// Which project packages the person trusts (`vett trust`).
-    pub fn trust_file(&self) -> PathBuf {
-        self.data_dir.join("trust.json")
-    }
-
-    /// The person's own Luau packages: `<config>/lua/<package>/init.luau`.
-    pub fn lua_dir(&self) -> PathBuf {
-        self.config_dir.join("lua")
-    }
-
     pub fn pid_file(&self) -> PathBuf {
         self.runtime_dir.join("vett.pid")
     }

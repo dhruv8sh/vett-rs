@@ -1,14 +1,12 @@
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
 pub const HEALTH: &str = "/v1/health";
-/// Loaded Luau packages and their diagnostics.
+/// Loaded packages and their diagnostics.
 pub const SCRIPTS: &str = "/v1/scripts";
-/// Reloads every package (after `vett trust` or editing a package).
+/// Reloads every package (after installing or editing one).
 pub const SCRIPTS_RELOAD: &str = "/v1/scripts/reload";
 /// Runs a package command.
 pub const SCRIPTS_RUN: &str = "/v1/scripts/run";
-/// `vett.d.luau`: Luau declarations of every primitive.
-pub const SCRIPTS_STUBS: &str = "/v1/scripts/stubs";
 /// Recent mutating calls and previews.
 pub const JOURNAL: &str = "/v1/journal";
 pub const STATUS: &str = "/v1/status";

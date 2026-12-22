@@ -1,5 +1,6 @@
 //! `vett package`: install, approve and manage package executables.
 
+use std::fmt::Write as _;
 use std::io::IsTerminal;
 
 use serde_json::json;
@@ -123,12 +124,19 @@ pub async fn run(ctx: &Ctx, command: PackageCommand) -> CmdResult {
 /// Shows what approving `name` means and records it if the person agrees. `false` when they
 /// did not (or cannot be asked).
 fn approve(ctx: &Ctx, name: &str, yes: bool) -> Result<bool, ErrorBody> {
-    let (manifest, caps, hash) =
+    let (manifest, grant, hash) =
         install::pending_approval(&ctx.paths, name).map_err(|e| install_err(&e))?;
     if !ctx.json {
-        let permissions: Vec<&str> = caps.names().collect();
+        let permissions: Vec<&str> = grant.caps.names().collect();
+        let mut extra = String::new();
+        for program in &grant.exec {
+            let _ = write!(extra, "\n  may have vett run: {program}");
+        }
+        for plugin in &grant.plugins {
+            let _ = write!(extra, "\n  vett starts: {plugin}");
+        }
         eprintln!(
-            "{} {}\n  binary: {}\n  sha256: {hash}\n  may ask vett for: {}\n\
+            "{} {}\n  binary: {}\n  sha256: {hash}\n  may ask vett for: {}{extra}\n\
              This program is not sandboxed: it runs as you and can do anything you can.\n\
              The permissions only limit what it may ask vett to do.",
             manifest.name,
@@ -160,7 +168,7 @@ fn approve(ctx: &Ctx, name: &str, yes: bool) -> Result<bool, ErrorBody> {
             return Ok(false);
         }
     }
-    install::approve(&ctx.paths, name, &hash, caps).map_err(|e| install_err(&e))?;
+    install::approve(&ctx.paths, name, &hash, &grant).map_err(|e| install_err(&e))?;
     Ok(true)
 }
 

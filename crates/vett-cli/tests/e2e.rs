@@ -719,7 +719,7 @@ fn setup_registers_identity_and_project() {
     assert_eq!(code, 0, "{body}");
     assert_eq!(body["login"], "octocat");
     assert_eq!(body["project"]["repo"], "acme/widget");
-    let config = std::fs::read_to_string(env.home.path().join("config/config.toml")).unwrap();
+    let config = std::fs::read_to_string(env.home.path().join("config/config.ron")).unwrap();
     assert!(config.contains("octocat"));
 }
 
@@ -1779,7 +1779,8 @@ fn task_new_launch_and_terminal_errors() {
             .contains("--launch")
     );
 
-    std::fs::remove_file(env.home.path().join("config/config.toml")).unwrap();
+    // The daemon migrated the config.toml written above.
+    std::fs::remove_file(env.home.path().join("config/config.ron")).unwrap();
     let out = env
         .vett()
         .env("TERMINAL", "st")
@@ -1793,7 +1794,7 @@ fn task_new_launch_and_terminal_errors() {
         err["error"]["hint"]
             .as_str()
             .unwrap()
-            .contains("[terminal]")
+            .contains("terminal: (command")
     );
 }
 
@@ -2763,8 +2764,6 @@ fn write_executable(path: &Path, body: &str) {
 
 #[test]
 fn task_launch_via_codex_and_vscode_codex() {
-    use std::fmt::Write as _;
-
     let env = Env::new();
     let record = fake_terminal(&env);
     let (code, task) = env.json(&["task", "new", "Add codex"]);
@@ -2795,10 +2794,11 @@ fn task_launch_via_codex_and_vscode_codex() {
         ),
     );
 
-    let cfg_path = env.home.path().join("config/config.toml");
-    let mut cfg = std::fs::read_to_string(&cfg_path).unwrap();
-    let _ = writeln!(cfg, "\n[agents]\ncodex = \"{}\"", fake_codex.display());
-    std::fs::write(&cfg_path, cfg).unwrap();
+    // The daemon migrated config.toml to config.ron.
+    let cfg_path = env.home.path().join("config/config.ron");
+    let mut cfg = vett_daemon::config::Config::load(&cfg_path).unwrap();
+    cfg.agents.codex = Some(fake_codex.clone());
+    cfg.save(&cfg_path).unwrap();
 
     let (code, launched) = env.json(&[
         "task",

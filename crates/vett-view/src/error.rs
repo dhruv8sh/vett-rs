@@ -7,22 +7,20 @@ use vett_engine::PrimError;
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ViewError {
-    /// A Luau function of the view (`init`, `render` or a key's `run`) failed: an error it
-    /// raised, a budget it exceeded (time, instructions, memory), or a value that is not
-    /// data.
+    /// A view call (`init`, `render`, a key or `on_result`) failed.
     #[error("view `{view}` failed in {phase}: {error}")]
     Call {
-        /// The view's export name.
+        /// The view's name.
         view: String,
         /// `init`, `render` or `key <name>`.
         phase: String,
-        /// The host's error.
+        /// The view's error.
         error: PrimError,
     },
     /// `render` returned something that is not a widget tree of this surface.
     #[error("view `{view}` rendered an invalid widget tree at `{path}`: {message}")]
     Tree {
-        /// The view's export name.
+        /// The view's name.
         view: String,
         /// Where in the tree, e.g. `children[2].text`; `.` for the root.
         path: String,
@@ -32,7 +30,7 @@ pub enum ViewError {
     /// A key handler returned effects that do not parse.
     #[error("view `{view}` key `{key}` returned bad effects: {message}")]
     Effects {
-        /// The view's export name.
+        /// The view's name.
         view: String,
         /// The key pressed.
         key: String,

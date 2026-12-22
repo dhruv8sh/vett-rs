@@ -297,14 +297,14 @@ fn event_diagnostics_error() {
             diagnostics: vec![Diagnostic {
                 source: "loader".into(),
                 package: Some("vett.prs".into()),
-                file: Some("model.luau".into()),
+                file: Some("tabs.ron".into()),
                 line: Some(12),
                 message: "unknown field".into(),
                 severity: Severity::Error,
             }],
         },
         &json!({"type": "diagnostics", "diagnostics": [{
-            "source": "loader", "package": "vett.prs", "file": "model.luau", "line": 12,
+            "source": "loader", "package": "vett.prs", "file": "tabs.ron", "line": 12,
             "message": "unknown field", "severity": "error"}]}),
     );
     golden(

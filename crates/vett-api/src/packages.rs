@@ -42,6 +42,12 @@ pub struct PackageDto {
     /// Capabilities the person approved.
     #[serde(default)]
     pub approved: Vec<String>,
+    /// Programs `package.ron` asks to run.
+    #[serde(default)]
+    pub exec: Vec<String>,
+    /// Method plugins `package.ron` asks vett to start, as `name: command`.
+    #[serde(default)]
+    pub plugins: Vec<String>,
     /// SHA-256 of the binary as it is now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,

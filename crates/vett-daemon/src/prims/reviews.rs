@@ -8,7 +8,7 @@ use vett_api::{
     ReviewGuidesDto, ReviewListParams, ReviewLogDto, ReviewLogParams, ReviewRequestDto,
     ReviewRequestsParams, StartReviewsRequest,
 };
-use vett_engine::{Cx, LuauType, PrimError, PrimitiveDef, primitive};
+use vett_engine::{Cx, PrimError, PrimitiveDef, primitive};
 
 use super::authoring::ProjectSelector;
 use super::builds::{RunKey, RunKeyWith};
@@ -35,7 +35,7 @@ pub const COVERAGE: &[(&str, Coverage)] = &[
     ("reviews::requests", Coverage::Primitive("review.requests")),
     (
         "reviews::requests_stream",
-        Coverage::No("streams reach scripts as protocol events; `review.requests` pages"),
+        Coverage::No("streams reach packages as protocol events; `review.requests` pages"),
     ),
     ("reviews::start", Coverage::Primitive("review.start")),
     ("reviews::guides", Coverage::Primitive("review.guides")),
@@ -60,7 +60,7 @@ pub const COVERAGE: &[(&str, Coverage)] = &[
 ];
 
 /// A project's review-guide choice.
-#[derive(Debug, Clone, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuideChoice {
     pub project: String,
     pub choice: GuideChoiceDto,
@@ -218,8 +218,5 @@ mod tests {
         }))
         .unwrap();
         assert!(matches!(g.choice, GuideChoiceDto::Always { ref path } if path == "REVIEW.md"));
-        super::super::tasks::luau_compiles::<GuideChoice>();
-        super::super::tasks::luau_compiles::<RunKeyWith<ReviewDraftDto>>();
-        super::super::tasks::luau_compiles::<RunKeyWith<PostReviewRequest>>();
     }
 }

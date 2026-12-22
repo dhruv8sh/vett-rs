@@ -20,10 +20,13 @@ use crate::config::{Config, ConfigError};
 use crate::error::startup_error_body;
 use crate::listener::PeerCheckedListener;
 use crate::lock::{InstanceLock, LockError};
+use crate::packages::{PackageHost, PackageRuntime};
 use crate::state::{AppState, Ports};
 
 pub struct RunOptions {
     pub paths: Paths,
+    /// Where packages come from ([`crate::packages::NoPackages`] for none).
+    pub packages: Arc<dyn PackageHost>,
 }
 
 /// Removes the socket file when dropped, so no exit path after binding leaves it behind.
@@ -45,7 +48,7 @@ struct Started {
 
 pub async fn run(opts: RunOptions) -> anyhow::Result<()> {
     let paths = opts.paths;
-    let started = match start(&paths).await {
+    let started = match start(&paths, opts.packages).await {
         Ok(started) => started,
         Err(e) => {
             record_startup_error(&paths, &e);
@@ -75,11 +78,8 @@ pub async fn run(opts: RunOptions) -> anyhow::Result<()> {
         tracing::info!("vett daemon shutting down");
         // Requests keep being served meanwhile, so clients can follow running builds and reviews.
         shutdown_state.stop_work().await;
-        if let Some(s) = shutdown_state.scripting.get() {
+        if let Some(s) = shutdown_state.packages.get() {
             s.stop().await;
-        }
-        if let Some(p) = shutdown_state.packages.get() {
-            p.host.shutdown().await;
         }
     };
 
@@ -99,16 +99,20 @@ pub fn preflight(paths: &Paths) -> Result<(), ErrorBody> {
     vett_store_sqlite::check_schema(&paths.db_file()).map_err(crate::error::port_body)
 }
 
-/// Loads the Luau packages and serves the tab-model socket.
-async fn start_scripting(state: &AppState, paths: &Paths) -> anyhow::Result<SocketFile> {
+/// Loads the packages and serves the tab-model socket.
+async fn start_packages(
+    state: &AppState,
+    paths: &Paths,
+    host: Arc<dyn PackageHost>,
+) -> anyhow::Result<SocketFile> {
     let path = paths.models_socket();
     let listener = crate::models_server::bind(&path)
         .with_context(|| format!("cannot bind {}", path.display()))?;
     let socket = SocketFile(path);
-    let scripting = crate::scripting::Scripting::start(state).await;
+    let runtime = PackageRuntime::start(state, host).await;
     tokio::spawn(crate::models_server::serve(
         listener,
-        scripting,
+        runtime,
         state.shutdown.subscribe(),
     ));
     Ok(socket)
@@ -125,7 +129,7 @@ fn prepare_config(paths: &Paths) -> anyhow::Result<Config> {
 
 /// Everything that can fail before the daemon serves: the lock first, then config and
 /// database, and only then the socket, so a daemon that cannot start never leaves a socket.
-async fn start(paths: &Paths) -> anyhow::Result<Started> {
+async fn start(paths: &Paths, packages: Arc<dyn PackageHost>) -> anyhow::Result<Started> {
     paths.check_socket_len()?;
     // The runtime dir must exist (privately) before the lock file is created inside it.
     vett_paths::ensure_private_dir(&paths.runtime_dir)?;
@@ -219,8 +223,7 @@ async fn start(paths: &Paths) -> anyhow::Result<Started> {
     state.start_worktree_gc();
     state.enable_self_restart();
     state.start_updates();
-    let models_socket = start_scripting(&state, paths).await?;
-    crate::packages::start(&state).await?;
+    let models_socket = start_packages(&state, paths, packages).await?;
     if let Err(e) = state.agent.locate() {
         tracing::info!(%e, "agent reviews are unavailable until the agent is installed");
     }

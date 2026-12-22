@@ -16,7 +16,7 @@ serde.workspace = true
 # float_roundtrip: exact f64 decoding, so float cells survive the wire bit for bit.
 serde_json = { workspace = true, features = ["float_roundtrip"] }
 thiserror.workspace = true
-vett-engine = { workspace = true, default-features = false }
+vett-engine.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

@@ -33,6 +33,7 @@ pub struct Entry {
 pub struct Journal {
     cap: usize,
     next: AtomicU64,
+    next_trace: AtomicU64,
     entries: Mutex<VecDeque<Entry>>,
 }
 
@@ -42,8 +43,14 @@ impl Journal {
         Journal {
             cap: cap.max(1),
             next: AtomicU64::new(1),
+            next_trace: AtomicU64::new(1),
             entries: Mutex::new(VecDeque::with_capacity(cap.max(1))),
         }
+    }
+
+    /// An id for a new call chain.
+    pub fn new_trace(&self) -> u64 {
+        self.next_trace.fetch_add(1, Ordering::Relaxed)
     }
 
     /// Appends an entry, filling in `seq`; returns it.

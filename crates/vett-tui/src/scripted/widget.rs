@@ -1,23 +1,15 @@
 //! The TUI's widget set: the core vocabulary of the tab-model spec, as a serde enum tagged by
-//! `type`. Views (`<tab>.tui` exports) return trees of these; [`super::render`] draws them.
+//! `type`. TUI views return trees of these; [`super::render`] draws them.
 //!
 //! Every widget denies unknown fields, so a typo in a view is an error naming the field, not
-//! a silently ignored key. Lists accept an empty Luau table whether it crosses as `[]` or
-//! `{}`.
+//! a silently ignored key.
 
-use std::borrow::Cow;
-use std::fmt;
-
-use serde::de::{self, Deserializer, SeqAccess, Visitor};
+use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
-use vett_engine::LuauType;
 use vett_view::{DefaultView, ViewModel};
 
-/// The name of the recursive Luau type alias for a widget (see [`TuiWidget::luau_decl`]).
-pub const LUAU_NAME: &str = "TuiWidget";
-
 /// A colour intent. Spec tones are `info`, `success`, `warning`, `danger`, `muted`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Tone {
     Info,
@@ -40,17 +32,10 @@ impl Tone {
     }
 }
 
-/// One child widget. A newtype so the Luau type can name the recursive alias instead of
-/// expanding forever.
+/// One child widget.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Node(pub Box<TuiWidget>);
-
-impl LuauType for Node {
-    fn luau_type() -> Cow<'static, str> {
-        Cow::Borrowed(LUAU_NAME)
-    }
-}
 
 impl From<TuiWidget> for Node {
     fn from(w: TuiWidget) -> Self {
@@ -59,7 +44,7 @@ impl From<TuiWidget> for Node {
 }
 
 /// A layout size: `{ fill = n }`, `{ len = n }` or `{ pct = n }`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum Size {
     /// A share of the space left after `len` and `pct` sizes.
@@ -71,7 +56,7 @@ pub enum Size {
 }
 
 /// A split direction: `h` puts `a` left of `b`, `v` puts `a` above `b`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Dir {
     #[serde(rename = "h")]
     H,
@@ -79,7 +64,7 @@ pub enum Dir {
     V,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListItem {
     pub text: String,
@@ -94,7 +79,7 @@ pub struct ListItem {
     pub effect: Option<serde_json::Value>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Span {
     pub text: String,
@@ -106,7 +91,7 @@ pub struct Span {
     pub dim: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Pair {
     pub key: String,
@@ -115,34 +100,25 @@ pub struct Pair {
     pub tone: Option<Tone>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TreeNode {
     pub text: String,
     #[serde(default)]
     pub tone: Option<Tone>,
-    #[serde(default, deserialize_with = "list")]
+    #[serde(default)]
     pub children: Vec<TreeChild>,
     #[serde(default)]
     pub id: Option<String>,
 }
 
-/// The name of the recursive Luau type alias for a tree node.
-pub const LUAU_TREE_NAME: &str = "TuiTreeNode";
-
-/// A tree node's child: a newtype so the Luau type names the recursive alias.
+/// A tree node's child.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct TreeChild(pub TreeNode);
 
-impl LuauType for TreeChild {
-    fn luau_type() -> Cow<'static, str> {
-        Cow::Borrowed(LUAU_TREE_NAME)
-    }
-}
-
 /// A form field's kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FieldKind {
     Text,
@@ -164,14 +140,14 @@ impl From<FieldKind> for vett_view::FormFieldKind {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FormFieldSpec {
     pub key: String,
     pub label: String,
     pub kind: FieldKind,
     /// For `select` and `multi`.
-    #[serde(default, deserialize_with = "list")]
+    #[serde(default)]
     pub options: Vec<String>,
     /// The initial value (a string, a bool for `check`, a list for `multi`).
     #[serde(default)]
@@ -180,7 +156,7 @@ pub struct FormFieldSpec {
     pub required: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Submit {
     pub label: String,
@@ -190,7 +166,7 @@ pub struct Submit {
 }
 
 /// One page of a `tabs` widget.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Page {
     pub title: String,
@@ -204,14 +180,14 @@ pub struct Page {
 /// How a click on a `tabs` title changes the view (GUI): `state[state_key] = index`
 /// (1-based). The TUI accepts it, so one tree serves both surfaces, and switches pages
 /// through keys the view binds.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TabSelect {
     pub state_key: String,
 }
 
 /// Which side a `sidebar`'s panel is on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Side {
     #[default]
@@ -224,7 +200,7 @@ fn yes() -> bool {
 }
 
 /// How text sits in table cells.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize, LuauType)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Align {
     Left,
@@ -234,12 +210,11 @@ pub enum Align {
 }
 
 /// A TUI widget. See the vocabulary table in the tab-model spec.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TuiWidget {
     /// Children top to bottom.
     Col {
-        #[serde(deserialize_with = "list")]
         children: Vec<Node>,
         /// One per child; missing ones are `{ fill = 1 }`.
         #[serde(default)]
@@ -249,7 +224,6 @@ pub enum TuiWidget {
     },
     /// Children left to right.
     Row {
-        #[serde(deserialize_with = "list")]
         children: Vec<Node>,
         #[serde(default)]
         sizes: Option<Vec<Size>>,
@@ -295,7 +269,6 @@ pub enum TuiWidget {
         tint: Option<bool>,
     },
     List {
-        #[serde(deserialize_with = "list")]
         items: Vec<ListItem>,
         /// 1-based.
         #[serde(default)]
@@ -315,7 +288,6 @@ pub enum TuiWidget {
     },
     /// One rich line.
     Spans {
-        #[serde(deserialize_with = "list")]
         spans: Vec<Span>,
     },
     Markdown {
@@ -327,7 +299,6 @@ pub enum TuiWidget {
         tone: Option<Tone>,
     },
     Kv {
-        #[serde(deserialize_with = "list")]
         pairs: Vec<Pair>,
     },
     Progress {
@@ -336,7 +307,6 @@ pub enum TuiWidget {
         label: Option<String>,
     },
     Tree {
-        #[serde(deserialize_with = "list")]
         nodes: Vec<TreeNode>,
         /// 1-based, in depth-first order.
         #[serde(default)]
@@ -344,7 +314,6 @@ pub enum TuiWidget {
     },
     Form {
         id: String,
-        #[serde(deserialize_with = "list")]
         fields: Vec<FormFieldSpec>,
         submit: Submit,
     },
@@ -357,7 +326,6 @@ pub enum TuiWidget {
     },
     /// Children left to right, top to bottom, in `columns` equal-width cells.
     Grid {
-        #[serde(deserialize_with = "list")]
         children: Vec<Node>,
         #[serde(deserialize_with = "positive")]
         columns: u16,
@@ -369,7 +337,6 @@ pub enum TuiWidget {
     },
     /// Page titles and the selected page; the view's state says which page shows.
     Tabs {
-        #[serde(deserialize_with = "list")]
         pages: Vec<Page>,
         /// 1-based.
         #[serde(deserialize_with = "positive")]
@@ -429,16 +396,6 @@ pub enum TuiWidget {
 }
 
 impl TuiWidget {
-    /// `type TuiTreeNode = ...` and `type TuiWidget = ...`: Luau declarations of the whole
-    /// widget set (the two recursive aliases it refers to).
-    pub fn luau_decl() -> String {
-        format!(
-            "type {LUAU_TREE_NAME} = {}\ntype {LUAU_NAME} = {}",
-            TreeNode::luau_type(),
-            Self::luau_type()
-        )
-    }
-
     /// Every `form` in the tree, in drawing order.
     pub fn forms(&self) -> Vec<&TuiWidget> {
         let mut out = Vec::new();
@@ -542,7 +499,7 @@ pub fn selected_page(pages: &[Page], selected: u16) -> Option<&Page> {
         .or_else(|| pages.last())
 }
 
-/// A whole number from 1 (Luau numbers may cross as floats).
+/// A whole number from 1, however it is written (`2` or `2.0`).
 fn positive<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
     let n = f64::deserialize(d)?;
     if n.fract() != 0.0 || !(1.0..=f64::from(u16::MAX)).contains(&n) {
@@ -556,33 +513,4 @@ fn positive<'de, D: Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
         reason = "checked whole and in range above"
     )]
     Ok(n as u16)
-}
-
-/// A list that also accepts an empty table encoded as `{}`.
-fn list<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    struct V<T>(std::marker::PhantomData<T>);
-    impl<'de, T: Deserialize<'de>> Visitor<'de> for V<T> {
-        type Value = Vec<T>;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            f.write_str("a list")
-        }
-        fn visit_seq<A: SeqAccess<'de>>(self, mut s: A) -> Result<Vec<T>, A::Error> {
-            let mut out = Vec::new();
-            while let Some(v) = s.next_element()? {
-                out.push(v);
-            }
-            Ok(out)
-        }
-        fn visit_map<A: de::MapAccess<'de>>(self, mut m: A) -> Result<Vec<T>, A::Error> {
-            if m.next_key::<de::IgnoredAny>()?.is_some() {
-                return Err(de::Error::custom("expected a list, got a table with keys"));
-            }
-            Ok(Vec::new())
-        }
-    }
-    d.deserialize_any(V(std::marker::PhantomData))
 }

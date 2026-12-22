@@ -32,6 +32,8 @@ const EVENTS_PER_MINUTE: usize = 240;
 pub struct Caller {
     pub package: String,
     pub caps: Caps,
+    /// Programs it may run through `exec.run`.
+    pub exec: Vec<String>,
 }
 
 /// What the host needs from vett itself.
@@ -284,6 +286,7 @@ impl Host {
                     caller: Caller {
                         package: name.clone(),
                         caps,
+                        exec: manifest.exec.clone(),
                     },
                 });
                 let weak = Arc::downgrade(inner);

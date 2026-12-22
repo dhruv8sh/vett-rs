@@ -1,9 +1,9 @@
-//! Luau scripting: packages, diagnostics, commands, the journal.
+//! Packages: what loaded, diagnostics, commands, the journal.
 
 use serde::{Deserialize, Serialize};
 
-/// One problem found loading or running Luau packages.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
+/// One problem found loading or running packages.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptDiagnosticDto {
     /// What reported it: `loader`, `model`, ...
     pub source: String,
@@ -19,7 +19,7 @@ pub struct ScriptDiagnosticDto {
 }
 
 /// A loaded package.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptPackageDto {
     pub name: String,
     pub version: String,
@@ -36,7 +36,7 @@ pub struct ScriptPackageDto {
 }
 
 /// `GET /v1/scripts`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, vett_engine::LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ScriptsDto {
     /// Bumped by every reload.
     pub generation: u64,
@@ -44,8 +44,8 @@ pub struct ScriptsDto {
     pub diagnostics: Vec<ScriptDiagnosticDto>,
 }
 
-/// `POST /v1/scripts/run`: runs a package command (`commands.<name>.run`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, vett_engine::LuauType)]
+/// `POST /v1/scripts/run`: runs a package command.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunCommandReq {
     pub command: String,
     #[serde(default)]
@@ -63,7 +63,7 @@ pub struct RunCommandReq {
 }
 
 /// One call a command made (or, in a preview, would make).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, vett_engine::LuauType)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EffectDto {
     pub primitive: String,
     /// `write`, `external` or `destructive`.
@@ -73,7 +73,7 @@ pub struct EffectDto {
 }
 
 /// How a command run ended.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, vett_engine::LuauType)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RunCommandDto {
     /// `done`, `preview` or `needs_confirmation` (resend with `confirmed`).
     pub outcome: String,
@@ -84,7 +84,7 @@ pub struct RunCommandDto {
 }
 
 /// `GET /v1/journal` query.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, vett_engine::LuauType)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct JournalParams {
     /// Entries after this sequence number.
     #[serde(default)]
@@ -95,7 +95,7 @@ pub struct JournalParams {
 }
 
 /// A mutating call or preview, as the journal recorded it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, vett_engine::LuauType)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JournalEntryDto {
     pub seq: u64,
     /// When it was recorded (RFC 3339).

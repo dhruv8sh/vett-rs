@@ -152,7 +152,7 @@ fn record(opts: &Opts, line: &str) {
 fn m(name: &str, effect: &str, caps: &[&str], preview: bool) -> Value {
     json!({
         "name": name, "doc": format!("The {name} method."), "effect": effect, "caps": caps,
-        "args_type": "any", "ret_type": "any", "preview": preview,
+        "preview": preview,
     })
 }
 

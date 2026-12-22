@@ -8,6 +8,7 @@ mod disk;
 mod error;
 mod extract;
 
+pub mod executables;
 pub mod listener;
 pub mod lock;
 pub mod models_server;
@@ -15,7 +16,6 @@ pub mod packages;
 pub mod prims;
 pub(crate) mod routes;
 mod run;
-pub mod scripting;
 pub mod selection_fs;
 pub mod state;
 

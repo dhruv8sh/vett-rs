@@ -70,6 +70,16 @@ impl Context {
         Self::new(Initiator::Person)
     }
 
+    /// Exactly `initiator`, for a caller that does its own confirming (the tab-model
+    /// runtime and `vett run`), journaled under `trace`.
+    pub fn for_call(initiator: Initiator, dry_run: bool, trace: u64) -> Self {
+        let mut context = Self::new(initiator)
+            .with_dry_run(dry_run)
+            .with_confirmed(true);
+        context.trace = trace;
+        context
+    }
+
     /// Nobody asked for effects: events, drawing and loading rows.
     pub fn hook() -> Self {
         Self::new(Initiator::Hook)

@@ -1,4 +1,4 @@
-//! The scripted shell: tabs defined by Luau packages, rendered from the TUI's widget set.
+//! The scripted shell: tabs drawn by package views, rendered from the TUI's widget set.
 //!
 //! - [`widget::TuiWidget`]: the widget vocabulary views return.
 //! - [`render`]: draws a widget tree.
@@ -43,23 +43,11 @@ const TICK: Duration = Duration::from_millis(250);
 const FIRST_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
-/// A host factory over the same package sources the daemon loads: first-party, the user's
-/// `lua/` directory, and every registered project's `.vett/` that is trusted and unchanged.
-pub fn host_factory(client: Client, paths: Paths) -> HostFactory {
-    Arc::new(move || {
-        let client = client.clone();
-        let paths = paths.clone();
-        Box::pin(async move {
-            let mut b = ViewHost::builder(Surface::Tui).user_dir(&paths.lua_dir());
-            let projects: Vec<ProjectDto> = client.get(routes::PROJECTS).await.unwrap_or_default();
-            if let Ok(trust) = vett_lua::TrustStore::load(paths.trust_file()) {
-                for p in &projects {
-                    b = b.project(std::path::Path::new(&p.root), &trust);
-                }
-            }
-            b.build().await
-        })
-    })
+/// The host factory for a real session, called again whenever the daemon reloads its
+/// packages. A package host supplies its views here
+/// ([`ViewHost::with_source`]); without one every tab is the default table.
+pub fn host_factory() -> HostFactory {
+    Arc::new(|| Box::pin(async { ViewHost::new(Surface::Tui) }))
 }
 
 enum Input {
@@ -71,7 +59,7 @@ enum Input {
 /// screen, mouse) and always gives it back, on errors, signals and panics too. Reconnects
 /// with backoff when the daemon goes away.
 pub async fn run(client: Client, paths: Paths, options: Options) -> anyhow::Result<()> {
-    let factory = host_factory(client.clone(), paths.clone());
+    let factory = host_factory();
     let mut app = ScriptedApp::new(factory).await;
     let mut signals = Signals::new()?;
     let mut guard = TerminalGuard::new()?;

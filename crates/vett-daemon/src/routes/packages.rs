@@ -20,12 +20,12 @@ use vett_api::{
 };
 use vett_engine::ErrKind;
 use vett_host::files::{Keymaps, RootConfig, theme};
-use vett_host::{Context, Error};
+use vett_host::{Context, Error, Host};
 use vett_sdk::protocol::ViewContext;
 
 use crate::error::ApiError;
+use crate::executables::ExecutableHost;
 use crate::extract::ApiJson;
-use crate::packages::Packages;
 use crate::state::AppState;
 
 pub fn routes() -> axum::Router<AppState> {
@@ -42,10 +42,16 @@ pub fn routes() -> axum::Router<AppState> {
         .route(routes::UI, get(ui))
 }
 
-fn packages(s: &AppState) -> Result<Arc<Packages>, ApiError> {
-    s.packages
+fn executables(s: &AppState) -> Result<Arc<ExecutableHost>, ApiError> {
+    s.executables
         .get()
         .cloned()
+        .ok_or_else(|| ApiError::unavailable("this daemon runs no package executables"))
+}
+
+fn host(s: &AppState) -> Result<Host, ApiError> {
+    executables(s)?
+        .host()
         .ok_or_else(|| ApiError::unavailable("packages are still loading"))
 }
 
@@ -78,7 +84,11 @@ fn outcome(
     confirmed: bool,
     result: Result<Value, Error>,
 ) -> Result<Json<PackageOutcomeDto>, ApiError> {
-    let journal = s.journal.for_trace(context.trace());
+    let journal = s
+        .packages
+        .get()
+        .map(|p| p.journal.for_trace(context.trace()))
+        .unwrap_or_default();
     let effect = |e: vett_engine::JournalEntry| PackageEffectDto {
         primitive: e.primitive,
         effect: name(e.effect),
@@ -106,22 +116,25 @@ fn outcome(
 }
 
 async fn list(State(s): State<AppState>) -> Result<Json<PackagesDto>, ApiError> {
-    Ok(Json(packages(&s)?.host.status()))
+    Ok(Json(host(&s)?.status()))
 }
 
 async fn reload(State(s): State<AppState>) -> Result<Json<PackagesDto>, ApiError> {
-    let p = packages(&s)?;
-    p.host.reload().await;
-    p.host.settle(Duration::from_secs(5)).await;
-    Ok(Json(p.host.status()))
+    let host = host(&s)?;
+    // A whole new generation, so tabs and method plugins follow; it reloads the packages.
+    if let Some(runtime) = s.packages.get() {
+        runtime.reload().await;
+    }
+    host.settle(Duration::from_secs(5)).await;
+    Ok(Json(host.status()))
 }
 
 async fn source(
     State(s): State<AppState>,
     ApiJson(req): ApiJson<PackageSourceReq>,
 ) -> Result<Json<Value>, ApiError> {
-    let p = packages(&s)?;
-    let rows = p.host.source(&req.tab, Context::hook()).await;
+    let host = host(&s)?;
+    let rows = host.source(&req.tab, Context::hook()).await;
     rows.map(Json).map_err(api_error)
 }
 
@@ -129,8 +142,8 @@ async fn render(
     State(s): State<AppState>,
     ApiJson(view): ApiJson<ViewContext>,
 ) -> Result<Json<Value>, ApiError> {
-    let p = packages(&s)?;
-    let tree = p.host.render(view, Context::hook()).await;
+    let host = host(&s)?;
+    let tree = host.render(view, Context::hook()).await;
     tree.map(Json).map_err(api_error)
 }
 
@@ -138,10 +151,9 @@ async fn command(
     State(s): State<AppState>,
     ApiJson(req): ApiJson<PackageCommandReq>,
 ) -> Result<Json<PackageOutcomeDto>, ApiError> {
-    let p = packages(&s)?;
+    let host = host(&s)?;
     let context = Context::person().with_confirmed(req.confirmed);
-    let result = p
-        .host
+    let result = host
         .command(req.command, req.args, req.view, context.clone())
         .await;
     outcome(&s, &context, req.confirmed, result)
@@ -151,9 +163,9 @@ async fn input(
     State(s): State<AppState>,
     ApiJson(req): ApiJson<PackageInputReq>,
 ) -> Result<Json<PackageOutcomeDto>, ApiError> {
-    let p = packages(&s)?;
+    let host = host(&s)?;
     let context = Context::person().with_confirmed(req.confirmed);
-    let result = p.host.input(req.view, req.input, context.clone()).await;
+    let result = host.input(req.view, req.input, context.clone()).await;
     outcome(&s, &context, req.confirmed, result)
 }
 
@@ -161,12 +173,11 @@ async fn action(
     State(s): State<AppState>,
     ApiJson(req): ApiJson<PackageActionReq>,
 ) -> Result<Json<PackageOutcomeDto>, ApiError> {
-    let p = packages(&s)?;
+    let host = host(&s)?;
     let context = Context::person()
         .with_confirmed(req.confirmed)
         .with_dry_run(req.dry_run);
-    let result = p
-        .host
+    let result = host
         .action(req.tab, req.action, req.rows, req.args, context.clone())
         .await;
     outcome(&s, &context, req.confirmed || req.dry_run, result)
@@ -175,11 +186,11 @@ async fn action(
 async fn events(
     State(s): State<AppState>,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    let p = packages(&s)?;
-    let notices = BroadcastStream::new(p.notices()).map(move |n| {
+    let host = host(&s)?;
+    let notices = BroadcastStream::new(executables(&s)?.notices()).map(move |n| {
         // A lagged subscriber missed invalidations: have it fetch everything again.
         let n = n.unwrap_or_else(|_| PackageNotice::Changed {
-            generation: p.host.status().generation,
+            generation: host.status().generation,
         });
         Event::default().json_data(&n).ok()
     });

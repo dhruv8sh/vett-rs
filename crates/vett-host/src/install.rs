@@ -12,7 +12,7 @@ use vett_paths::Paths;
 use crate::files::{
     self, FileError, MANIFEST_FILE, Manifest, PACKAGE_CONFIG_FILE, PackageEntry, RootConfig,
 };
-use crate::trust::{TrustStore, hash_file};
+use crate::trust::{Grant, TrustStore, hash_file};
 
 #[derive(Debug, thiserror::Error)]
 pub enum InstallError {
@@ -62,16 +62,28 @@ pub fn inspect(paths: &Paths, entry: &PackageEntry) -> Inspected {
 }
 
 impl Inspected {
+    /// What it asks vett for.
+    pub fn grant(&self) -> Result<Grant, String> {
+        let manifest = self.manifest.as_ref().map_err(Clone::clone)?;
+        Grant::of(&self.dir, manifest)
+    }
+
     /// The state without running anything.
     pub fn dto(&self, trust: &TrustStore) -> PackageDto {
         let manifest = self.manifest.as_ref().ok();
         let caps = manifest.and_then(|m| m.caps().ok()).unwrap_or_default();
         let hash = self.hash.as_ref().ok();
+        let grant = self.grant();
         let (state, error) = if !self.entry.enabled {
             (PackageState::Disabled, None)
         } else if let Err(e) = &self.hash {
             (PackageState::Broken, Some(e.clone()))
-        } else if hash.is_some_and(|h| trust.allows(&self.entry.name, h, caps)) {
+        } else if let Err(e) = &grant {
+            (PackageState::Broken, Some(e.clone()))
+        } else if hash
+            .zip(grant.as_ref().ok())
+            .is_some_and(|(h, g)| trust.allows(&self.entry.name, h, g))
+        {
             (PackageState::Ready, None)
         } else {
             let why = if trust.get(&self.entry.name).is_some() {
@@ -96,6 +108,15 @@ impl Inspected {
             approved: trust
                 .get(&self.entry.name)
                 .map(|a| a.permissions.clone())
+                .unwrap_or_default(),
+            exec: manifest.map(|m| m.exec.clone()).unwrap_or_default(),
+            plugins: manifest
+                .map(|m| {
+                    m.plugins
+                        .iter()
+                        .map(files::MethodPlugin::describe)
+                        .collect()
+                })
                 .unwrap_or_default(),
             hash: hash.cloned(),
             projects: self.entry.projects.clone(),
@@ -146,6 +167,13 @@ pub fn add(
     fs::create_dir_all(parent).map_err(|e| source_error(parent, e))?;
     copy_atomic(&binary, &target, 0o755)?;
     copy_atomic(&source.join(MANIFEST_FILE), &dir.join(MANIFEST_FILE), 0o644)?;
+    for plugin in &manifest.plugins {
+        if let (Some(from), Some(to)) = (plugin.local_program(source), plugin.local_program(&dir)) {
+            let parent = to.parent().unwrap_or(&dir);
+            fs::create_dir_all(parent).map_err(|e| source_error(parent, e))?;
+            copy_atomic(&from, &to, 0o755)?;
+        }
+    }
     // The person's settings survive an upgrade.
     let config = source.join(PACKAGE_CONFIG_FILE);
     if config.is_file() && !dir.join(PACKAGE_CONFIG_FILE).exists() {
@@ -185,17 +213,50 @@ fn entry(paths: &Paths, name: &str) -> Result<PackageEntry, InstallError> {
 pub fn pending_approval(
     paths: &Paths,
     name: &str,
-) -> Result<(Manifest, Caps, String), InstallError> {
+) -> Result<(Manifest, Grant, String), InstallError> {
     let found = inspect(paths, &entry(paths, name)?);
+    let grant = found.grant().map_err(|e| source_error(&found.dir, e));
     let manifest = found.manifest.map_err(|e| source_error(&found.dir, e))?;
     let hash = found.hash.map_err(|e| source_error(&found.dir, e))?;
-    let caps = manifest.caps().map_err(|e| source_error(&found.dir, e))?;
-    Ok((manifest, caps, hash))
+    Ok((manifest, grant?, hash))
 }
 
 /// Approves exactly what [`pending_approval`] returned, so what the person saw is what runs.
-pub fn approve(paths: &Paths, name: &str, hash: &str, caps: Caps) -> Result<(), InstallError> {
-    Ok(TrustStore::load(paths.package_trust_file())?.approve(name, hash, caps)?)
+pub fn approve(paths: &Paths, name: &str, hash: &str, grant: &Grant) -> Result<(), InstallError> {
+    Ok(TrustStore::load(paths.package_trust_file())?.approve(name, hash, grant)?)
+}
+
+/// A method plugin of an approved, enabled package.
+#[derive(Debug, Clone)]
+pub struct ApprovedPlugin {
+    pub package: String,
+    pub dir: PathBuf,
+    pub caps: Caps,
+    pub plugin: files::MethodPlugin,
+}
+
+/// The method plugins vett may start now, in `vett.ron` order.
+pub fn method_plugins(paths: &Paths) -> Result<Vec<ApprovedPlugin>, FileError> {
+    let root = RootConfig::load(paths)?;
+    let trust = TrustStore::load(paths.package_trust_file())?;
+    let mut out = Vec::new();
+    for entry in &root.packages {
+        let found = inspect(paths, entry);
+        if found.dto(&trust).state != PackageState::Ready {
+            continue;
+        }
+        let Ok(manifest) = &found.manifest else {
+            continue;
+        };
+        let caps = manifest.caps().unwrap_or_default();
+        out.extend(manifest.plugins.iter().map(|p| ApprovedPlugin {
+            package: entry.name.clone(),
+            dir: found.dir.clone(),
+            caps,
+            plugin: p.clone(),
+        }));
+    }
+    Ok(out)
 }
 
 /// Removes the entry from `vett.ron` and the approval; with `purge`, the directory too.

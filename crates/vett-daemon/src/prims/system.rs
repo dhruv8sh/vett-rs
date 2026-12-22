@@ -10,7 +10,7 @@ use vett_api::{
     ResolvedSelectionDto, SelectionCatalogDto, SelectionRequestDto, SetDefaultReq, SetSettingReq,
     SettingDto, SettingsDto, SettingsParams, StatusDto, UpdateCheckDto,
 };
-use vett_engine::{Caps, Cx, ErrKind, LuauType, PrimError, PrimitiveDef, Source, primitive};
+use vett_engine::{Caps, Cx, ErrKind, PrimError, PrimitiveDef, Source, primitive};
 
 use super::{Coverage, describe, state};
 use crate::extract::{ApiJson, ApiQuery};
@@ -99,34 +99,30 @@ pub const COVERAGE: &[(&str, Coverage)] = &[
     ("costs::summary", Coverage::Primitive("cost.summary")),
     (
         "events::stream",
-        Coverage::No("events reach scripts as hooks (vett.hook.on)"),
+        Coverage::No("events reach packages as hooks"),
     ),
     (
         "scripts::list",
-        Coverage::No("scripts see packages through their own manifests; the list is for people"),
+        Coverage::No("packages see each other through their own manifests; the list is for people"),
     ),
     (
         "scripts::reload",
-        Coverage::No("a script must not reload the host it runs in"),
+        Coverage::No("a package must not reload the host it runs in"),
     ),
     (
         "scripts::run",
-        Coverage::No("scripts call other packages' functions with `vett.fn.call`"),
-    ),
-    (
-        "scripts::stubs",
-        Coverage::No("declarations are for editors, not for running scripts"),
+        Coverage::No("commands are run by people, through `vett run`"),
     ),
     (
         "scripts::journal",
-        Coverage::No("the journal audits scripts; scripts must not read or depend on it"),
+        Coverage::No("the journal audits packages; packages must not read or depend on it"),
     ),
 ];
 
 // ---- projects -------------------------------------------------------------------------
 
 /// A project: its name, id, root or `owner/name`.
-#[derive(Debug, Clone, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectArg {
     pub project: String,
 }
@@ -168,14 +164,14 @@ async fn remove_preview(_cx: &Cx, args: &ProjectArg) -> Result<serde_json::Value
 // ---- selection ------------------------------------------------------------------------
 
 /// A profile of a project.
-#[derive(Debug, Clone, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProfileArgs {
     pub project: String,
     pub name: String,
 }
 
 /// Sets the default profile for a kind of work, for a project or (without one) the user.
-#[derive(Debug, Clone, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetDefaultArgs {
     /// `task`, `review` or `build`.
     pub kind: String,
@@ -186,7 +182,7 @@ pub struct SetDefaultArgs {
 }
 
 /// Forgets the default profile for a kind of work, for a project or (without one) the user.
-#[derive(Debug, Clone, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForgetDefaultArgs {
     /// `task`, `review` or `build`.
     pub kind: String,
@@ -195,7 +191,7 @@ pub struct ForgetDefaultArgs {
 }
 
 /// What to resolve: a project, a kind of work and the explicit choices.
-#[derive(Debug, Clone, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolveArgs {
     pub project: String,
     /// `task`, `review` or `build`.
@@ -276,7 +272,7 @@ async fn selection_resolve(cx: &Cx, args: ResolveArgs) -> Result<ResolvedSelecti
 // ---- settings -------------------------------------------------------------------------
 
 /// A setting to change, in a project or (without one) globally.
-#[derive(Debug, Clone, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SetSettingArgs {
     pub key: String,
     /// The value; a string is converted to the setting's type, as on the command line.
@@ -286,7 +282,7 @@ pub struct SetSettingArgs {
 }
 
 /// A setting to reset, in a project or (without one) globally.
-#[derive(Debug, Clone, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UnsetSettingArgs {
     pub key: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -390,7 +386,7 @@ async fn system_status(cx: &Cx) -> Result<StatusDto, PrimError> {
 }
 
 /// Whether to ask GitHub now rather than use the last known limits.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct LimitsArgs {
     #[serde(default)]
     pub fresh: bool,
@@ -488,7 +484,7 @@ mod tests {
 }
 
 /// Which daemon events to list.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, LuauType)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EventListArgs {
     /// Events after this sequence number (default: the newest `limit`).
     #[serde(default, skip_serializing_if = "Option::is_none")]

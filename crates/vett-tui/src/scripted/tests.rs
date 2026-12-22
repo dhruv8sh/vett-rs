@@ -1,32 +1,30 @@
-//! Tests of the scripted shell: widgets from Luau, their Luau types, rendering, and the shell
-//! as a state machine over real Luau view packages.
+//! Tests of the scripted shell: widgets from JSON, rendering, and the shell as a state machine
+//! over package views ([`vett_view::testing`]).
 
 use std::collections::BTreeMap;
-use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-use mlua::LuaSerdeExt;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
 use serde_json::{Map, Value as Json, json};
-use vett_engine::{ErrKind, LuauType, PrimError};
+use vett_engine::{ErrKind, PrimError};
 use vett_protocol::{
     ActionOutcome, ActionResponse, Catalogue, ClientMsg, Column, ConfirmToken, Diagnostic, Field,
     FieldKind as SchemaKind, ModelDelta, ModelError, ModelSnapshot, RequestId, Row, RowOp, RuleTag,
     Schema, ServerMsg, Severity, Surface, TabId, TabInfo, Value, ValueKind,
 };
-use vett_view::{KeyHelp, TabView, ViewHost};
+use vett_view::testing::{Fake, Views};
+use vett_view::{KeyHelp, TabView, ViewHost, ViewInput};
 
 use super::form::FormUi;
 use super::render::{self, Ctx, Drawn, duration, value_text};
 use super::shell::{HostFactory, Mode, NoticeKind, Out, ScriptedApp};
-use super::widget::{self, Node, Size, Tone, TuiWidget};
+use super::widget::{self, Size, Tone, TuiWidget};
 use crate::testutil::{find_text, line_text};
 
 // ------------------------------------------------------------------ helpers
@@ -36,18 +34,12 @@ fn nothing<T: std::fmt::Debug>(v: &[T]) {
     assert!(v.is_empty(), "expected nothing, got {v:?}");
 }
 
-/// Evaluates a Luau expression and converts it the way the view host does.
-fn luau(src: &str) -> Json {
-    let lua = mlua::Lua::new();
-    let v: mlua::Value = lua
-        .load(format!("return {src}"))
-        .eval()
-        .unwrap_or_else(|e| panic!("{src}: {e}"));
-    lua.from_value(v).unwrap()
+fn value(src: &str) -> Json {
+    serde_json::from_str(src).unwrap_or_else(|e| panic!("{src}: {e}"))
 }
 
 fn widget(src: &str) -> Result<TuiWidget, String> {
-    serde_json::from_value(luau(src)).map_err(|e| e.to_string())
+    serde_json::from_value(value(src)).map_err(|e| e.to_string())
 }
 
 fn ok(src: &str) -> TuiWidget {
@@ -129,11 +121,7 @@ fn now() -> jiff::Timestamp {
 
 /// A default-view instance (empty host) over `snapshot`, for renderer tests.
 async fn instance(snapshot: ModelSnapshot) -> TabView<TuiWidget> {
-    let dir = tempfile::tempdir().unwrap();
-    let host = ViewHost::builder(Surface::Tui)
-        .user_dir(&vett_lua::rooted(dir.path()))
-        .build()
-        .await;
+    let host = ViewHost::new(Surface::Tui);
     let mut v: TabView<TuiWidget> = host.open(info(snapshot.tab.as_ref(), 0)).await;
     v.apply_snapshot(snapshot);
     v
@@ -177,77 +165,172 @@ fn app_screen(app: &ScriptedApp, w: u16, h: u16) -> (Buffer, Drawn) {
     (t.backend().buffer().clone(), drawn)
 }
 
-// ------------------------------------------------------------------ packages
+// ------------------------------------------------------------------ views
 
-/// Writes a package `name` exporting `views` (`(export name, Luau view expression)`).
-fn package(root: &Path, name: &str, views: &[(&str, &str)]) {
-    let dir = root.join(name);
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut entries = String::new();
-    for (i, (export, src)) in views.iter().enumerate() {
-        std::fs::write(dir.join(format!("v{i}.luau")), format!("return {src}")).unwrap();
-        let _ = write!(entries, "[\"{export}\"] = require(\"./v{i}\"), ");
-    }
-    std::fs::write(
-        dir.join("init.luau"),
-        format!(
-            "return vett.package{{ name = \"{name}\", version = \"1.0.0\", views = {{ {entries} }} }}"
-        ),
-    )
-    .unwrap();
+/// A key handler's `{ effect: ... }`, or nothing.
+type Answer = vett_view::testing::Answer;
+
+fn table_and_hints() -> Json {
+    json!({ "type": "col", "sizes": [{ "fill": 1 }, { "len": 1 }],
+        "children": [{ "type": "table", "show_tags": true }, { "type": "hints" }] })
 }
 
-const ITEMS_VIEW: &str = r#"{
-  render = function(model)
-    return { type = "block", title = model.title .. " (" .. model.shown .. ")", child = {
-      type = "col", sizes = { { fill = 1 }, { len = 1 } },
-      children = { { type = "table", show_tags = true }, { type = "hints" } },
-    } }
-  end,
-  keys = {
-    d = { help = "delete", run = function() return { action = "delete" } end },
-    y = { help = "copy id", run = function(model) return { copy = model.focused.id } end },
-    o = { help = "other tab", run = function() return { open_tab = "other" } end },
-    u = { help = "open", run = function() return { open_url = "https://example.com" } end },
-    n = { help = "notify", run = function() return { notify = "hello" } end },
-    x = { help = "explode", run = function() error("boom") end },
-    L = { short = "longest", help = "a help text long enough that the help overlay must wrap it onto a second line and then still cut the rest of it with an ellipsis at the end", run = function() return {} end },
-  },
+fn items_view() -> Fake {
+    let mut view = Fake::new(|i| {
+        Ok(json!({ "type": "block",
+            "title": format!("{} ({})", i.model.title, i.model.shown),
+            "child": table_and_hints() }))
+    })
+    .keys(
+        &[
+            ("d", "delete"),
+            ("y", "copy id"),
+            ("o", "other tab"),
+            ("u", "open"),
+            ("n", "notify"),
+            ("x", "explode"),
+            (
+                "L",
+                "a help text long enough that the help overlay must wrap it onto a second line and then still cut the rest of it with an ellipsis at the end",
+            ),
+        ],
+        items_key,
+    );
+    view.keys.get_mut("L").unwrap().short = Some("longest".into());
+    view
+}
+
+fn items_key(key: &str, input: &ViewInput<'_>) -> Answer {
+    Ok(match key {
+        "d" => json!({ "action": "delete" }),
+        "y" => json!({ "copy": input.model.focused.map(|r| r.id.0.clone()) }),
+        "o" => json!({ "open_tab": "other" }),
+        "u" => json!({ "open_url": "https://example.com" }),
+        "n" => json!({ "notify": "hello" }),
+        "x" => return Err(PrimError::internal("boom")),
+        _ => Json::Null,
+    })
+}
+
+const FORM_VIEW: &str = r#"{ "type": "form", "id": "new",
+  "fields": [
+    { "key": "title", "label": "Title", "kind": "text", "required": true },
+    { "key": "token", "label": "Token", "kind": "secret" },
+    { "key": "kind", "label": "Kind", "kind": "select", "options": ["bug", "feat"] },
+    { "key": "draft", "label": "Draft", "kind": "check" },
+    { "key": "labels", "label": "Labels", "kind": "multi", "options": ["a", "b"] }
+  ],
+  "submit": { "label": "Create", "action": "create", "args": { "repo": "r" } }
 }"#;
 
-const FORM_VIEW: &str = r#"{
-  render = function(model, state)
-    return { type = "form", id = "new",
-      fields = {
-        { key = "title", label = "Title", kind = "text", required = true },
-        { key = "token", label = "Token", kind = "secret" },
-        { key = "kind", label = "Kind", kind = "select", options = { "bug", "feat" } },
-        { key = "draft", label = "Draft", kind = "check" },
-        { key = "labels", label = "Labels", kind = "multi", options = { "a", "b" } },
-      },
-      submit = { label = "Create", action = "create", args = { repo = "r" } },
-    }
-  end,
-}"#;
+fn form_view() -> Fake {
+    Fake::new(|_| Ok(value(FORM_VIEW)))
+}
 
-const BROKEN_VIEW: &str = r#"{ render = function() return { type = "text", txt = "typo" } end }"#;
+fn broken_view() -> Fake {
+    Fake::new(|_| Ok(json!({ "type": "text", "txt": "typo" })))
+}
+
+fn builds_view() -> Fake {
+    let mut view = Fake::new(|i| {
+        let mut side = json!({ "type": "empty", "text": "press i" });
+        if i.state["detail"] == json!(true)
+            && let Some(row) = i.model.focused
+        {
+            side = json!({ "type": "kv",
+                "pairs": [{ "key": "id", "value": row.id.0, "tone": "info" }] });
+        }
+        Ok(json!({ "type": "col", "sizes": [{ "fill": 1 }, { "len": 6 }, { "len": 1 }], "children": [
+            { "type": "split", "dir": "h", "ratio": 0.6,
+              "a": { "type": "block", "title": i.state["title"],
+                     "child": { "type": "table", "columns": ["name"] } },
+              "b": { "type": "block", "title": "Detail", "child": side } },
+            { "type": "form", "id": "note",
+              "fields": [{ "key": "text", "label": "Note", "kind": "text", "required": true }],
+              "submit": { "label": "Add", "action": "note" } },
+            { "type": "hints" },
+        ] }))
+    })
+    .keys(&[("i", "detail"), ("r", "rerun")], |key, i| {
+        Ok(match key {
+            "i" => json!({ "state": {
+                "detail": i.state["detail"] != json!(true),
+                "title": i.state["title"],
+            } }),
+            _ => json!({ "action": "rerun", "args": { "force": true } }),
+        })
+    });
+    view.init = |info| Ok(json!({ "detail": false, "title": info.title }));
+    view
+}
+
+/// A state value as text.
+fn shown(v: &Json) -> String {
+    v.as_str().map_or_else(|| v.to_string(), str::to_owned)
+}
+
+fn fx_view() -> Fake {
+    let mut view = Fake::new(|i| {
+        let (mode, last) = (shown(&i.state["mode"]), shown(&i.state["last"]));
+        Ok(json!({ "type": "text", "text": format!("mode={mode} last={last}") }))
+    })
+    .keys(
+        &[
+            ("t", "items for alpha"),
+            ("r", "refresh"),
+            ("e", "edit"),
+            ("a", "agent"),
+            ("s", "submit"),
+        ],
+        |key, _| {
+            Ok(match key {
+                "t" => json!({ "open_tab": { "tab": "items", "query": "project:alpha" } }),
+                "r" => json!({ "refresh": true }),
+                "e" => json!({ "launch": { "kind": "editor", "path": "/w/f.rs" } }),
+                "a" => json!({ "launch":
+                    { "kind": "agent", "path": "/w", "task": "t", "mode": "plan" } }),
+                _ => json!({ "action": "create", "state": { "mode": "form" } }),
+            })
+        },
+    );
+    view.on_result = |_, result| {
+        Ok(if result["ok"] == json!(true) {
+            let last = format!("{}:{}", shown(&result["action"]), shown(&result["value"]));
+            json!({ "state": { "last": last }, "notify": "closed" })
+        } else {
+            let last = format!("error:{}", shown(&result["error"]));
+            json!({ "state": { "mode": "form", "last": last } })
+        })
+    };
+    view
+}
+
+fn tui(views: &[(&str, Fake)]) -> Views {
+    views
+        .iter()
+        .fold(Views::new(Surface::Tui), |all, (tab, view)| {
+            all.with(tab, view.clone())
+        })
+}
 
 struct Harness {
-    _dir: tempfile::TempDir,
-    path: PathBuf,
+    /// What the next reload finds installed.
+    views: Arc<Mutex<Views>>,
     app: ScriptedApp,
 }
 
-fn factory(path: PathBuf) -> HostFactory {
+fn factory(views: Arc<Mutex<Views>>) -> HostFactory {
     Arc::new(move || {
-        let p = path.clone();
-        Box::pin(async move {
-            ViewHost::builder(Surface::Tui)
-                .user_dir(&vett_lua::rooted(&p))
-                .build()
-                .await
-        })
+        let host = views.lock().unwrap().host();
+        Box::pin(async move { host })
     })
+}
+
+async fn app_over(views: Views) -> Harness {
+    let views = Arc::new(Mutex::new(views));
+    let mut app = ScriptedApp::new(factory(views.clone())).await;
+    app.set_now(now());
+    Harness { views, app }
 }
 
 fn catalogue(rev: u64, tabs: Vec<TabInfo>) -> Catalogue {
@@ -255,26 +338,12 @@ fn catalogue(rev: u64, tabs: Vec<TabInfo>) -> Catalogue {
 }
 
 async fn harness() -> Harness {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().to_path_buf();
-    package(
-        &path,
-        "views",
-        &[
-            ("items.tui", ITEMS_VIEW),
-            ("new.tui", FORM_VIEW),
-            ("broken.tui", BROKEN_VIEW),
-        ],
-    );
-    let mut app = ScriptedApp::new(factory(path.clone())).await;
-    let d = app.host().host().diagnostics();
-    assert!(d.is_empty(), "{d:#?}");
-    app.set_now(now());
-    Harness {
-        _dir: dir,
-        path,
-        app,
-    }
+    app_over(tui(&[
+        ("items", items_view()),
+        ("new", form_view()),
+        ("broken", broken_view()),
+    ]))
+    .await
 }
 
 fn tabs() -> Vec<TabInfo> {
@@ -326,13 +395,12 @@ fn respond(id: RequestId, outcome: ActionOutcome) -> ServerMsg {
     ServerMsg::ActionResponse(ActionResponse { id, outcome })
 }
 
-// ------------------------------------------------------------------ widgets from Luau
+// ------------------------------------------------------------------ widgets from JSON
 
 #[test]
 fn layouts_decode() {
     let w = ok(
-        r#"{ type = "col", gap = 1, sizes = { { fill = 2 }, { len = 3 }, { pct = 20 } },
-            children = { { type = "text", text = "a" }, { type = "empty", text = "b" }, { type = "hints" } } }"#,
+        r#"{ "type": "col", "gap": 1, "sizes": [{ "fill": 2 }, { "len": 3 }, { "pct": 20 }], "children": [{ "type": "text", "text": "a" }, { "type": "empty", "text": "b" }, { "type": "hints" }] }"#,
     );
     let TuiWidget::Col {
         children,
@@ -346,14 +414,14 @@ fn layouts_decode() {
     assert_eq!(sizes.unwrap(), [Size::Fill(2), Size::Len(3), Size::Pct(20)]);
     assert_eq!(gap, Some(1));
     assert!(matches!(
-        ok(r#"{ type = "row", children = {} }"#),
+        ok(r#"{ "type": "row", "children": [] }"#),
         TuiWidget::Row { children, sizes: None, gap: None } if children.is_empty()
     ));
 }
 
 #[test]
 fn block_defaults_to_a_border() {
-    let w = ok(r#"{ type = "block", child = { type = "text", text = "x" } }"#);
+    let w = ok(r#"{ "type": "block", "child": { "type": "text", "text": "x" } }"#);
     assert!(matches!(
         w,
         TuiWidget::Block {
@@ -364,7 +432,7 @@ fn block_defaults_to_a_border() {
         }
     ));
     let w = ok(
-        r#"{ type = "block", title = "T", border = false, tone = "danger", child = { type = "hints" } }"#,
+        r#"{ "type": "block", "title": "T", "border": false, "tone": "danger", "child": { "type": "hints" } }"#,
     );
     assert!(matches!(
         w,
@@ -375,18 +443,18 @@ fn block_defaults_to_a_border() {
 #[test]
 fn split_decodes() {
     let w = ok(
-        r##"{ type = "split", dir = "v", ratio = 0.25, a = { type = "table" }, b = { type = "markdown", text = "# hi" } }"##,
+        r##"{ "type": "split", "dir": "v", "ratio": 0.25, "a": { "type": "table" }, "b": { "type": "markdown", "text": "# hi" } }"##,
     );
     assert!(
         matches!(w, TuiWidget::Split { dir: widget::Dir::V, ratio, .. } if (ratio - 0.25).abs() < 1e-9)
     );
-    assert!(err(r#"{ type = "split", dir = "x", ratio = 1, a = { type = "hints" }, b = { type = "hints" } }"#).contains("unknown variant `x`"));
+    assert!(err(r#"{ "type": "split", "dir": "x", "ratio": 1, "a": { "type": "hints" }, "b": { "type": "hints" } }"#).contains("unknown variant `x`"));
 }
 
 #[test]
 fn table_fields_are_optional() {
     assert_eq!(
-        ok(r#"{ type = "table" }"#),
+        ok(r#"{ "type": "table" }"#),
         TuiWidget::Table {
             columns: None,
             show_tags: None,
@@ -397,7 +465,7 @@ fn table_fields_are_optional() {
         }
     );
     assert_eq!(
-        ok(r#"{ type = "table", columns = { "name" }, show_tags = false, empty = "none" }"#),
+        ok(r#"{ "type": "table", "columns": ["name"], "show_tags": false, "empty": "none" }"#),
         TuiWidget::Table {
             columns: Some(vec!["name".into()]),
             show_tags: Some(false),
@@ -412,12 +480,12 @@ fn table_fields_are_optional() {
 #[test]
 fn content_widgets_decode() {
     assert!(matches!(
-        ok(r#"{ type = "list", cursor = 2, items = { { text = "a", tone = "info", badge = "new", id = "1" }, { text = "b" } } }"#),
+        ok(r#"{ "type": "list", "cursor": 2, "items": [{ "text": "a", "tone": "info", "badge": "new", "id": "1" }, { "text": "b" }] }"#),
         TuiWidget::List { items, cursor: Some(2) } if items.len() == 2 && items[0].tone == Some(Tone::Info)
     ));
     assert!(matches!(
         ok(
-            r#"{ type = "text", text = "t", tone = "muted", bold = true, dim = true, wrap = false }"#
+            r#"{ "type": "text", "text": "t", "tone": "muted", "bold": true, "dim": true, "wrap": false }"#
         ),
         TuiWidget::Text {
             bold: true,
@@ -428,57 +496,51 @@ fn content_widgets_decode() {
         }
     ));
     assert!(matches!(
-        ok(r#"{ type = "spans", spans = { { text = "a", tone = "success", bold = true }, { text = "b", dim = true } } }"#),
+        ok(r#"{ "type": "spans", "spans": [{ "text": "a", "tone": "success", "bold": true }, { "text": "b", "dim": true }] }"#),
         TuiWidget::Spans { spans } if spans.len() == 2 && spans[1].dim
     ));
     assert!(matches!(
-        ok(r#"{ type = "markdown", text = "**b**" }"#),
+        ok(r#"{ "type": "markdown", "text": "**b**" }"#),
         TuiWidget::Markdown { .. }
     ));
     assert!(matches!(
-        ok(r#"{ type = "badge", text = "ok", tone = "warning" }"#),
+        ok(r#"{ "type": "badge", "text": "ok", "tone": "warning" }"#),
         TuiWidget::Badge {
             tone: Some(Tone::Warning),
             ..
         }
     ));
     assert!(matches!(
-        ok(r#"{ type = "kv", pairs = { { key = "k", value = "v", tone = "danger" } } }"#),
+        ok(r#"{ "type": "kv", "pairs": [{ "key": "k", "value": "v", "tone": "danger" }] }"#),
         TuiWidget::Kv { pairs } if pairs[0].tone == Some(Tone::Danger)
     ));
     assert!(matches!(
-        ok(r#"{ type = "progress", value = 0.5, label = "half" }"#),
+        ok(r#"{ "type": "progress", "value": 0.5, "label": "half" }"#),
         TuiWidget::Progress { label: Some(_), .. }
     ));
     assert!(matches!(
-        ok(r#"{ type = "progress", value = 1 }"#),
+        ok(r#"{ "type": "progress", "value": 1 }"#),
         TuiWidget::Progress { label: None, .. }
     ));
     assert!(matches!(
-        ok(r#"{ type = "tree", cursor = 1, nodes = { { text = "root", children = { { text = "leaf", tone = "info", id = "l" } } } } }"#),
+        ok(r#"{ "type": "tree", "cursor": 1, "nodes": [{ "text": "root", "children": [{ "text": "leaf", "tone": "info", "id": "l" }] }] }"#),
         TuiWidget::Tree { nodes, cursor: Some(1) } if nodes[0].children.len() == 1
     ));
     assert_eq!(
-        ok(r#"{ type = "hints" }"#),
+        ok(r#"{ "type": "hints" }"#),
         TuiWidget::Hints { scope: None }
     );
     assert!(matches!(
-        ok(r#"{ type = "empty", text = "nothing" }"#),
+        ok(r#"{ "type": "empty", "text": "nothing" }"#),
         TuiWidget::Empty { .. }
     ));
 }
 
 #[test]
 fn forms_decode() {
-    let w = ok(r#"{ type = "form", id = "f",
-        fields = {
-          { key = "a", label = "A", kind = "text", required = true, value = "x" },
-          { key = "b", label = "B", kind = "secret" },
-          { key = "c", label = "C", kind = "select", options = { "1", "2" } },
-          { key = "d", label = "D", kind = "check", value = true },
-          { key = "e", label = "E", kind = "multi", options = { "x" }, value = { "x" } },
-        },
-        submit = { label = "Go", action = "go", args = { n = 1 } } }"#);
+    let w = ok(
+        r#"{ "type": "form", "id": "f", "fields": [{ "key": "a", "label": "A", "kind": "text", "required": true, "value": "x" }, { "key": "b", "label": "B", "kind": "secret" }, { "key": "c", "label": "C", "kind": "select", "options": ["1", "2"] }, { "key": "d", "label": "D", "kind": "check", "value": true }, { "key": "e", "label": "E", "kind": "multi", "options": ["x"], "value": ["x"] }], "submit": { "label": "Go", "action": "go", "args": { "n": 1 } } }"#,
+    );
     let TuiWidget::Form { id, fields, submit } = w else {
         panic!()
     };
@@ -488,88 +550,46 @@ fn forms_decode() {
     assert_eq!(fields[3].value, Some(json!(true)));
     assert_eq!(submit.args, Some(json!({ "n": 1 })));
     let e = err(
-        r#"{ type = "form", id = "f", fields = { { key = "a", label = "A", kind = "date" } }, submit = { label = "Go", action = "go" } }"#,
+        r#"{ "type": "form", "id": "f", "fields": [{ "key": "a", "label": "A", "kind": "date" }], "submit": { "label": "Go", "action": "go" } }"#,
     );
     assert!(e.contains("unknown variant `date`"), "{e}");
 }
 
 #[test]
 fn errors_name_what_is_wrong() {
-    let e = err(r#"{ type = "gauge" }"#);
+    let e = err(r#"{ "type": "gauge" }"#);
     assert!(e.contains("unknown variant `gauge`"), "{e}");
-    let e = err(r#"{ type = "text", txt = "x" }"#);
+    let e = err(r#"{ "type": "text", "txt": "x" }"#);
     assert!(e.contains("unknown field `txt`"), "{e}");
-    let e = err(r#"{ type = "text" }"#);
+    let e = err(r#"{ "type": "text" }"#);
     assert!(e.contains("missing field `text`"), "{e}");
-    let e = err(r#"{ type = "badge", text = "x", tone = "loud" }"#);
+    let e = err(r#"{ "type": "badge", "text": "x", "tone": "loud" }"#);
     assert!(e.contains("unknown variant `loud`"), "{e}");
     assert!(e.contains("muted"), "{e}");
-    let e = err(r#"{ type = "list", items = { { text = "a", colour = "red" } } }"#);
+    let e = err(r#"{ "type": "list", "items": [{ "text": "a", "colour": "red" }] }"#);
     assert!(e.contains("unknown field `colour`"), "{e}");
-    let e = err(r#"{ type = "col", children = { x = 1 } }"#);
-    assert!(e.contains("expected a list"), "{e}");
-    let e = err(r#"{ type = "row", children = {}, sizes = { { wide = 1 } } }"#);
+    let e = err(r#"{ "type": "col", "children": { "x": 1 } }"#);
+    assert!(e.contains("expected a sequence"), "{e}");
+    let e = err(r#"{ "type": "row", "children": [], "sizes": [{ "wide": 1 }] }"#);
     assert!(e.contains("unknown variant `wide`"), "{e}");
-    let e = err(r#"{ type = "hints", extra = 1 }"#);
+    let e = err(r#"{ "type": "hints", "extra": 1 }"#);
     assert!(e.contains("unknown field `extra`"), "{e}");
 }
 
 #[test]
 fn vett_view_points_at_the_bad_widget() {
     // The tree decode used by vett-view reports the deepest failing widget.
-    let tree = luau(
-        r#"{ type = "col", children = { { type = "text", text = "ok" }, { type = "badge", text = "x", tone = "loud" } } }"#,
+    let tree = value(
+        r#"{ "type": "col", "children": [{ "type": "text", "text": "ok" }, { "type": "badge", "text": "x", "tone": "loud" }] }"#,
     );
     let e = serde_json::from_value::<TuiWidget>(tree).unwrap_err();
     assert!(e.to_string().contains("loud"), "{e}");
 }
 
 #[test]
-fn every_luau_type_compiles() {
-    let lua = mlua::Lua::new();
-    let decls = [
-        TuiWidget::luau_decl(),
-        format!("type T = {}", Tone::luau_type()),
-        format!("type T = {}", Size::luau_type()),
-        format!("type T = {}", widget::Dir::luau_type()),
-        format!("type T = {}", widget::ListItem::luau_type()),
-        format!("type T = {}", widget::Span::luau_type()),
-        format!("type T = {}", widget::Pair::luau_type()),
-        format!("type T = {}", widget::TreeNode::luau_type()),
-        format!("type T = {}", widget::FormFieldSpec::luau_type()),
-        format!("type T = {}", widget::Submit::luau_type()),
-        format!("type T = {}", widget::FieldKind::luau_type()),
-        format!("type T = {}", widget::Side::luau_type()),
-        format!("type T = {}", widget::TabSelect::luau_type()),
-    ];
-    for d in &decls {
-        lua.load(d.as_str())
-            .into_function()
-            .unwrap_or_else(|e| panic!("{d}\n{e}"));
-    }
-    let decl = TuiWidget::luau_decl();
-    for t in [
-        "col", "row", "block", "split", "table", "list", "text", "spans", "markdown", "badge",
-        "kv", "progress", "tree", "form", "hints", "empty", "grid", "tabs", "scroll", "card",
-        "sidebar", "overlay", "spacer",
-    ] {
-        assert!(decl.contains(&format!("type: \"{t}\"")), "{t} in {decl}");
-    }
-    assert!(decl.contains("children: { TuiWidget }"), "{decl}");
-    // A layout tree type-checks against the declaration.
-    let src = format!(
-        "{decl}\nlocal w: TuiWidget = {{ type = \"tabs\", selected = 1, pages = {{ {{ title = \"a\", child = {{ type = \"spacer\" }} }} }} }}\nreturn w"
-    );
-    lua.load(&src)
-        .into_function()
-        .unwrap_or_else(|e| panic!("{src}\n{e}"));
-    assert_eq!(Node::luau_type(), "TuiWidget");
-}
-
-#[test]
 fn trees_find_their_forms_and_tables() {
     let w = ok(
-        r#"{ type = "split", dir = "h", ratio = 0.5, a = { type = "table" }, b = { type = "block", child = { type = "form", id = "f", fields = {}, submit = { label = "s", action = "a" } } } }"#,
+        r#"{ "type": "split", "dir": "h", "ratio": 0.5, "a": { "type": "table" }, "b": { "type": "block", "child": { "type": "form", "id": "f", "fields": [], "submit": { "label": "s", "action": "a" } } } }"#,
     );
     assert!(w.has_table());
     assert_eq!(w.forms().len(), 1);
@@ -578,17 +598,15 @@ fn trees_find_their_forms_and_tables() {
 #[test]
 fn layout_widgets_decode() {
     assert!(matches!(
-        ok(r#"{ type = "grid", columns = 3, gap = 1, row_height = 4, children = { { type = "spacer" } } }"#),
+        ok(r#"{ "type": "grid", "columns": 3, "gap": 1, "row_height": 4, "children": [{ "type": "spacer" }] }"#),
         TuiWidget::Grid { columns: 3, gap: Some(1), row_height: Some(4), children } if children.len() == 1
     ));
     assert!(matches!(
-        ok(r#"{ type = "grid", columns = 2, children = {} }"#),
+        ok(r#"{ "type": "grid", "columns": 2, "children": [] }"#),
         TuiWidget::Grid { children, .. } if children.is_empty()
     ));
     let w = ok(
-        r#"{ type = "tabs", selected = 2, select = { state_key = "page" }, pages = {
-            { title = "A", child = { type = "text", text = "a" } },
-            { title = "B", badge = "3", tone = "danger", child = { type = "text", text = "b" } } } }"#,
+        r#"{ "type": "tabs", "selected": 2, "select": { "state_key": "page" }, "pages": [{ "title": "A", "child": { "type": "text", "text": "a" } }, { "title": "B", "badge": "3", "tone": "danger", "child": { "type": "text", "text": "b" } }] }"#,
     );
     let TuiWidget::Tabs {
         pages,
@@ -601,12 +619,12 @@ fn layout_widgets_decode() {
     assert_eq!(sel.state_key, "page");
     assert_eq!(pages[1].tone, Some(Tone::Danger));
     assert!(matches!(
-        ok(r#"{ type = "tabs", selected = 1, pages = {} }"#),
+        ok(r#"{ "type": "tabs", "selected": 1, "pages": [] }"#),
         TuiWidget::Tabs { pages, .. } if pages.is_empty()
     ));
     assert!(matches!(
         ok(
-            r#"{ type = "scroll", offset = 3, max_height = 10, child = { type = "markdown", text = "x" } }"#
+            r#"{ "type": "scroll", "offset": 3, "max_height": 10, "child": { "type": "markdown", "text": "x" } }"#
         ),
         TuiWidget::Scroll {
             offset: Some(3),
@@ -616,7 +634,7 @@ fn layout_widgets_decode() {
     ));
     assert!(matches!(
         ok(
-            r#"{ type = "card", title = "Open", value = "3", subtitle = "of 4", tone = "info", child = { type = "progress", value = 0.5 } }"#
+            r#"{ "type": "card", "title": "Open", "value": "3", "subtitle": "of 4", "tone": "info", "child": { "type": "progress", "value": 0.5 } }"#
         ),
         TuiWidget::Card {
             value: Some(_),
@@ -627,7 +645,7 @@ fn layout_widgets_decode() {
         }
     ));
     assert!(matches!(
-        ok(r#"{ type = "card", title = "x" }"#),
+        ok(r#"{ "type": "card", "title": "x" }"#),
         TuiWidget::Card {
             value: None,
             child: None,
@@ -636,7 +654,7 @@ fn layout_widgets_decode() {
     ));
     assert!(matches!(
         ok(
-            r#"{ type = "sidebar", width = 10, position = "right", side = { type = "hints" }, main = { type = "table" } }"#
+            r#"{ "type": "sidebar", "width": 10, "position": "right", "side": { "type": "hints" }, "main": { "type": "table" } }"#
         ),
         TuiWidget::Sidebar {
             width: Some(10),
@@ -646,7 +664,7 @@ fn layout_widgets_decode() {
     ));
     assert!(matches!(
         ok(
-            r#"{ type = "overlay", width = 50, height = 40, title = "Sure?", child = { type = "table" }, top = { type = "text", text = "y/n" } }"#
+            r#"{ "type": "overlay", "width": 50, "height": 40, "title": "Sure?", "child": { "type": "table" }, "top": { "type": "text", "text": "y/n" } }"#
         ),
         TuiWidget::Overlay {
             width: Some(50),
@@ -655,49 +673,49 @@ fn layout_widgets_decode() {
         }
     ));
     assert_eq!(
-        ok(r#"{ type = "spacer" }"#),
+        ok(r#"{ "type": "spacer" }"#),
         TuiWidget::Spacer { size: None }
     );
     assert_eq!(
-        ok(r#"{ type = "spacer", size = 2 }"#),
+        ok(r#"{ "type": "spacer", "size": 2 }"#),
         TuiWidget::Spacer { size: Some(2) }
     );
 }
 
 #[test]
 fn layout_widget_errors_name_what_is_wrong() {
-    let e = err(r#"{ type = "grid", columns = 0, children = {} }"#);
+    let e = err(r#"{ "type": "grid", "columns": 0, "children": [] }"#);
     assert!(e.contains("whole number from 1"), "{e}");
-    let e = err(r#"{ type = "grid", columns = 1.5, children = {} }"#);
+    let e = err(r#"{ "type": "grid", "columns": 1.5, "children": [] }"#);
     assert!(e.contains("whole number from 1"), "{e}");
-    let e = err(r#"{ type = "grid", children = {} }"#);
+    let e = err(r#"{ "type": "grid", "children": [] }"#);
     assert!(e.contains("missing field `columns`"), "{e}");
-    let e = err(r#"{ type = "tabs", selected = 0, pages = {} }"#);
+    let e = err(r#"{ "type": "tabs", "selected": 0, "pages": [] }"#);
     assert!(e.contains("whole number from 1"), "{e}");
     let e = err(
-        r#"{ type = "tabs", selected = 1, pages = { { title = "a", child = { type = "hints" }, icon = "x" } } }"#,
+        r#"{ "type": "tabs", "selected": 1, "pages": [{ "title": "a", "child": { "type": "hints" }, "icon": "x" }] }"#,
     );
     assert!(e.contains("unknown field `icon`"), "{e}");
-    let e = err(r#"{ type = "tabs", selected = 1, pages = {}, select = { key = "p" } }"#);
+    let e = err(r#"{ "type": "tabs", "selected": 1, "pages": [], "select": { "key": "p" } }"#);
     assert!(e.contains("unknown field `key`"), "{e}");
-    let e = err(r#"{ type = "tabs", selected = 1, pages = { x = 1 } }"#);
-    assert!(e.contains("expected a list"), "{e}");
+    let e = err(r#"{ "type": "tabs", "selected": 1, "pages": { "x": 1 } }"#);
+    assert!(e.contains("expected a sequence"), "{e}");
     let e = err(
-        r#"{ type = "sidebar", position = "top", side = { type = "hints" }, main = { type = "hints" } }"#,
+        r#"{ "type": "sidebar", "position": "top", "side": { "type": "hints" }, "main": { "type": "hints" } }"#,
     );
     assert!(e.contains("unknown variant `top`"), "{e}");
-    let e = err(r#"{ type = "overlay", child = { type = "hints" } }"#);
+    let e = err(r#"{ "type": "overlay", "child": { "type": "hints" } }"#);
     assert!(e.contains("missing field `top`"), "{e}");
-    let e = err(r#"{ type = "card", title = "t", colour = "red" }"#);
+    let e = err(r#"{ "type": "card", "title": "t", "colour": "red" }"#);
     assert!(e.contains("unknown field `colour`"), "{e}");
-    let e = err(r#"{ type = "spacer", width = 1 }"#);
+    let e = err(r#"{ "type": "spacer", "width": 1 }"#);
     assert!(e.contains("unknown field `width`"), "{e}");
-    let e = err(r#"{ type = "scroll" }"#);
+    let e = err(r#"{ "type": "scroll" }"#);
     assert!(e.contains("missing field `child`"), "{e}");
 }
 
 const FORM: &str =
-    r#"{ type = "form", id = "%s", fields = {}, submit = { label = "s", action = "a" } }"#;
+    r#"{ "type": "form", "id": "%s", "fields": [], "submit": { "label": "s", "action": "a" } }"#;
 
 fn form_src(id: &str) -> String {
     FORM.replace("%s", id)
@@ -706,11 +724,7 @@ fn form_src(id: &str) -> String {
 #[test]
 fn forms_inside_layout_containers_are_found() {
     let src = format!(
-        r#"{{ type = "overlay", title = "t",
-            child = {{ type = "grid", columns = 2, children = {{ {g}, {{ type = "card", title = "c", child = {c} }} }} }},
-            top = {{ type = "tabs", selected = 2, pages = {{
-                {{ title = "hidden", child = {hidden} }},
-                {{ title = "shown", child = {{ type = "sidebar", side = {side}, main = {{ type = "scroll", child = {main} }} }} }} }} }} }}"#,
+        r#"{{ "type": "overlay", "title": "t", "child": {{ "type": "grid", "columns": 2, "children": [{g}, {{ "type": "card", "title": "c", "child": {c} }}] }}, "top": {{ "type": "tabs", "selected": 2, "pages": [{{ "title": "hidden", "child": {hidden} }}, {{ "title": "shown", "child": {{ "type": "sidebar", "side": {side}, "main": {{ "type": "scroll", "child": {main} }} }} }}] }} }}"#,
         g = form_src("grid"),
         c = form_src("card"),
         hidden = form_src("hidden"),
@@ -728,7 +742,7 @@ fn forms_inside_layout_containers_are_found() {
         .collect();
     assert_eq!(ids, ["grid", "card", "side", "main"]);
     let right = ok(&format!(
-        r#"{{ type = "sidebar", position = "right", side = {}, main = {} }}"#,
+        r#"{{ "type": "sidebar", "position": "right", "side": {}, "main": {} }}"#,
         form_src("side"),
         form_src("main")
     ));
@@ -744,8 +758,7 @@ async fn draw_src(src: &str, w: u16, h: u16) -> Buffer {
 #[tokio::test]
 async fn grid_places_cells_left_to_right_then_down() {
     let buf = draw_src(
-        r#"{ type = "grid", columns = 2, gap = 0, children = {
-            { type = "text", text = "A" }, { type = "text", text = "B" }, { type = "text", text = "C" } } }"#,
+        r#"{ "type": "grid", "columns": 2, "gap": 0, "children": [{ "type": "text", "text": "A" }, { "type": "text", "text": "B" }, { "type": "text", "text": "C" }] }"#,
         20,
         4,
     )
@@ -754,8 +767,7 @@ async fn grid_places_cells_left_to_right_then_down() {
     assert_eq!(find_text(&buf, "B"), Some((10, 0)));
     assert_eq!(find_text(&buf, "C"), Some((0, 2)));
     let buf = draw_src(
-        r#"{ type = "grid", columns = 2, gap = 0, row_height = 1, children = {
-            { type = "text", text = "A" }, { type = "text", text = "B" }, { type = "text", text = "C" } } }"#,
+        r#"{ "type": "grid", "columns": 2, "gap": 0, "row_height": 1, "children": [{ "type": "text", "text": "A" }, { "type": "text", "text": "B" }, { "type": "text", "text": "C" }] }"#,
         20,
         4,
     )
@@ -766,9 +778,7 @@ async fn grid_places_cells_left_to_right_then_down() {
 #[tokio::test]
 async fn tabs_show_titles_and_only_the_selected_page() {
     let buf = draw_src(
-        r#"{ type = "tabs", selected = 2, pages = {
-            { title = "Overview", child = { type = "text", text = "first page" } },
-            { title = "Checks", badge = "2", tone = "danger", child = { type = "text", text = "second page" } } } }"#,
+        r#"{ "type": "tabs", "selected": 2, "pages": [{ "title": "Overview", "child": { "type": "text", "text": "first page" } }, { "title": "Checks", "badge": "2", "tone": "danger", "child": { "type": "text", "text": "second page" } }] }"#,
         40,
         4,
     )
@@ -786,7 +796,7 @@ async fn tabs_show_titles_and_only_the_selected_page() {
     assert!(!buf[(x, y)].modifier.contains(Modifier::REVERSED));
     // Past the end shows the last page.
     let buf = draw_src(
-        r#"{ type = "tabs", selected = 9, pages = { { title = "A", child = { type = "text", text = "a!" } }, { title = "B", child = { type = "text", text = "b!" } } } }"#,
+        r#"{ "type": "tabs", "selected": 9, "pages": [{ "title": "A", "child": { "type": "text", "text": "a!" } }, { "title": "B", "child": { "type": "text", "text": "b!" } }] }"#,
         20,
         3,
     )
@@ -798,7 +808,7 @@ async fn tabs_show_titles_and_only_the_selected_page() {
 async fn scroll_clips_at_the_offset_with_a_scrollbar() {
     let text: Vec<String> = (1..=20).map(|i| format!("line{i:02}")).collect();
     let src = format!(
-        r#"{{ type = "scroll", offset = 5, child = {{ type = "text", text = "{}" }} }}"#,
+        r#"{{ "type": "scroll", "offset": 5, "child": {{ "type": "text", "text": "{}" }} }}"#,
         text.join("\\n")
     );
     let buf = draw_src(&src, 12, 4).await;
@@ -810,18 +820,18 @@ async fn scroll_clips_at_the_offset_with_a_scrollbar() {
     let bar: String = (0..4).map(|y| buf[(11, y)].symbol().to_owned()).collect();
     assert!(bar.trim() != "", "scrollbar in {s:?}");
     // An offset past the end stops at the last screenful; short content has no bar.
-    let src = src.replace("offset = 5", "offset = 99");
+    let src = src.replace("\"offset\": 5", "\"offset\": 99");
     let buf = draw_src(&src, 12, 4).await;
     assert!(line_text(&buf, 3).starts_with("line20"), "{}", screen(&buf));
     let buf = draw_src(
-        r#"{ type = "scroll", child = { type = "text", text = "short" } }"#,
+        r#"{ "type": "scroll", "child": { "type": "text", "text": "short" } }"#,
         12,
         4,
     )
     .await;
     assert_eq!(buf[(11, 0)].symbol(), " ");
     // max_height caps the area.
-    let src = src.replace("offset = 99", "max_height = 2");
+    let src = src.replace("\"offset\": 99", "\"max_height\": 2");
     let buf = draw_src(&src, 12, 4).await;
     assert!(screen(&buf).contains("line02") && !screen(&buf).contains("line03"));
 }
@@ -829,7 +839,7 @@ async fn scroll_clips_at_the_offset_with_a_scrollbar() {
 #[tokio::test]
 async fn card_shows_title_value_and_subtitle_in_its_tone() {
     let buf = draw_src(
-        r#"{ type = "card", title = "Open", value = "12", subtitle = "of 20", tone = "danger" }"#,
+        r#"{ "type": "card", "title": "Open", "value": "12", "subtitle": "of 20", "tone": "danger" }"#,
         16,
         5,
     )
@@ -845,7 +855,7 @@ async fn card_shows_title_value_and_subtitle_in_its_tone() {
     assert_eq!(buf[(x, y)].fg, Color::Red);
     assert!(buf[(x, y)].modifier.contains(Modifier::BOLD));
     let buf = draw_src(
-        r#"{ type = "card", title = "P", child = { type = "text", text = "inside" } }"#,
+        r#"{ "type": "card", "title": "P", "child": { "type": "text", "text": "inside" } }"#,
         16,
         4,
     )
@@ -856,7 +866,7 @@ async fn card_shows_title_value_and_subtitle_in_its_tone() {
 #[tokio::test]
 async fn sidebar_has_a_fixed_width_on_either_side() {
     let buf = draw_src(
-        r#"{ type = "sidebar", width = 6, side = { type = "text", text = "SIDE" }, main = { type = "text", text = "MAIN" } }"#,
+        r#"{ "type": "sidebar", "width": 6, "side": { "type": "text", "text": "SIDE" }, "main": { "type": "text", "text": "MAIN" } }"#,
         30,
         2,
     )
@@ -864,7 +874,7 @@ async fn sidebar_has_a_fixed_width_on_either_side() {
     assert_eq!(find_text(&buf, "SIDE"), Some((0, 0)));
     assert_eq!(find_text(&buf, "MAIN"), Some((6, 0)));
     let buf = draw_src(
-        r#"{ type = "sidebar", width = 6, position = "right", side = { type = "text", text = "SIDE" }, main = { type = "text", text = "MAIN" } }"#,
+        r#"{ "type": "sidebar", "width": 6, "position": "right", "side": { "type": "text", "text": "SIDE" }, "main": { "type": "text", "text": "MAIN" } }"#,
         30,
         2,
     )
@@ -872,7 +882,7 @@ async fn sidebar_has_a_fixed_width_on_either_side() {
     assert_eq!(find_text(&buf, "MAIN"), Some((0, 0)));
     assert_eq!(find_text(&buf, "SIDE"), Some((24, 0)));
     let buf = draw_src(
-        r#"{ type = "sidebar", side = { type = "text", text = "S" }, main = { type = "text", text = "M" } }"#,
+        r#"{ "type": "sidebar", "side": { "type": "text", "text": "S" }, "main": { "type": "text", "text": "M" } }"#,
         40,
         1,
     )
@@ -884,7 +894,7 @@ async fn sidebar_has_a_fixed_width_on_either_side() {
 async fn overlay_is_centred_over_its_base() {
     let base: Vec<String> = (0..10).map(|_| "x".repeat(40)).collect();
     let src = format!(
-        r#"{{ type = "overlay", width = 50, height = 50, title = "Sure?", child = {{ type = "text", text = "{}" }}, top = {{ type = "text", text = "TOP" }} }}"#,
+        r#"{{ "type": "overlay", "width": 50, "height": 50, "title": "Sure?", "child": {{ "type": "text", "text": "{}" }}, "top": {{ "type": "text", "text": "TOP" }} }}"#,
         base.join("\\n")
     );
     let buf = draw_src(&src, 40, 10).await;
@@ -906,7 +916,7 @@ async fn overlay_is_centred_over_its_base() {
 #[tokio::test]
 async fn spacer_takes_its_size_in_a_col() {
     let buf = draw_src(
-        r#"{ type = "col", children = { { type = "text", text = "top" }, { type = "spacer", size = 2 }, { type = "text", text = "bottom" } }, sizes = { { len = 1 } } }"#,
+        r#"{ "type": "col", "children": [{ "type": "text", "text": "top" }, { "type": "spacer", "size": 2 }, { "type": "text", "text": "bottom" }], "sizes": [{ "len": 1 }] }"#,
         20,
         6,
     )
@@ -915,7 +925,7 @@ async fn spacer_takes_its_size_in_a_col() {
     // The spacer is 2 rows; the rest fills.
     assert_eq!(find_text(&buf, "bottom"), Some((0, 3)));
     let buf = draw_src(
-        r#"{ type = "row", children = { { type = "spacer", size = 4 }, { type = "text", text = "R" } } }"#,
+        r#"{ "type": "row", "children": [{ "type": "spacer", "size": 4 }, { "type": "text", "text": "R" }] }"#,
         20,
         1,
     )
@@ -1016,7 +1026,7 @@ async fn value_cells_render_in_the_table() {
         col("tags", "Tags", ValueKind::List),
     ];
     let v = instance(s).await;
-    let (buf, _) = draw_tree(&ok(r#"{ type = "table" }"#), &v, &FormUi::default(), 90, 4);
+    let (buf, _) = draw_tree(&ok(r#"{ "type": "table" }"#), &v, &FormUi::default(), 90, 4);
     let text = screen(&buf);
     for want in ["When", "2m ago", "1m 30s", "home", "open", "x, y"] {
         assert!(text.contains(want), "{want} in\n{text}");
@@ -1043,7 +1053,7 @@ async fn table_draws_cursor_selection_and_tags() {
     v.move_cursor(vett_view::Move::Down);
     v.toggle_selection();
     v.move_cursor(vett_view::Move::Up);
-    let (buf, drawn) = draw_tree(&ok(r#"{ type = "table" }"#), &v, &FormUi::default(), 30, 6);
+    let (buf, drawn) = draw_tree(&ok(r#"{ "type": "table" }"#), &v, &FormUi::default(), 30, 6);
     assert_eq!(drawn.table_height, Some(5));
     assert!(line_text(&buf, 0).contains("Name"));
     assert!(buf[(0, 0)].modifier.contains(Modifier::BOLD));
@@ -1063,7 +1073,7 @@ async fn table_draws_cursor_selection_and_tags() {
     assert!(buf[(x, y)].modifier.contains(Modifier::REVERSED));
     // Without tags.
     let (buf, _) = draw_tree(
-        &ok(r#"{ type = "table", show_tags = false }"#),
+        &ok(r#"{ "type": "table", "show_tags": false }"#),
         &v,
         &FormUi::default(),
         30,
@@ -1076,7 +1086,7 @@ async fn table_draws_cursor_selection_and_tags() {
 async fn table_picks_columns_and_says_when_empty() {
     let v = instance(snap("items", 1, vec![row("a", "alpha")])).await;
     let (buf, _) = draw_tree(
-        &ok(r#"{ type = "table", columns = { "project", "name" } }"#),
+        &ok(r#"{ "type": "table", "columns": ["project", "name"] }"#),
         &v,
         &FormUi::default(),
         40,
@@ -1090,7 +1100,7 @@ async fn table_picks_columns_and_says_when_empty() {
     assert!(line_text(&buf, 1).contains("alpha"));
     let v = instance(snap("items", 1, vec![])).await;
     let (buf, _) = draw_tree(
-        &ok(r#"{ type = "table", empty = "all clear" }"#),
+        &ok(r#"{ "type": "table", "empty": "all clear" }"#),
         &v,
         &FormUi::default(),
         40,
@@ -1107,7 +1117,7 @@ async fn model_errors_show_above_the_table() {
         kind: None,
     });
     let v = instance(s).await;
-    let (buf, _) = draw_tree(&ok(r#"{ type = "table" }"#), &v, &FormUi::default(), 40, 4);
+    let (buf, _) = draw_tree(&ok(r#"{ "type": "table" }"#), &v, &FormUi::default(), 40, 4);
     assert!(line_text(&buf, 0).contains("error: gh is down"));
     assert!(line_text(&buf, 1).contains("Name"));
 }
@@ -1116,22 +1126,20 @@ async fn model_errors_show_above_the_table() {
 async fn layout_honours_sizes_and_gap() {
     let v = instance(snap("items", 1, vec![])).await;
     let tree = ok(
-        r#"{ type = "row", gap = 2, sizes = { { len = 5 }, { fill = 1 } },
-        children = { { type = "text", text = "LEFT" }, { type = "text", text = "RIGHT" } } }"#,
+        r#"{ "type": "row", "gap": 2, "sizes": [{ "len": 5 }, { "fill": 1 }], "children": [{ "type": "text", "text": "LEFT" }, { "type": "text", "text": "RIGHT" }] }"#,
     );
     let (buf, _) = draw_tree(&tree, &v, &FormUi::default(), 30, 1);
     assert_eq!(find_text(&buf, "LEFT"), Some((0, 0)));
     assert_eq!(find_text(&buf, "RIGHT"), Some((7, 0)));
     let tree = ok(
-        r#"{ type = "col", sizes = { { len = 1 }, { pct = 50 }, { fill = 1 } },
-        children = { { type = "text", text = "A" }, { type = "text", text = "B" }, { type = "text", text = "C" } } }"#,
+        r#"{ "type": "col", "sizes": [{ "len": 1 }, { "pct": 50 }, { "fill": 1 }], "children": [{ "type": "text", "text": "A" }, { "type": "text", "text": "B" }, { "type": "text", "text": "C" }] }"#,
     );
     let (buf, _) = draw_tree(&tree, &v, &FormUi::default(), 5, 11);
     assert_eq!(find_text(&buf, "A"), Some((0, 0)));
     assert_eq!(find_text(&buf, "B"), Some((0, 1)));
     assert_eq!(find_text(&buf, "C"), Some((0, 7)));
     let tree = ok(
-        r#"{ type = "split", dir = "h", ratio = 0.25, a = { type = "text", text = "A" }, b = { type = "text", text = "B" } }"#,
+        r#"{ "type": "split", "dir": "h", "ratio": 0.25, "a": { "type": "text", "text": "A" }, "b": { "type": "text", "text": "B" } }"#,
     );
     let (buf, _) = draw_tree(&tree, &v, &FormUi::default(), 40, 1);
     assert_eq!(find_text(&buf, "B"), Some((10, 0)));
@@ -1141,17 +1149,7 @@ async fn layout_honours_sizes_and_gap() {
 async fn blocks_lists_trees_and_text_render() {
     let v = instance(snap("items", 1, vec![])).await;
     let tree = ok(
-        r##"{ type = "block", title = "Panel", tone = "warning", child = {
-        type = "col", children = {
-          { type = "list", cursor = 2, items = { { text = "one" }, { text = "two", badge = "b", tone = "info" } } },
-          { type = "tree", nodes = { { text = "root", children = { { text = "kid" } } } } },
-          { type = "kv", pairs = { { key = "branch", value = "main", tone = "success" } } },
-          { type = "spans", spans = { { text = "bold", bold = true }, { text = " plain" } } },
-          { type = "badge", text = "B", tone = "danger" },
-          { type = "progress", value = 0.5 },
-          { type = "markdown", text = "# Head\n- item **strong**" },
-          { type = "empty", text = "void" },
-        } } }"##,
+        r##"{ "type": "block", "title": "Panel", "tone": "warning", "child": { "type": "col", "children": [{ "type": "list", "cursor": 2, "items": [{ "text": "one" }, { "text": "two", "badge": "b", "tone": "info" }] }, { "type": "tree", "nodes": [{ "text": "root", "children": [{ "text": "kid" }] }] }, { "type": "kv", "pairs": [{ "key": "branch", "value": "main", "tone": "success" }] }, { "type": "spans", "spans": [{ "text": "bold", "bold": true }, { "text": " plain" }] }, { "type": "badge", "text": "B", "tone": "danger" }, { "type": "progress", "value": 0.5 }, { "type": "markdown", "text": "# Head\n- item **strong**" }, { "type": "empty", "text": "void" }] } }"##,
     );
     let (buf, _) = draw_tree(&tree, &v, &FormUi::default(), 40, 40);
     let s = screen(&buf);
@@ -1206,13 +1204,7 @@ async fn hints_show_view_and_builtin_keys() {
 #[tokio::test]
 async fn forms_render_masked_and_focused() {
     let mut v = instance(snap("new", 1, vec![])).await;
-    let tree = ok(FORM_VIEW
-        .split_once("return ")
-        .unwrap()
-        .1
-        .rsplit_once("\n  end")
-        .unwrap()
-        .0);
+    let tree = ok(FORM_VIEW);
     v.form_set("new", "title", json!("hello")).unwrap();
     v.form_set("new", "token", json!("pw")).unwrap();
     v.form_set("new", "draft", json!(true)).unwrap();
@@ -1589,15 +1581,9 @@ async fn reload_rebuilds_views_and_resubscribes() {
     h.app.key(key('/')).await;
     h.app.key(key('a')).await;
     h.app.key(code(KeyCode::Enter)).await;
-    // The package changes on disk, then the daemon reloads.
-    package(
-        &h.path,
-        "views",
-        &[(
-            "items.tui",
-            r#"{ render = function() return { type = "text", text = "v2" } end }"#,
-        )],
-    );
+    // The package changes, then the daemon reloads.
+    let v2 = Fake::new(|_| Ok(json!({ "type": "text", "text": "v2" })));
+    *h.views.lock().unwrap() = tui(&[("items", v2)]);
     let out = h
         .app
         .server(ServerMsg::Catalogue(catalogue(2, tabs())))
@@ -1649,7 +1635,7 @@ async fn diagnostics_toggle_in_a_panel() {
             diagnostics: vec![Diagnostic {
                 source: "loader".into(),
                 package: Some("prs".into()),
-                file: Some("init.luau".into()),
+                file: Some("package.ron".into()),
                 line: Some(3),
                 message: "unexpected symbol".into(),
                 severity: Severity::Error,
@@ -1662,7 +1648,7 @@ async fn diagnostics_toggle_in_a_panel() {
     let (buf, _) = app_screen(&h.app, 80, 16);
     let s = screen(&buf);
     assert!(s.contains("Diagnostics"), "{s}");
-    assert!(s.contains("prs:init.luau:3: unexpected symbol"), "{s}");
+    assert!(s.contains("prs:package.ron:3: unexpected symbol"), "{s}");
     h.app.key(key('D')).await;
     assert!(!h.app.showing_diagnostics());
 }
@@ -1827,43 +1813,12 @@ async fn esc_leaves_the_form_and_tab_returns() {
     assert_eq!(h.app.active(), Some(&TabId::from("new")));
 }
 
-/// A whole session: a real Luau package with state, keys and a form, a fake daemon feeding
+/// A whole session: a package view with state, keys and a form, a fake daemon feeding
 /// snapshots and answering actions.
 #[tokio::test]
 #[allow(clippy::too_many_lines, reason = "one whole session")]
-async fn end_to_end_with_a_real_package() {
-    let dir = tempfile::tempdir().unwrap();
-    package(
-        dir.path(),
-        "builds",
-        &[(
-            "builds.tui",
-            r#"{
-              init = function(info) return { detail = false, title = info.title } end,
-              render = function(model, state)
-                local side = { type = "empty", text = "press i" }
-                if state.detail and model.focused then
-                  side = { type = "kv", pairs = { { key = "id", value = model.focused.id, tone = "info" } } }
-                end
-                return { type = "col", sizes = { { fill = 1 }, { len = 6 }, { len = 1 } }, children = {
-                  { type = "split", dir = "h", ratio = 0.6,
-                    a = { type = "block", title = state.title, child = { type = "table", columns = { "name" } } },
-                    b = { type = "block", title = "Detail", child = side } },
-                  { type = "form", id = "note", fields = { { key = "text", label = "Note", kind = "text", required = true } },
-                    submit = { label = "Add", action = "note" } },
-                  { type = "hints" },
-                } }
-              end,
-              keys = {
-                i = { help = "detail", run = function(model, state)
-                  return { state = { detail = not state.detail, title = state.title } }
-                end },
-                r = { help = "rerun", run = function(model) return { action = "rerun", args = { force = true } } end },
-              },
-            }"#,
-        )],
-    );
-    let mut app = ScriptedApp::new(factory(dir.path().to_path_buf())).await;
+async fn end_to_end_with_a_package_view() {
+    let mut app = app_over(tui(&[("builds", builds_view())])).await.app;
     let mut builds = info("builds", 0);
     builds.title = "Builds".into();
     let out = app
@@ -1952,46 +1907,15 @@ async fn end_to_end_with_a_real_package() {
 
 // ------------------------------------------------------------------ newer effects
 
-const FX_VIEW: &str = r#"{
-  render = function(model, state)
-    return { type = "text", text = "mode=" .. tostring(state.mode) .. " last=" .. tostring(state.last) }
-  end,
-  keys = {
-    t = { help = "items for alpha", run = function() return { open_tab = { tab = "items", query = "project:alpha" } } end },
-    r = { help = "refresh", run = function() return { refresh = true } end },
-    e = { help = "edit", run = function() return { launch = { kind = "editor", path = "/w/f.rs" } } end },
-    a = { help = "agent", run = function() return { launch = { kind = "agent", path = "/w", task = "t", mode = "plan" } } end },
-    s = { help = "submit", run = function(model, state) return { action = "create", state = { mode = "form" } } end },
-  },
-  on_result = function(model, state, result)
-    if result.ok then
-      return { state = { last = result.action .. ":" .. tostring(result.value) }, notify = "closed" }
-    end
-    return { state = { mode = "form", last = "error:" .. result.error } }
-  end,
-}"#;
-
 async fn fx() -> Harness {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().to_path_buf();
-    package(
-        &path,
-        "views",
-        &[("fx.tui", FX_VIEW), ("items.tui", ITEMS_VIEW)],
-    );
-    let mut app = ScriptedApp::new(factory(path.clone())).await;
-    let d = app.host().host().diagnostics();
-    assert!(d.is_empty(), "{d:#?}");
-    app.connect(
-        catalogue(1, vec![info("fx", 0), info("items", 1)]),
-        Vec::new(),
-    )
-    .await;
-    Harness {
-        _dir: dir,
-        path,
-        app,
-    }
+    let mut h = app_over(tui(&[("fx", fx_view()), ("items", items_view())])).await;
+    h.app
+        .connect(
+            catalogue(1, vec![info("fx", 0), info("items", 1)]),
+            Vec::new(),
+        )
+        .await;
+    h
 }
 
 fn tree_text(app: &ScriptedApp) -> String {
@@ -2051,12 +1975,12 @@ async fn launches_reach_the_runtime_and_report_back() {
 async fn on_result_tells_the_view_how_its_action_ended() {
     let mut h = fx().await;
     let id = action_id(&h.app.key(key('s')).await);
-    assert_eq!(tree_text(&h.app), "mode=form last=nil");
+    assert_eq!(tree_text(&h.app), "mode=form last=null");
     h.app
         .server(respond(id, ActionOutcome::Done { result: json!(7) }))
         .await;
     // The view closed its form and its notify won over the shell's "done".
-    assert_eq!(tree_text(&h.app), "mode=nil last=create:7");
+    assert_eq!(tree_text(&h.app), "mode=null last=create:7");
     assert_eq!(h.app.notice().unwrap().text, "closed");
 
     let id = action_id(&h.app.key(key('s')).await);
@@ -2084,7 +2008,7 @@ async fn on_result_waits_for_the_confirmed_answer() {
             },
         ))
         .await;
-    assert_eq!(tree_text(&h.app), "mode=form last=nil");
+    assert_eq!(tree_text(&h.app), "mode=form last=null");
     let out = h.app.key(key('y')).await;
     let [ClientMsg::Confirm(c)] = sent(&out).as_slice() else {
         panic!("{out:?}")
@@ -2097,7 +2021,7 @@ async fn on_result_waits_for_the_confirmed_answer() {
             },
         ))
         .await;
-    assert_eq!(tree_text(&h.app), "mode=nil last=create:ok");
+    assert_eq!(tree_text(&h.app), "mode=null last=create:ok");
 }
 
 #[tokio::test]
@@ -2176,29 +2100,11 @@ fn hints_shorten_then_collapse_into_a_more_marker() {
 
 #[tokio::test]
 async fn a_long_hints_line_never_overflows_a_narrow_screen() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut keys = String::new();
-    for k in many_keys() {
-        let _ = write!(
-            keys,
-            r#"["{}"] = {{ help = "{}", run = function() return {{}} end }}, "#,
-            k.key, k.help
-        );
-    }
-    package(
-        dir.path(),
-        "items",
-        &[(
-            "items.tui",
-            &format!(
-                r#"{{ render = function() return {{ type = "col", sizes = {{ {{ fill = 1 }}, {{ len = 1 }} }}, children = {{ {{ type = "table" }}, {{ type = "hints" }} }} }} end, keys = {{ {keys} }} }}"#
-            ),
-        )],
-    );
-    let host = ViewHost::builder(Surface::Tui)
-        .user_dir(&vett_lua::rooted(dir.path()))
-        .build()
-        .await;
+    let mut view = Fake::new(|_| Ok(table_and_hints()));
+    let keys: Vec<(String, String)> = many_keys().into_iter().map(|k| (k.key, k.help)).collect();
+    let keys: Vec<(&str, &str)> = keys.iter().map(|(k, h)| (k.as_str(), h.as_str())).collect();
+    view = view.keys(&keys, |_, _| Ok(Json::Null));
+    let host = tui(&[("items", view)]).host();
     let mut v: TabView<TuiWidget> = host.open(info("items", 0)).await;
     v.apply_snapshot(snap("items", 1, vec![]));
     let tree = v.render().await.unwrap();
@@ -2233,9 +2139,7 @@ async fn a_long_hints_line_never_overflows_a_narrow_screen() {
 
 #[tokio::test]
 async fn rows_of_badges_clip_with_an_ellipsis() {
-    let src = r#"{ type = "row", children = {
-        { type = "badge", text = "alpha" }, { type = "badge", text = "beta" },
-        { type = "text", text = "日本語テキスト" }, { type = "badge", text = "gamma" } } }"#;
+    let src = r#"{ "type": "row", "children": [{ "type": "badge", "text": "alpha" }, { "type": "badge", "text": "beta" }, { "type": "text", "text": "日本語テキスト" }, { "type": "badge", "text": "gamma" }] }"#;
     for w in [4_u16, 9, 14, 17, 22, 30] {
         let buf = draw_src(src, w, 1).await;
         let line = line_text(&buf, 0);
@@ -2345,7 +2249,7 @@ async fn table_draws_column_lines_and_aligns_text() {
     let v = instance(model).await;
     let width = 42;
     let (buf, _) = draw_tree(
-        &ok(r#"{ type = "table" }"#),
+        &ok(r#"{ "type": "table" }"#),
         &v,
         &FormUi::default(),
         width,
@@ -2375,7 +2279,7 @@ async fn table_draws_column_lines_and_aligns_text() {
     );
 
     let (buf, _) = draw_tree(
-        &ok(r#"{ type = "table", lines = false, align = "left" }"#),
+        &ok(r#"{ "type": "table", "lines": false, "align": "left" }"#),
         &v,
         &FormUi::default(),
         width,
@@ -2390,7 +2294,7 @@ async fn table_draws_column_lines_and_aligns_text() {
     );
 
     let (buf, _) = draw_tree(
-        &ok(r#"{ type = "table", align = "right" }"#),
+        &ok(r#"{ "type": "table", "align": "right" }"#),
         &v,
         &FormUi::default(),
         width,
@@ -2403,7 +2307,7 @@ async fn table_draws_column_lines_and_aligns_text() {
         Some(rule - 2),
         "right: against the column spacing before the rule"
     );
-    let e = err(r#"{ type = "table", align = "middle" }"#);
+    let e = err(r#"{ "type": "table", "align": "middle" }"#);
     assert!(e.contains("middle"), "{e}");
 }
 
@@ -2422,18 +2326,20 @@ async fn the_empty_body_says_loading_until_packages_are_known() {
         .await;
     let (buf, _) = app_screen(&h.app, 120, 10);
     let text = screen(&buf);
-    assert!(!text.contains("vett lua sync"), "{text}");
-    // No tabs at all: the sync hint.
+    assert!(!text.contains("no packages are installed"), "{text}");
+    // No tabs at all: the install hint.
     h.app.connect(catalogue(2, vec![]), Vec::new()).await;
     let (buf, _) = app_screen(&h.app, 120, 10);
-    assert!(screen(&buf).contains("vett lua sync"), "{}", screen(&buf));
+    assert!(
+        screen(&buf).contains("no packages are installed"),
+        "{}",
+        screen(&buf)
+    );
 }
 
 #[tokio::test]
 async fn empty_states_say_loading_until_the_first_refresh() {
-    let src = r#"{ type = "col", children = {
-        { type = "table", empty = "no rows here" },
-        { type = "empty", text = "nothing selected" } } }"#;
+    let src = r#"{ "type": "col", "children": [{ "type": "table", "empty": "no rows here" }, { "type": "empty", "text": "nothing selected" }] }"#;
     let loading = instance(snap("t", 0, vec![])).await;
     assert!(loading.loading());
     let text = screen(&draw_tree(&ok(src), &loading, &FormUi::default(), 40, 6).0);
@@ -2474,7 +2380,7 @@ async fn the_bar_shows_view_keys_and_collapses_the_global_ones() {
 #[tokio::test]
 async fn table_always_shows_boxes() {
     let v = instance(snap("t", 1, vec![row("a", "alpha")])).await;
-    let (buf, _) = draw_tree(&ok(r#"{ type = "table" }"#), &v, &FormUi::default(), 30, 3);
+    let (buf, _) = draw_tree(&ok(r#"{ "type": "table" }"#), &v, &FormUi::default(), 30, 3);
     assert!(screen(&buf).contains("[ ]"), "{}", screen(&buf));
 }
 
@@ -2661,8 +2567,7 @@ async fn pages_lists_and_overlays_take_clicks_where_they_are_drawn() {
     let v = instance(snap("t", 1, vec![])).await;
     let hits = |src: &str| draw_tree(&ok(src), &v, &FormUi::default(), 40, 10).1.hits;
     let h = hits(
-        r#"{ type = "tabs", selected = 1, select = { state_key = "page" }, pages = {
-            { title = "One", child = { type = "text", text = "1" } }, { title = "Two", child = { type = "text", text = "2" } } } }"#,
+        r#"{ "type": "tabs", "selected": 1, "select": { "state_key": "page" }, "pages": [{ "title": "One", "child": { "type": "text", "text": "1" } }, { "title": "Two", "child": { "type": "text", "text": "2" } }] }"#,
     );
     assert!(
         matches!(mouse::at(&h, 2, 0), Some(Click::Page { index: 1, .. })),
@@ -2676,9 +2581,7 @@ async fn pages_lists_and_overlays_take_clicks_where_they_are_drawn() {
 
     // In a scroll: offset by what is scrolled away, and clipped to the area.
     let h = hits(
-        r#"{ type = "block", child = { type = "scroll", offset = 1, max_height = 2, child = { type = "list", items = {
-            { text = "a", effect = { notify = "a" } }, { text = "b", effect = { notify = "b" } },
-            { text = "c", effect = { notify = "c" } }, { text = "d", effect = { notify = "d" } } } } } }"#,
+        r#"{ "type": "block", "child": { "type": "scroll", "offset": 1, "max_height": 2, "child": { "type": "list", "items": [{ "text": "a", "effect": { "notify": "a" } }, { "text": "b", "effect": { "notify": "b" } }, { "text": "c", "effect": { "notify": "c" } }, { "text": "d", "effect": { "notify": "d" } }] } } }"#,
     );
     assert_eq!(
         mouse::at(&h, 2, 1),
@@ -2692,8 +2595,7 @@ async fn pages_lists_and_overlays_take_clicks_where_they_are_drawn() {
 
     // An overlay covers what is under it; beside it closes.
     let h = hits(
-        r#"{ type = "overlay", width = 50, height = 50, top = { type = "text", text = "top" },
-            child = { type = "list", items = { { text = "a", effect = { notify = "a" } } } } }"#,
+        r#"{ "type": "overlay", "width": 50, "height": 50, "top": { "type": "text", "text": "top" }, "child": { "type": "list", "items": [{ "text": "a", "effect": { "notify": "a" } }] } }"#,
     );
     assert_eq!(mouse::at(&h, 0, 0), Some(&Click::Key("esc".into())));
     assert_eq!(mouse::at(&h, 20, 5), Some(&Click::Nothing));

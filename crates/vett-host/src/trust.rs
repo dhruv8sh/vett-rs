@@ -5,7 +5,7 @@
 //! hash pins which program was approved; a changed binary, or a manifest asking for more,
 //! does not run until approved again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, Read};
@@ -15,12 +15,50 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use vett_engine::Caps;
 
-use crate::files::{FileError, write_atomic};
+use crate::files::{FileError, Manifest, write_atomic};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approval {
     pub hash: String,
     pub permissions: Vec<String>,
+    #[serde(default)]
+    pub exec: Vec<String>,
+    #[serde(default)]
+    pub plugins: Vec<String>,
+}
+
+/// What a package asks vett for, as the person approves it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Grant {
+    pub caps: Caps,
+    /// Programs it may run.
+    pub exec: BTreeSet<String>,
+    /// Method plugins: name, command line, and the hash of a program the package ships.
+    pub plugins: BTreeSet<String>,
+}
+
+impl Grant {
+    /// What `manifest` (in `dir`) asks for.
+    pub fn of(dir: &Path, manifest: &Manifest) -> Result<Self, String> {
+        let plugins = manifest
+            .plugins
+            .iter()
+            .map(|p| {
+                let mut wanted = p.describe();
+                if let Some(program) = p.local_program(dir) {
+                    let hash =
+                        hash_file(&program).map_err(|e| format!("{}: {e}", program.display()))?;
+                    let _ = write!(wanted, " [sha256 {hash}]");
+                }
+                Ok(wanted)
+            })
+            .collect::<Result<_, String>>()?;
+        Ok(Self {
+            caps: manifest.caps()?,
+            exec: manifest.exec.iter().cloned().collect(),
+            plugins,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -51,18 +89,23 @@ impl TrustStore {
     }
 
     /// Whether the binary is the approved one and asks for no more than was approved.
-    pub fn allows(&self, name: &str, hash: &str, caps: Caps) -> bool {
+    pub fn allows(&self, name: &str, hash: &str, grant: &Grant) -> bool {
         self.get(name).is_some_and(|a| {
-            a.hash == hash && Caps::parse_all(&a.permissions).is_ok_and(|ok| ok.contains(caps))
+            a.hash == hash
+                && Caps::parse_all(&a.permissions).is_ok_and(|ok| ok.contains(grant.caps))
+                && grant.exec.iter().all(|p| a.exec.contains(p))
+                && grant.plugins.iter().all(|p| a.plugins.contains(p))
         })
     }
 
-    pub fn approve(&mut self, name: &str, hash: &str, caps: Caps) -> Result<(), FileError> {
+    pub fn approve(&mut self, name: &str, hash: &str, grant: &Grant) -> Result<(), FileError> {
         self.stored.packages.insert(
             name.to_owned(),
             Approval {
                 hash: hash.to_owned(),
-                permissions: caps.names().map(str::to_owned).collect(),
+                permissions: grant.caps.names().map(str::to_owned).collect(),
+                exec: grant.exec.iter().cloned().collect(),
+                plugins: grant.plugins.iter().cloned().collect(),
             },
         );
         self.save()
@@ -120,13 +163,27 @@ mod tests {
         assert!(hash.starts_with("ba7816bf"), "{hash}");
         let file = d.path().join("trust.json");
         let mut store = TrustStore::load(file.clone()).unwrap();
-        assert!(!store.allows("p", &hash, Caps::empty()));
-        store.approve("p", &hash, Caps::UI | Caps::EXEC).unwrap();
+        let grant = |caps| Grant {
+            caps,
+            ..Grant::default()
+        };
+        assert!(!store.allows("p", &hash, &grant(Caps::empty())));
+        store
+            .approve("p", &hash, &grant(Caps::UI | Caps::EXEC))
+            .unwrap();
         let mut store = TrustStore::load(file).unwrap();
-        assert!(store.allows("p", &hash, Caps::UI));
-        assert!(!store.allows("p", &hash, Caps::AGENT), "asks for more");
-        assert!(!store.allows("p", "other", Caps::UI));
+        assert!(store.allows("p", &hash, &grant(Caps::UI)));
+        assert!(
+            !store.allows("p", &hash, &grant(Caps::AGENT)),
+            "asks for more"
+        );
+        assert!(!store.allows("p", "other", &grant(Caps::UI)));
+        let more = Grant {
+            exec: ["rm".to_owned()].into(),
+            ..grant(Caps::EXEC)
+        };
+        assert!(!store.allows("p", &hash, &more), "a new program");
         assert!(store.forget("p").unwrap());
-        assert!(!store.allows("p", &hash, Caps::UI));
+        assert!(!store.allows("p", &hash, &grant(Caps::UI)));
     }
 }

@@ -15,8 +15,6 @@ vett-api.workspace = true
 vett-client.workspace = true
 vett-launch.workspace = true
 vett-engine.workspace = true
-vett-lua.workspace = true
-vett-packages.workspace = true
 vett-paths.workspace = true
 vett-protocol.workspace = true
 vett-view.workspace = true
@@ -30,7 +28,6 @@ serde_json.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
-mlua.workspace = true
 tempfile.workspace = true
 
 [lints]

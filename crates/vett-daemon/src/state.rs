@@ -112,14 +112,12 @@ pub struct Inner {
     pub update: Arc<UpdateService>,
     pub costs: Arc<CostService>,
     pub agent: Arc<dyn AgentLocator>,
-    /// Desktop notifications, for scripts (`notify.send`).
+    /// Desktop notifications, for packages (`notify.send`).
     pub notifier: Arc<dyn vett_core::ports::Notifier>,
-    /// The Luau host and tab models, once started (`crate::scripting`).
-    pub scripting: std::sync::OnceLock<Arc<crate::scripting::Scripting>>,
-    /// The package executables, once started (`crate::packages`).
-    pub packages: std::sync::OnceLock<Arc<crate::packages::Packages>>,
-    /// Mutating calls and previews, whoever made them.
-    pub journal: Arc<vett_engine::Journal>,
+    /// The packages and tab models, once started (`crate::packages`).
+    pub packages: std::sync::OnceLock<Arc<crate::packages::PackageRuntime>>,
+    /// The package executables, when they are the package host (`crate::executables`).
+    pub executables: std::sync::OnceLock<Arc<crate::executables::ExecutableHost>>,
     pub events: Arc<EventLog>,
     pub bus: broadcast::Sender<Event>,
     last_seq: Arc<AtomicU64>,
@@ -151,7 +149,7 @@ pub struct Inner {
 #[derive(Clone)]
 pub struct AppState(Arc<Inner>);
 
-/// A handle to the daemon state that does not keep it alive: what the script host holds,
+/// A handle to the daemon state that does not keep it alive: what a package host holds,
 /// so the state, the host and the host's services never form a cycle.
 #[derive(Clone)]
 pub struct WeakState(std::sync::Weak<Inner>);
@@ -515,9 +513,8 @@ impl AppState {
             costs,
             agent: ports.agent,
             notifier: ports.notifier.clone(),
-            scripting: std::sync::OnceLock::new(),
             packages: std::sync::OnceLock::new(),
-            journal: Arc::new(vett_engine::Journal::new(crate::scripting::JOURNAL_CAP)),
+            executables: std::sync::OnceLock::new(),
             events,
             bus,
             last_seq,

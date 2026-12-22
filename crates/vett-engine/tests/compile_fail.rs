@@ -1,4 +1,4 @@
-//! Every misuse of `#[primitive]` and `#[derive(LuauType)]` is a compile error with a clear
+//! Every misuse of `#[primitive]` is a compile error with a clear
 //! message. The expected messages live next to each case in `tests/ui/*.stderr`.
 
 #[test]

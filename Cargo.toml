@@ -16,9 +16,7 @@ members = [
   "crates/vett-engine",
   "crates/vett-host",
   "crates/vett-launch",
-  "crates/vett-lua",
   "crates/vett-model",
-  "crates/vett-packages",
   "crates/vett-paths",
   "crates/vett-plugin",
   "crates/vett-primitive-macro",
@@ -47,9 +45,7 @@ default-members = [
   "crates/vett-engine",
   "crates/vett-host",
   "crates/vett-launch",
-  "crates/vett-lua",
   "crates/vett-model",
-  "crates/vett-packages",
   "crates/vett-paths",
   "crates/vett-plugin",
   "crates/vett-primitive-macro",
@@ -83,14 +79,12 @@ vett-engine = { version = "0.4.1", path = "crates/vett-engine" }
 vett-forge-gh = { version = "0.4.1", path = "crates/adapters/vett-forge-gh" }
 vett-host = { version = "0.4.1", path = "crates/vett-host" }
 vett-launch = { version = "0.4.1", path = "crates/vett-launch" }
-vett-lua = { version = "0.4.1", path = "crates/vett-lua" }
 vett-paths = { version = "0.4.1", path = "crates/vett-paths" }
 vett-primitive-macro = { version = "0.4.1", path = "crates/vett-primitive-macro" }
 vett-plugin = { version = "0.4.1", path = "crates/vett-plugin" }
 vett-proc = { version = "0.4.1", path = "crates/vett-proc" }
 vett-protocol = { version = "0.4.1", path = "crates/vett-protocol" }
 vett-model = { version = "0.4.1", path = "crates/vett-model" }
-vett-packages = { version = "0.4.1", path = "crates/vett-packages" }
 vett-query = { version = "0.4.1", path = "crates/vett-query" }
 vett-sdk = { version = "0.4.1", path = "crates/vett-sdk" }
 vett-store-sqlite = { version = "0.4.1", path = "crates/adapters/vett-store-sqlite" }
@@ -101,9 +95,7 @@ vett-vcs-git = { version = "0.4.1", path = "crates/adapters/vett-vcs-git" }
 vett-view = { version = "0.4.1", path = "crates/vett-view" }
 
 anyhow = "1"
-include_dir = "0.7"
 bitflags = { version = "2.13", features = ["serde"] }
-mlua = { version = "0.12", features = ["luau", "vendored", "async", "send", "serialize"] }
 proc-macro2 = "1"
 proptest = "1.11"
 quote = "1"
@@ -163,11 +155,3 @@ unsafe_code = "forbid"
 [profile.dist]
 inherits = "release"
 lto = "thin"
-
-# Luau is C compiled by mlua-sys's build script: unoptimised, every daemon start and
-# every view call in dev builds and tests is several times slower.
-[profile.dev.package.mlua-sys]
-opt-level = 3
-
-[profile.dev.package.luau0-src]
-opt-level = 3

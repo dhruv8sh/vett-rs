@@ -12,9 +12,14 @@ only what it may ask **vett** to do. Approve a package only if you would run its
 yourself.
 
 Approval records the binary's SHA-256 and the permissions. vett runs a private copy of the
-binary with that hash. If the binary changes, or `package.ron` asks for more, the package
-stops until you approve it again. Approval does not cover the package's `config.ron`, or
-files its binary reads or runs.
+binary with that hash. If the binary changes, or `package.ron` asks for more (a permission,
+a program in `exec`, a method plugin), the package stops until you approve it again. A method
+plugin's program is hashed too when it ships in the package directory; one found on `PATH` or
+by absolute path is not. Approval does not cover the package's `config.ron`, or anything else
+its binary reads or runs.
+
+Dry runs and read-only loading hold only for what goes through vett: a package's own side
+effects are not intercepted.
 
 ## Files
 
@@ -94,6 +99,8 @@ later) has its default, and an empty list disables it.
     binary: "vett-reviews",       // relative to this directory
     permissions: ["forge_read", "forge_write", "ui"],
     exports: ["open_review"],     // callable as reviews.open_review
+    exec: ["git"],                // programs vett may run for it (needs "exec")
+    plugins: [(name: "jira", command: ["bin/jira-plugin"], env: ["JIRA_TOKEN"])],
     timeout_secs: 120,            // optional
 )
 ```
@@ -105,6 +112,10 @@ later) has its default, and an empty list disables it.
 - `plugin` is needed to call another package (`Call`). The called function runs with the
   **called** package's permissions.
 - `ui` is needed to show a tab (`Open`).
+- `exec` allows `exec.run` only for the programs listed in `exec`: a bare name matches by
+  name, a path must be written exactly. With none listed, nothing runs.
+- `plugins` (needs `plugin`) are method plugins the daemon starts; their methods become
+  `plugin.<name>.<method>` primitives. Plugin names are shared by all packages.
 
 `config.ron` beside it is passed to the package at start, as JSON.
 
@@ -141,6 +152,26 @@ Rules the daemon applies:
 - A package that exits or writes something that is not a message is restarted with backoff,
   and left stopped after 5 failures in a row until it or its files change.
 - Events are delivered one at a time; past 240 a minute, or 256 waiting, they are dropped.
+
+## How packages appear in the daemon
+
+- A tab a package declares is a tab model like any other: the TUI and desktop app get its
+  rows, deltas, actions and confirmation over the tab-model socket. `source` is called as a
+  dry run nobody watches; an action is dry-run first and runs live after any confirmation.
+  `invalidate` refreshes it. Tab rows are not scoped by project.
+- Exported functions are commands: `vett run package.function`, or `POST /v1/scripts/run`.
+- Daemon events reach the packages that subscribe to them, except `project.registered` and
+  `project.removed`, which reload the packages instead.
+
+### Views
+
+`vett-view` draws tabs through a `ViewSource`. No frontend has a daemon-backed one yet, so
+package tabs use each surface's default view and `render`, `command` and `input` below have
+no caller. A `ViewSource` over this API needs three things `vett-view` does not give a view
+today: the drawing area (`ViewContext.size`), a place to ask the person to confirm a
+`needs_confirmation` outcome, and the keys from `GET /v1/packages`. The mapping is
+`View::keys` from the tab's commands, `View::render` to `render` (with `ViewInput::model` and
+`state`) and `View::key` to `command`, whose result is the effects object.
 
 ## The daemon API for frontends
 
