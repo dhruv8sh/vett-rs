@@ -388,6 +388,14 @@ pub enum TuiWidget {
         #[serde(default)]
         title: Option<String>,
     },
+    /// Direct drawing, in cells; see [`vett_view::CanvasOp`].
+    Canvas {
+        #[serde(deserialize_with = "vett_view::canvas_ops")]
+        ops: Vec<vett_view::CanvasOp>,
+        /// Keys that go to the view as input while the canvas shows.
+        #[serde(default, deserialize_with = "vett_view::canvas_keys")]
+        keys: Vec<String>,
+    },
     /// Empty space; in a `col` or `row` without a size for it, `size` cells.
     Spacer {
         #[serde(default)]
@@ -402,6 +410,17 @@ impl TuiWidget {
         self.walk(&mut |w| {
             if matches!(w, TuiWidget::Form { .. }) {
                 out.push(w);
+            }
+        });
+        out
+    }
+
+    /// The keys the shown canvases take.
+    pub fn captured_keys(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        self.walk(&mut |w| {
+            if let TuiWidget::Canvas { keys, .. } = w {
+                out.extend(keys.iter().map(String::as_str));
             }
         });
         out

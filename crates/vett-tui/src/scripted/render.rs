@@ -20,7 +20,7 @@ use super::widget::{
     Align, Dir, FieldKind, FormFieldSpec, ListItem, Node, Page, Side, Size, Tone, TreeNode,
     TuiWidget, selected_page,
 };
-use crate::theme::{KEY, badge_style, tone_style};
+use crate::theme::{badge_style, key_style, tone_style};
 
 /// What a tree is drawn from besides itself.
 pub struct Ctx<'a> {
@@ -39,6 +39,8 @@ pub struct Ctx<'a> {
 pub struct Drawn {
     /// Rows of the first table's body, for the view's window height.
     pub table_height: Option<u16>,
+    /// The area the tab's view drew in.
+    pub body: Rect,
     /// What can be clicked, in drawing order: the last one at a point is on top.
     pub hits: Vec<Hit>,
 }
@@ -255,6 +257,16 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
             let line = hints_scoped(cx.keys, *scope, cx.model.title, area.width);
             super::mouse::keys(&line, area, Click::Key, &mut out.hits);
             line.render(area, buf);
+        }
+        TuiWidget::Canvas { ops, .. } => {
+            out.hit(
+                area,
+                Click::Canvas {
+                    x: area.x,
+                    y: area.y,
+                },
+            );
+            super::canvas::draw(ops, area, buf);
         }
         TuiWidget::Empty { text } => Paragraph::new(loading_or(cx, text).to_owned().dim())
             .centered()
@@ -894,7 +906,7 @@ fn inline(s: &str) -> Vec<RSpan<'static>> {
         }
         let inner = after[..end].to_owned();
         out.push(if marker == "`" {
-            RSpan::styled(inner, KEY)
+            RSpan::styled(inner, key_style())
         } else {
             RSpan::from(inner).bold()
         });
@@ -929,7 +941,7 @@ fn hint_spans(groups: &[(String, String)]) -> Vec<RSpan<'static>> {
         if !spans.is_empty() {
             spans.push(RSpan::from("  "));
         }
-        spans.push(RSpan::styled(ks.clone(), KEY));
+        spans.push(RSpan::styled(ks.clone(), key_style()));
         if !help.is_empty() {
             spans.push(RSpan::from(format!(" {help}")).dim());
         }
@@ -1028,7 +1040,7 @@ pub fn hints_fit(keys: &[KeyHelp], width: u16) -> Line<'static> {
     }
     if more <= width {
         spans.push(RSpan::styled("… ", Style::new().dim()));
-        spans.push(RSpan::styled("?", KEY));
+        spans.push(RSpan::styled("?", key_style()));
         spans.push(RSpan::from(" more").dim());
     } else if width > 0 {
         spans = vec![RSpan::from("…").dim()];
@@ -1210,7 +1222,7 @@ fn form(
         let label = format!("{}{}", f.label, if f.required { "*" } else { "" });
         let mut label = RSpan::from(format!("{label:<w$}  "));
         if focused {
-            label = label.bold().patch_style(crate::theme::KEY);
+            label = label.bold().patch_style(crate::theme::key_style());
         }
         let v = field_value(values, f);
         let mut line = vec![label];

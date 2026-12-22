@@ -23,7 +23,10 @@ use vett_protocol::{
     ActionOutcome, Catalogue, ClientMsg, Confirm, ConfirmToken, Diagnostic, RequestId, ServerMsg,
     Severity, Surface, TabId, TabInfo,
 };
-use vett_view::{Effect, FormField, Move, Scope, TabView, ViewError, ViewHost};
+use vett_view::{
+    Confirmation, Effect, FormField, Input, Move, Scope, TabView, UiConfig, ViewError, ViewEvent,
+    ViewHost,
+};
 
 use super::form::{
     FormUi, Popup, Target, field_value, focusables, form_fields, insert_char, remove_char,
@@ -32,7 +35,7 @@ use super::keys::key_name;
 use super::mouse::{self, Click, Hit};
 use super::render::{self, Ctx, Drawn};
 use super::widget::{FieldKind, FormFieldSpec, TuiWidget};
-use crate::theme::KEY;
+use crate::theme::key_style;
 
 /// Builds the view host (again after a reload, so changed packages take effect).
 pub type HostFactory =
@@ -49,21 +52,6 @@ pub enum Out {
     Launch(vett_view::Launch),
     Quit,
 }
-
-/// The shell's own keys, for the help screen.
-pub const GLOBAL_KEYS: &[(&str, &str)] = &[
-    ("tab/shift+tab", "next / previous tab"),
-    ("ctrl+1-9 (or alt+)", "go to tab"),
-    (
-        "ctrl+<letter> (or alt+)",
-        "go to the tab with that shortcut",
-    ),
-    ("/", "edit the query (enter keeps, esc restores)"),
-    ("P", "focus projects"),
-    ("D", "package diagnostics"),
-    ("?", "this help"),
-    ("q, ctrl+c", "quit"),
-];
 
 /// How long a success or information message stays.
 pub const NOTICE_TTL: Duration = Duration::from_secs(3);
@@ -102,6 +90,11 @@ pub enum Mode {
         form: Option<String>,
         preview: Json,
         token: ConfirmToken,
+    },
+    /// A package asks to run something destructive: y sends it again, confirmed.
+    ViewConfirm {
+        title: String,
+        preview: Json,
     },
     /// A dry run's preview; any key closes.
     Preview {
@@ -167,6 +160,12 @@ pub struct ScriptedApp {
     clicked: Option<(usize, Instant)>,
     quit: bool,
     now: jiff::Timestamp,
+    /// Key bindings (`keymaps.ron`).
+    ui: UiConfig,
+    /// What [`Mode::ViewConfirm`] confirms.
+    view_confirm: Option<Confirmation>,
+    /// A command a package asked for, waiting for its tab's rows.
+    pending_command: Option<(TabId, String, Json)>,
 }
 
 impl ScriptedApp {
@@ -194,6 +193,35 @@ impl ScriptedApp {
             clicked: None,
             quit: false,
             now: jiff::Timestamp::now(),
+            ui: UiConfig::default(),
+            view_confirm: None,
+            pending_command: None,
+        }
+    }
+
+    /// Applies the person's key bindings; reports what in them was ignored.
+    pub async fn set_ui(&mut self, ui: UiConfig) {
+        if let Some(first) = ui.problems.first() {
+            let more = ui.problems.len() - 1;
+            let more = if more == 0 {
+                String::new()
+            } else {
+                format!(" (and {more} more)")
+            };
+            self.say(NoticeKind::Error, format!("{first}{more}"));
+        }
+        for t in self.tabs.values_mut() {
+            t.view.set_keymap(ui.keymap.clone());
+        }
+        self.ui = ui;
+        self.refresh().await;
+    }
+
+    /// Rebuilds the views (packages changed their tabs or keys), keeping queries.
+    pub async fn reload_views(&mut self) -> Vec<Out> {
+        match self.catalogue.clone() {
+            Some(c) => self.apply_catalogue(c, true).await,
+            None => Vec::new(),
         }
     }
 
@@ -379,6 +407,7 @@ impl ScriptedApp {
 
     async fn open_view(&self, info: TabInfo) -> Tab {
         let mut view: TabView<TuiWidget> = self.host.open(info).await;
+        view.set_keymap(self.ui.keymap.clone());
         view.set_focus(self.focus.clone());
         view.set_window_height(self.height);
         Tab {
@@ -488,6 +517,7 @@ impl ScriptedApp {
                 if let Some(t) = self.tabs.get_mut(&id) {
                     t.view.apply_snapshot(s);
                     self.refresh_if_active(&id).await;
+                    out.extend(self.run_pending_command().await);
                 }
             }
             ServerMsg::Delta(d) => {
@@ -500,6 +530,7 @@ impl ScriptedApp {
                         }
                     } else {
                         self.refresh_if_active(&id).await;
+                        out.extend(self.run_pending_command().await);
                     }
                 }
             }
@@ -511,6 +542,124 @@ impl ScriptedApp {
             _ => {}
         }
         out
+    }
+
+    // ---- package events ----
+
+    /// Handles what the package views report on their own.
+    pub async fn view_event(&mut self, event: ViewEvent) -> Vec<Out> {
+        match event {
+            ViewEvent::Redraw(tab) | ViewEvent::Invalidate(tab) => {
+                self.refresh_if_active(&tab).await;
+                Vec::new()
+            }
+            ViewEvent::Effects { tab, key, out } => {
+                let Some(t) = self.tabs.get_mut(&tab) else {
+                    return Vec::new();
+                };
+                let effects = match &key {
+                    Some(key) => t.view.after_key(key, &out),
+                    None => t.view.run_effects("package", &out).map(Some),
+                };
+                match effects {
+                    Ok(Some(effects)) => {
+                        let outs = self.effects(&tab, effects).await;
+                        self.refresh().await;
+                        outs
+                    }
+                    Ok(None) => match key {
+                        Some(key) if self.active.as_ref() == Some(&tab) => {
+                            self.shell_key(&key).await
+                        }
+                        _ => Vec::new(),
+                    },
+                    Err(e) => {
+                        self.say(NoticeKind::Error, e.to_text());
+                        Vec::new()
+                    }
+                }
+            }
+            ViewEvent::Confirm(c) => {
+                self.mode = Mode::ViewConfirm {
+                    title: c.title.clone(),
+                    preview: c.preview(),
+                };
+                self.view_confirm = Some(c);
+                Vec::new()
+            }
+            ViewEvent::Failed { message, .. } => {
+                self.say(NoticeKind::Error, message);
+                Vec::new()
+            }
+            ViewEvent::Open { tab, command, args } => {
+                let mut out = self.switch(&tab).await;
+                if self.active.as_ref() == Some(&tab) {
+                    self.pending_command = command.map(|c| (tab, c, args));
+                    out.extend(self.run_pending_command().await);
+                }
+                out
+            }
+            // The runtime rebuilds the views when they differ.
+            ViewEvent::Changed => {
+                self.refresh().await;
+                Vec::new()
+            }
+        }
+    }
+
+    /// Runs the command a package asked for once its tab has rows.
+    async fn run_pending_command(&mut self) -> Vec<Out> {
+        let ready = self
+            .pending_command
+            .as_ref()
+            .is_some_and(|(tab, ..)| self.tabs.get(tab).is_some_and(|t| !t.view.loading()));
+        if !ready {
+            return Vec::new();
+        }
+        let Some((id, command, args)) = self.pending_command.take() else {
+            return Vec::new();
+        };
+        let Some(tab) = self.tabs.get_mut(&id) else {
+            return Vec::new();
+        };
+        match tab.view.command(&command, args).await {
+            Ok(effects) => {
+                let out = self.effects(&id, effects).await;
+                self.refresh().await;
+                out
+            }
+            Err(e) => {
+                tab.key_error = Some(e);
+                Vec::new()
+            }
+        }
+    }
+
+    /// Passes canvas input to the active view and runs what it answers.
+    async fn canvas_input(&mut self, input: Input) -> Vec<Out> {
+        let Some(id) = self.active.clone() else {
+            return Vec::new();
+        };
+        let Some(tab) = self.tabs.get_mut(&id) else {
+            return Vec::new();
+        };
+        match tab.view.input(&input).await {
+            Ok(effects) => {
+                let out = self.effects(&id, effects).await;
+                self.refresh().await;
+                out
+            }
+            Err(e) => {
+                tab.key_error = Some(e);
+                Vec::new()
+            }
+        }
+    }
+
+    fn captures(&self, key: &str) -> bool {
+        self.active_tab()
+            .and_then(|t| t.shown().ok())
+            .is_some_and(|tree| tree.captured_keys().contains(&key))
     }
 
     async fn refresh_if_active(&mut self, id: &TabId) {
@@ -649,6 +798,18 @@ impl ScriptedApp {
                 self.say(NoticeKind::Info, format!("{action}: cancelled"));
                 return Vec::new();
             }
+            Mode::ViewConfirm { title, .. } => {
+                self.mode = Mode::Normal;
+                let confirm = self.view_confirm.take();
+                if matches!(name.as_str(), "y" | "Y") {
+                    if let Some(c) = confirm {
+                        c.confirm();
+                    }
+                } else {
+                    self.say(NoticeKind::Info, format!("{title}: cancelled"));
+                }
+                return Vec::new();
+            }
             Mode::Preview { .. } | Mode::Help => {
                 self.mode = Mode::Normal;
                 return Vec::new();
@@ -666,6 +827,9 @@ impl ScriptedApp {
         }
         if let Some(out) = self.form_key(ev, &name).await {
             return out;
+        }
+        if self.captures(&name) {
+            return self.canvas_input(Input::Key { key: name }).await;
         }
         // Multi-key tab shortcuts ("g p"): wait for the next key.
         let seq = match self.prefix.take() {
@@ -730,44 +894,39 @@ impl ScriptedApp {
         let bar: Vec<TabId> = self.bar().iter().map(|t| t.id.clone()).collect();
         let slot = self.active_slot();
         let at = slot.as_ref().and_then(|a| bar.iter().position(|b| b == a));
-        match name {
-            "q" => {
-                self.quit = true;
-                vec![Out::Quit]
-            }
-            "tab" | "shift+tab" if !bar.is_empty() => {
-                let n = bar.len();
-                let i = match (at, name == "tab") {
-                    (None, _) => 0,
-                    (Some(i), true) => (i + 1) % n,
-                    (Some(i), false) => (i + n - 1) % n,
-                };
-                self.switch(&bar[i].clone()).await
-            }
-            "P" => {
-                let items = self
-                    .projects
-                    .iter()
-                    .map(|p| {
-                        (
-                            p.clone(),
-                            self.focus.iter().any(|f| f.eq_ignore_ascii_case(p)),
-                        )
-                    })
-                    .collect();
-                self.mode = Mode::Focus { items, cursor: 0 };
-                Vec::new()
-            }
-            "?" => {
-                self.mode = Mode::Help;
-                Vec::new()
-            }
-            "D" => {
-                self.show_diagnostics = !self.show_diagnostics;
-                Vec::new()
-            }
-            _ => Vec::new(),
+        let is = |keys: &[String]| keys.iter().any(|k| k == name);
+        let global = &self.ui.global;
+        if is(&global.quit) {
+            self.quit = true;
+            return vec![Out::Quit];
         }
+        if !bar.is_empty() && (is(&global.next_tab) || is(&global.prev_tab)) {
+            let n = bar.len();
+            let i = match (at, is(&global.next_tab)) {
+                (None, _) => 0,
+                (Some(i), true) => (i + 1) % n,
+                (Some(i), false) => (i + n - 1) % n,
+            };
+            return self.switch(&bar[i].clone()).await;
+        }
+        if is(&global.focus_projects) {
+            let items = self
+                .projects
+                .iter()
+                .map(|p| {
+                    (
+                        p.clone(),
+                        self.focus.iter().any(|f| f.eq_ignore_ascii_case(p)),
+                    )
+                })
+                .collect();
+            self.mode = Mode::Focus { items, cursor: 0 };
+        } else if is(&global.help) {
+            self.mode = Mode::Help;
+        } else if is(&global.diagnostics) {
+            self.show_diagnostics = !self.show_diagnostics;
+        }
+        Vec::new()
     }
 
     // ---- mouse ----
@@ -776,6 +935,37 @@ impl ScriptedApp {
     pub async fn mouse(&mut self, ev: MouseEvent, hits: &[Hit]) -> Vec<Out> {
         let on = mouse::at(hits, ev.column, ev.row);
         match ev.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                if matches!(on, Some(Click::Canvas { .. })) && self.mode == Mode::Normal =>
+            {
+                let Some(&Click::Canvas { x, y }) = on else {
+                    return Vec::new();
+                };
+                let delta = if ev.kind == MouseEventKind::ScrollUp {
+                    -1.0
+                } else {
+                    1.0
+                };
+                self.canvas_input(Input::Scroll {
+                    x: f32::from(ev.column.saturating_sub(x)),
+                    y: f32::from(ev.row.saturating_sub(y)),
+                    delta,
+                })
+                .await
+            }
+            MouseEventKind::Down(button @ (MouseButton::Right | MouseButton::Middle))
+                if matches!(on, Some(Click::Canvas { .. })) && self.mode == Mode::Normal =>
+            {
+                let Some(&Click::Canvas { x, y }) = on else {
+                    return Vec::new();
+                };
+                self.canvas_input(Input::Click {
+                    x: f32::from(ev.column.saturating_sub(x)),
+                    y: f32::from(ev.row.saturating_sub(y)),
+                    button: if button == MouseButton::Right { 2 } else { 3 },
+                })
+                .await
+            }
             MouseEventKind::ScrollUp => self.wheel(KeyCode::Up, on).await,
             MouseEventKind::ScrollDown => self.wheel(KeyCode::Down, on).await,
             MouseEventKind::Down(MouseButton::Left) => {
@@ -791,7 +981,10 @@ impl ScriptedApp {
     async fn wheel(&mut self, code: KeyCode, on: Option<&Click>) -> Vec<Out> {
         match (&self.mode, on) {
             // Any key answers or closes these; scrolling must not.
-            (Mode::Confirm { .. } | Mode::Preview { .. } | Mode::Help, _) => Vec::new(),
+            (
+                Mode::Confirm { .. } | Mode::ViewConfirm { .. } | Mode::Preview { .. } | Mode::Help,
+                _,
+            ) => Vec::new(),
             (Mode::Normal, Some(Click::Row(_) | Click::Check(_))) => {
                 let name = if code == KeyCode::Up { "up" } else { "down" };
                 self.plain_key(name).await
@@ -856,6 +1049,15 @@ impl ScriptedApp {
             }
             Click::Check(i) => self.click_row(i, KeyModifiers::CONTROL).await,
             Click::Effect(e) => return self.run_table("list", &e).await,
+            Click::Canvas { x, y } => {
+                return self
+                    .canvas_input(Input::Click {
+                        x: f32::from(ev.column.saturating_sub(x)),
+                        y: f32::from(ev.row.saturating_sub(y)),
+                        button: 1,
+                    })
+                    .await;
+            }
             Click::Page { state_key, index } => {
                 let Some(tab) = self.active_tab() else {
                     return Vec::new();
@@ -1346,6 +1548,7 @@ impl ScriptedApp {
         .areas(area);
         let mut drawn = Drawn::default();
         frame.render_widget(self.bar_line(bar, &mut drawn), bar);
+        drawn.body = body;
         self.draw_body(frame, body, &mut drawn);
         if let Some(q) = query {
             frame.render_widget(q, qline);
@@ -1355,7 +1558,17 @@ impl ScriptedApp {
         mouse::keys(&line, status, Click::Shell, &mut drawn.hits);
         frame.render_widget(line, status);
         if self.show_diagnostics {
-            drawn.hit(body, Click::Shell("D".into()));
+            drawn.hit(
+                body,
+                Click::Shell(
+                    self.ui
+                        .global
+                        .diagnostics
+                        .first()
+                        .cloned()
+                        .unwrap_or_default(),
+                ),
+            );
             self.draw_diagnostics(frame, body);
         }
         match &self.mode {
@@ -1369,9 +1582,25 @@ impl ScriptedApp {
                     &format!(" Confirm {action} "),
                     preview_lines(preview),
                     Line::from(vec![
-                        Span::styled("y", KEY),
+                        Span::styled("y", key_style()),
                         Span::from(" run   "),
-                        Span::styled("N", KEY),
+                        Span::styled("N", key_style()),
+                        Span::from(" cancel"),
+                    ]),
+                    Style::new().yellow(),
+                    &mut drawn,
+                );
+            }
+            Mode::ViewConfirm { title, preview } => {
+                drawn.hit(area, Click::Nothing);
+                dialog(
+                    frame,
+                    &format!(" Confirm {title} "),
+                    preview_lines(preview),
+                    Line::from(vec![
+                        Span::styled("y", key_style()),
+                        Span::from(" run   "),
+                        Span::styled("N", key_style()),
                         Span::from(" cancel"),
                     ]),
                     Style::new().yellow(),
@@ -1408,13 +1637,13 @@ impl ScriptedApp {
                     " Focus projects ",
                     lines,
                     Line::from(vec![
-                        Span::styled("space", KEY),
+                        Span::styled("space", key_style()),
                         Span::from(" toggle  "),
-                        Span::styled("a", KEY),
+                        Span::styled("a", key_style()),
                         Span::from(" all  "),
-                        Span::styled("enter", KEY),
+                        Span::styled("enter", key_style()),
                         Span::from(" apply  "),
-                        Span::styled("esc", KEY),
+                        Span::styled("esc", key_style()),
                         Span::from(" cancel"),
                     ]),
                     Style::new().cyan(),
@@ -1451,12 +1680,15 @@ impl ScriptedApp {
             for (i, part) in super::render::wrap2(h, room).into_iter().enumerate() {
                 let key = if i == 0 { k } else { "" };
                 lines.push(Line::from(vec![
-                    Span::styled(format!("{key:>KEY_W$}"), KEY),
+                    Span::styled(format!("{key:>KEY_W$}"), key_style()),
                     Span::from(format!("  {part}")),
                 ]));
             }
             if h.is_empty() {
-                lines.push(Line::from(Span::styled(format!("{k:>KEY_W$}"), KEY)));
+                lines.push(Line::from(Span::styled(
+                    format!("{k:>KEY_W$}"),
+                    key_style(),
+                )));
             }
         };
         lines.push(Line::from("Everywhere".bold()));
@@ -1464,7 +1696,8 @@ impl ScriptedApp {
             .active_tab()
             .map(|t| t.view.key_help())
             .unwrap_or_default();
-        for (k, h) in GLOBAL_KEYS {
+        let global = self.global_keys();
+        for (k, h) in &global {
             if !self.taken(k) {
                 row(&mut lines, k, h);
             }
@@ -1482,12 +1715,39 @@ impl ScriptedApp {
             }
             for k in of {
                 // `/` is in the shell's list already.
-                if scope != Scope::Global || !GLOBAL_KEYS.iter().any(|(g, _)| *g == k.key) {
+                if scope != Scope::Global || !global.iter().any(|(g, _)| *g == k.key) {
                     row(&mut lines, &k.key, &k.help);
                 }
             }
         }
         lines
+    }
+
+    /// The shell's keys with their help, as bound.
+    fn global_keys(&self) -> Vec<(String, &'static str)> {
+        let g = &self.ui.global;
+        let first = |k: &[String]| k.first().cloned().unwrap_or_default();
+        let mut out = vec![
+            (
+                [first(&g.next_tab), first(&g.prev_tab)].join("/"),
+                "next / previous tab",
+            ),
+            ("ctrl+1-9 (or alt+)".into(), "go to tab"),
+            (
+                "ctrl+<letter> (or alt+)".into(),
+                "go to the tab with that shortcut",
+            ),
+            (
+                first(&self.ui.keymap.focus_query),
+                "edit the query (enter keeps, esc restores)",
+            ),
+            (first(&g.focus_projects), "focus projects"),
+            (first(&g.diagnostics), "package diagnostics"),
+            (first(&g.help), "this help"),
+            (g.quit.join(", "), "quit"),
+        ];
+        out.retain(|(k, _)| !k.is_empty());
+        out
     }
 
     /// Whether the active view binds `key` itself, so the shell's key of that name is not
@@ -1586,7 +1846,7 @@ impl ScriptedApp {
         if !editing && q.is_empty() {
             return None;
         }
-        let mut spans = vec![Span::styled("/", KEY), Span::from(q.to_owned())];
+        let mut spans = vec![Span::styled("/", key_style()), Span::from(q.to_owned())];
         if editing {
             spans.push(Span::from(" ").reversed());
         }
@@ -1609,18 +1869,20 @@ impl ScriptedApp {
             return Line::from(format!("{p} …").dim());
         }
         let mut spans = vec![];
+        let g = &self.ui.global;
+        let first = |k: &[String]| k.first().cloned().unwrap_or_default();
         for (k, h) in [
-            ("tab", "next tab"),
-            ("ctrl+1-9", "tab"),
-            ("P", "focus"),
-            ("D", "diagnostics"),
-            ("?", "help"),
-            ("q", "quit"),
+            (first(&g.next_tab), "next tab"),
+            ("ctrl+1-9".to_owned(), "tab"),
+            (first(&g.focus_projects), "focus"),
+            (first(&g.diagnostics), "diagnostics"),
+            (first(&g.help), "help"),
+            (first(&g.quit), "quit"),
         ] {
-            if self.taken(k) {
+            if k.is_empty() || self.taken(&k) {
                 continue;
             }
-            spans.push(Span::styled(k, KEY));
+            spans.push(Span::styled(k, key_style()));
             spans.push(Span::from(format!(" {h}  ")).dim());
         }
         if !self.diagnostics.is_empty() {

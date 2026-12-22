@@ -7,7 +7,7 @@ use serde_json::Value as Json;
 use vett_protocol::TabId;
 
 use super::form::Target;
-use crate::theme::KEY;
+use crate::theme::key_style;
 
 /// What a left click does.
 #[derive(Debug, Clone, PartialEq)]
@@ -49,6 +49,8 @@ pub enum Click {
     },
     /// Picks an option of the open select list.
     Pick(usize),
+    /// Input on a canvas whose top left is at `x`, `y`.
+    Canvas { x: u16, y: u16 },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -80,7 +82,7 @@ pub fn keys(line: &Line<'_>, area: Rect, click: impl Fn(String) -> Click, out: &
     let width = |s: &Span<'_>| u16::try_from(s.width()).unwrap_or(u16::MAX);
     for (i, s) in line.spans.iter().enumerate() {
         let w = width(s);
-        if s.style == KEY {
+        if s.style == key_style() {
             // `k/up` names two keys for one action; `/` is a key itself.
             let name = match s.content.split('/').next() {
                 Some(k) if !k.is_empty() => k,
@@ -89,7 +91,7 @@ pub fn keys(line: &Line<'_>, area: Rect, click: impl Fn(String) -> Click, out: &
             let label = line
                 .spans
                 .get(i + 1)
-                .filter(|n| n.style != KEY && !n.content.trim().is_empty())
+                .filter(|n| n.style != key_style() && !n.content.trim().is_empty())
                 .map_or(0, width);
             let r = Rect::new(x, area.y, w.saturating_add(label), 1).intersection(area);
             // A range (`ctrl+1-9`) is no key to press.

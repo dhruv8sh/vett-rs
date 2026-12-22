@@ -3,19 +3,38 @@
 //! paints its own background or picks a fixed colour, so the TUI follows the terminal's
 //! theme, light or dark.
 
+use std::collections::BTreeMap;
+use std::sync::{PoisonError, RwLock};
+
 use ratatui::style::{Color, Modifier, Style};
 
+/// Colors `theme.ron` overrides, by name. Empty: the terminal's own palette.
+static COLORS: RwLock<BTreeMap<String, [u8; 3]>> = RwLock::new(BTreeMap::new());
+
+/// Applies the person's color overrides (`theme.ron`); `appearance` is the terminal's own.
+pub fn set_colors(colors: BTreeMap<String, [u8; 3]>) {
+    *COLORS.write().unwrap_or_else(PoisonError::into_inner) = colors;
+}
+
+fn custom(name: &str) -> Option<Color> {
+    COLORS
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(name)
+        .map(|[r, g, b]| Color::Rgb(*r, *g, *b))
+}
+
 /// The colour of a scripted-view tone (`info`, `success`, `warning`, `danger`, `muted`),
-/// from the terminal's own palette like the rest of the TUI.
+/// from the terminal's own palette unless `theme.ron` says otherwise.
 pub fn tone_color(tone: crate::scripted::Tone) -> Color {
     use crate::scripted::Tone;
     match tone {
-        Tone::Info => Color::Cyan,
-        Tone::Success => Color::Green,
-        Tone::Warning => Color::Yellow,
-        Tone::Danger => Color::Red,
+        Tone::Info => custom("info").unwrap_or(Color::Cyan),
+        Tone::Success => custom("success").unwrap_or(Color::Green),
+        Tone::Warning => custom("warning").unwrap_or(Color::Yellow),
+        Tone::Danger => custom("danger").unwrap_or(Color::Red),
         // Dimmed default text (see `tone_style`); never a fixed grey.
-        Tone::Muted => Color::Reset,
+        Tone::Muted => custom("muted").unwrap_or(Color::Reset),
     }
 }
 
@@ -23,7 +42,9 @@ pub fn tone_color(tone: crate::scripted::Tone) -> Color {
 pub fn tone_style(tone: Option<crate::scripted::Tone>) -> Style {
     match tone {
         None => Style::new(),
-        Some(crate::scripted::Tone::Muted) => Style::new().add_modifier(Modifier::DIM),
+        Some(crate::scripted::Tone::Muted) if custom("muted").is_none() => {
+            Style::new().add_modifier(Modifier::DIM)
+        }
         Some(t) => Style::new().fg(tone_color(t)),
     }
 }
@@ -34,5 +55,7 @@ pub fn badge_style(tone: Option<crate::scripted::Tone>) -> Style {
     tone_style(tone).add_modifier(Modifier::REVERSED | Modifier::BOLD)
 }
 
-/// A key in help text.
-pub const KEY: Style = Style::new().fg(Color::Cyan);
+/// The accent: keys in help text.
+pub fn key_style() -> Style {
+    Style::new().fg(custom("accent").unwrap_or(Color::Cyan))
+}

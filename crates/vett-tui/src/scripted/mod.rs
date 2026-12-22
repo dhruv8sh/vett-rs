@@ -7,6 +7,7 @@
 //! - [`launch`]: runs `launch` effects (terminal windows, the editor, agent sessions).
 //! - [`run`]: the terminal and socket loop around it, with reconnects.
 
+pub mod canvas;
 pub mod form;
 pub mod keys;
 pub mod launch;
@@ -31,7 +32,7 @@ use vett_client::Client;
 use vett_client::models::{ModelSender, connect};
 use vett_paths::Paths;
 use vett_protocol::{ClientInfo, ClientMsg, ServerMsg, Surface};
-use vett_view::ViewHost;
+use vett_view::{Remote, UiConfig, ViewEvent, ViewHost};
 
 pub use launch::Options;
 pub use shell::{HostFactory, Out, ScriptedApp};
@@ -44,10 +45,31 @@ const FIRST_BACKOFF: Duration = Duration::from_millis(500);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
 
 /// The host factory for a real session, called again whenever the daemon reloads its
-/// packages. A package host supplies its views here
-/// ([`ViewHost::with_source`]); without one every tab is the default table.
-pub fn host_factory() -> HostFactory {
-    Arc::new(|| Box::pin(async { ViewHost::new(Surface::Tui) }))
+/// packages: views drawn by the installed packages, over the daemon.
+pub fn host_factory(remote: Remote) -> HostFactory {
+    Arc::new(move || {
+        let remote = remote.clone();
+        Box::pin(async move { ViewHost::with_source(Surface::Tui, remote.source().await) })
+    })
+}
+
+/// Reads the person's key bindings and theme and applies them.
+async fn apply_ui(app: &mut ScriptedApp, client: &Client) {
+    match client.ui().await {
+        Ok(dto) => {
+            let ui = UiConfig::from_dto(&dto);
+            crate::theme::set_colors(ui.theme.colors.clone());
+            app.set_ui(ui).await;
+        }
+        // An unreadable keymaps.ron or theme.ron: the daemon says which.
+        Err(e) => {
+            let ui = UiConfig {
+                problems: vec![e.body().message],
+                ..UiConfig::default()
+            };
+            app.set_ui(ui).await;
+        }
+    }
 }
 
 enum Input {
@@ -59,8 +81,8 @@ enum Input {
 /// screen, mouse) and always gives it back, on errors, signals and panics too. Reconnects
 /// with backoff when the daemon goes away.
 pub async fn run(client: Client, paths: Paths, options: Options) -> anyhow::Result<()> {
-    let factory = host_factory();
-    let mut app = ScriptedApp::new(factory).await;
+    let (remote, events) = Remote::new(client.clone(), Surface::Tui);
+    let mut app = ScriptedApp::new(host_factory(remote.clone())).await;
     let mut signals = Signals::new()?;
     let mut guard = TerminalGuard::new()?;
     let result = event_loop(
@@ -70,6 +92,7 @@ pub async fn run(client: Client, paths: Paths, options: Options) -> anyhow::Resu
         &client,
         &paths,
         &options,
+        (remote, events),
     )
     .await;
     drop(guard);
@@ -161,7 +184,9 @@ async fn event_loop(
     client: &Client,
     paths: &Paths,
     options: &Options,
+    (remote, mut events): (Remote, mpsc::UnboundedReceiver<ViewEvent>),
 ) -> anyhow::Result<()> {
+    let mut follower: Option<tokio::task::JoinHandle<()>> = None;
     let mut keys = EventStream::new();
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -174,7 +199,14 @@ async fn event_loop(
         // The draw learns the table height; feed it back and redraw once if it changed.
         let mut learned = render::Drawn::default();
         guard.terminal.draw(|f| learned = app.draw(f))?;
-        if app.set_table_height(learned.table_height).await {
+        let resized = remote.set_size(
+            f32::from(learned.body.width),
+            f32::from(learned.body.height),
+        );
+        if resized {
+            app.refresh().await;
+        }
+        if app.set_table_height(learned.table_height).await || resized {
             guard.terminal.draw(|f| learned = app.draw(f))?;
         }
         let outs = tokio::select! {
@@ -195,6 +227,22 @@ async fn event_loop(
                     Vec::new()
                 }
             },
+            Some(event) = events.recv() => match event {
+                ViewEvent::Invalidate(tab) => {
+                    remote.invalidate(Some(&tab));
+                    app.view_event(ViewEvent::Invalidate(tab)).await
+                }
+                ViewEvent::Changed => {
+                    remote.invalidate(None);
+                    apply_ui(app, client).await;
+                    if remote.changed().await {
+                        app.reload_views().await
+                    } else {
+                        app.view_event(ViewEvent::Changed).await
+                    }
+                }
+                event => app.view_event(event).await,
+            },
             () = tokio::time::sleep_until(retry_at), if sender.is_none() => {
                 let info = ClientInfo { surface: Surface::Tui, version: env!("CARGO_PKG_VERSION").into() };
                 if let Ok(mut s) = connect(&paths.models_socket(), info).await {
@@ -210,6 +258,10 @@ async fn event_loop(
                         let _ = tx.send(Input::Closed).await;
                     });
                     app.set_projects(projects(client).await);
+                    apply_ui(app, client).await;
+                    if let Some(old) = follower.replace(tokio::spawn(remote.clone().follow())) {
+                        old.abort();
+                    }
                     app.connect(s.catalogue, s.diagnostics).await
                 } else {
                     retry_at = tokio::time::Instant::now() + backoff;
