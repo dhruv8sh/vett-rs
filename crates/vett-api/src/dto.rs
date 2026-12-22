@@ -462,8 +462,8 @@ pub struct BranchPruneReq {
     /// Every local branch, not only `vett/*` ones.
     #[serde(default)]
     pub all: bool,
-    /// Also delete branches with unpushed commits and no pull request, and branches checked
-    /// out in a worktree without an agent (removing the worktree).
+    /// Also delete branches with unpushed commits and no open pull request, and branches
+    /// checked out in a clean worktree without an agent (removing the worktree).
     #[serde(default)]
     pub force: bool,
     /// Report what would be deleted, delete nothing.

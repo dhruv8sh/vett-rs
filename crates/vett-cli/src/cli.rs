@@ -496,8 +496,8 @@ pub enum BranchCommand {
         /// Consider every local branch, not only `vett/*` ones (never the default one)
         #[arg(long)]
         all: bool,
-        /// Also delete branches with unpushed commits and no pull request, and branches
-        /// checked out in a worktree without an agent (removing that worktree)
+        /// Also delete branches with unpushed commits and no open pull request, and branches
+        /// checked out in a clean worktree without an agent (removing that worktree)
         #[arg(long)]
         force: bool,
         /// Do not ask before deleting
