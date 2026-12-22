@@ -454,6 +454,27 @@ impl Vcs for GitVcs {
         Ok(!out.stdout.trim().is_empty())
     }
 
+    async fn unreferenced_commits(&self, root: &Path, rev: &str) -> Result<u64, PortError> {
+        if rev.starts_with('-') {
+            return Err(PortError::new(
+                PortErrorKind::Invalid,
+                format!("revision `{rev}` cannot start with `-`"),
+            ));
+        }
+        self.count(
+            root,
+            &[
+                rev,
+                "--not",
+                "--branches",
+                "--tags",
+                "--remotes",
+                "--glob=refs/vett/*",
+            ],
+        )
+        .await
+    }
+
     async fn commits_past(&self, path: &Path, rev: &str) -> Result<u64, PortError> {
         if !rev.starts_with("refs/vett/") {
             return Err(PortError::new(
@@ -656,7 +677,11 @@ impl Vcs for GitVcs {
         let out = self
             .git(
                 root,
-                &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+                &[
+                    "for-each-ref",
+                    "--format=%(objectname) %(refname:short)",
+                    "refs/heads/",
+                ],
             )
             .await?;
         if !out.success() {
@@ -676,12 +701,13 @@ impl Vcs for GitVcs {
             format!("refs/heads/{default}")
         };
         let mut branches = Vec::new();
-        for name in out.stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        for (head, name) in out.stdout.lines().filter_map(|l| l.trim().split_once(' ')) {
             let tip = format!("refs/heads/{name}");
             let unpushed = self.count(root, &[&tip, "--not", "--remotes"]).await?;
             let ahead = self.count(root, &[&tip, "--not", &base]).await?;
             branches.push(LocalBranch {
                 name: name.to_string(),
+                head: head.to_string(),
                 unpushed,
                 ahead,
             });
@@ -1129,13 +1155,19 @@ impl Vcs for GitVcs {
         }
         // The checkout is untrusted: symlinks become plain files holding their target, so
         // nothing written or read through the tree can reach outside it. LFS objects are not
-        // needed for a review, and smudging would read the PR's `.lfsconfig`.
+        // needed for a review, and smudging would read the PR's `.lfsconfig`. No hook runs:
+        // a relative `core.hooksPath` resolves inside the new tree, to hooks the PR wrote,
+        // and a relative `core.fsmonitor` likewise.
         let out = self
             .git_env(
                 root,
                 &[
                     "-c",
                     "core.symlinks=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                    "-c",
+                    "core.fsmonitor=false",
                     "worktree",
                     "add",
                     "-q",

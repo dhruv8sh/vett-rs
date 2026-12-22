@@ -142,6 +142,10 @@ pub struct PullRequest {
     pub is_draft: bool,
     pub url: String,
     pub head_ref: String,
+    /// Whether `head_ref` is a branch of another repository (a fork), which says nothing
+    /// about the branch of that name here.
+    #[serde(default)]
+    pub cross_repository: bool,
     /// The branch it merges into; empty when unknown.
     #[serde(default)]
     pub base_ref: String,

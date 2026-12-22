@@ -203,6 +203,7 @@ mod tests {
             is_draft: false,
             url: String::new(),
             head_ref: format!("b{number}"),
+            cross_repository: false,
             base_ref: base.into(),
             milestone: milestone.map(str::to_string),
             labels: vec![],

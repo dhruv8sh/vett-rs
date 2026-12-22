@@ -8,7 +8,7 @@ use crate::forge::{ItemState, PullRequest};
 use crate::ports::Processes;
 use crate::project::Project;
 use crate::services::forge_query::{Scope, scope_projects};
-use crate::services::tasks::TaskService;
+use crate::services::tasks::{TaskService, may_be_of};
 use crate::task::{Task, TaskStatus};
 use crate::vcs::{LocalBranch, WorktreeEntry};
 
@@ -17,8 +17,8 @@ use crate::vcs::{LocalBranch, WorktreeEntry};
 pub struct BranchPruneOpts {
     /// Every local branch, not only `vett/*` ones (the default branch is never a candidate).
     pub all: bool,
-    /// Also delete branches with unpushed commits and no pull request, and branches checked
-    /// out in a worktree without an agent (the worktree is removed first).
+    /// Also delete branches with unpushed commits and no open pull request, and branches
+    /// checked out in a clean worktree without an agent (the worktree is removed first).
     pub force: bool,
     pub dry_run: bool,
     /// Only these `(project, branch)` pairs (the ones a dry run listed and the user
@@ -122,10 +122,24 @@ impl ProjectState<'_> {
         {
             return Some(pr);
         }
-        self.prs.iter().find(|p| p.head_ref == branch)
+        let task = self.task(branch);
+        self.prs.iter().find(|p| {
+            !p.cross_repository
+                && p.head_ref == branch
+                && task.is_none_or(|t| may_be_of(t, p.state, p.updated_at))
+        })
     }
 
-    fn judge(&self, b: &LocalBranch, force: bool) -> Verdict {
+    /// `b`'s merged or closed pull request when `b` has commits that neither the default
+    /// branch nor a remote has: only that pull request's head can tell whether it got them.
+    fn finished_pr_to_compare(&self, b: &LocalBranch) -> Option<u64> {
+        self.pr(&b.name)
+            .filter(|p| p.state != ItemState::Open && b.ahead > 0 && b.unpushed > 0)
+            .map(|p| p.number)
+    }
+
+    /// `pr_head` is the head of [`Self::finished_pr_to_compare`]'s pull request, if known.
+    fn judge(&self, b: &LocalBranch, force: bool, pr_head: Option<&str>) -> Verdict {
         let skip = |reason: String, forcible| Verdict::Skip { reason, forcible };
         if self.current.contains(&b.name) {
             return skip("current branch".into(), false);
@@ -156,25 +170,44 @@ impl ProjectState<'_> {
                 .filter(|p| p.state == ItemState::Merged)
                 .map(|p| p.number),
         };
-        match pr.map(|p| (p.number, p.state)) {
-            Some((n, ItemState::Merged)) => return delete(format!("PR #{n} merged")),
-            Some((n, ItemState::Closed)) => return delete(format!("PR #{n} closed")),
-            _ => {}
-        }
-        if b.ahead == 0 {
-            return delete(format!("no commits beyond {}", self.project.default_branch));
-        }
-        if b.unpushed == 0 {
-            return delete("every commit is on a remote".into());
+        // Nothing of the branch is only here.
+        let kept_elsewhere = b.ahead == 0 || b.unpushed == 0 || pr_head == Some(b.head.as_str());
+        let finished = match pr.map(|p| (p.number, p.state)) {
+            Some((n, ItemState::Merged)) => Some(format!("PR #{n} merged")),
+            Some((n, ItemState::Closed)) => Some(format!("PR #{n} closed")),
+            _ => None,
+        };
+        if kept_elsewhere {
+            if let Some(reason) = finished {
+                return delete(reason);
+            }
+            if b.ahead == 0 {
+                return delete(format!("no commits beyond {}", self.project.default_branch));
+            }
+            if b.unpushed == 0 {
+                return delete("every commit is on a remote".into());
+            }
         }
         let why = match pr {
-            Some(p) => format!("{} unpushed commit(s) (PR #{} open)", b.unpushed, p.number),
+            Some(p) => {
+                let state = match p.state {
+                    ItemState::Open => "open",
+                    ItemState::Merged => "merged",
+                    ItemState::Closed => "closed",
+                };
+                format!(
+                    "{} unpushed commit(s) (PR #{} {state})",
+                    b.unpushed, p.number
+                )
+            }
             None => format!("{} unpushed commit(s), no pull request", b.unpushed),
         };
-        if force && pr.is_none() {
+        // An open pull request's unpushed work is never forced.
+        let forcible = pr.is_none_or(|p| p.state != ItemState::Open);
+        if force && forcible {
             return delete(format!("forced: {why}"));
         }
-        skip(why, pr.is_none())
+        skip(why, forcible)
     }
 }
 
@@ -183,8 +216,9 @@ impl TaskService {
     /// that are safe to delete: their pull request merged or closed, no commits beyond the
     /// default branch, or every commit on a remote. Kept, with the reason: the default and
     /// current branches, a branch checked out in a worktree with an agent, one checked out
-    /// elsewhere and one with unpushed commits and no pull request (`force` deletes these
-    /// two, removing the worktree first). The linked task moves to `done` when its pull
+    /// elsewhere, one with commits its merged or closed pull request never got and one with
+    /// unpushed commits and no pull request (`force` deletes these, removing the worktree
+    /// first). A worktree with local changes is kept, forced or not. The linked task moves to `done` when its pull
     /// request merged, else to `abandoned`. With `dry_run` nothing changes.
     pub async fn prune_branches(
         &self,
@@ -300,7 +334,12 @@ impl TaskService {
         report: &mut BranchPruneReport,
     ) -> CoreResult<()> {
         let project = state.project;
-        let (reason, worktree, merged_pr) = match state.judge(b, opts.force) {
+        let pr_head = match (&project.repo, state.finished_pr_to_compare(b)) {
+            (Some(repo), Some(number)) => self.forge.pr_head(repo, number).await.ok(),
+            _ => None,
+        };
+        let verdict = state.judge(b, opts.force, pr_head.as_deref());
+        let (reason, worktree, merged_pr) = match verdict {
             Verdict::Skip { reason, forcible } => {
                 report.skipped.push(SkippedBranch {
                     project: project.name.clone(),
@@ -316,6 +355,25 @@ impl TaskService {
                 merged_pr,
             } => (reason, worktree, merged_pr),
         };
+        // `force` removes a checkout, not the changes in it.
+        if let Some(path) = &worktree {
+            let why = match self.vcs.is_dirty(path).await {
+                Ok(false) => None,
+                Ok(true) => Some("local changes in"),
+                // A directory already deleted has nothing to lose.
+                Err(_) if !path.exists() => None,
+                Err(_) => Some("cannot check for local changes in"),
+            };
+            if let Some(why) = why {
+                report.skipped.push(SkippedBranch {
+                    project: project.name.clone(),
+                    branch: b.name.clone(),
+                    reason: format!("{why} {}", path.display()),
+                    forcible: false,
+                });
+                return Ok(());
+            }
+        }
         let to = if merged_pr.is_some() {
             TaskStatus::Done
         } else {
@@ -358,7 +416,7 @@ impl TaskService {
                 });
                 return Ok(());
             }
-            if let Err(e) = self.vcs.remove_worktree(&project.root, path, true).await {
+            if let Err(e) = self.vcs.remove_worktree(&project.root, path, false).await {
                 fail(report, e);
                 return Ok(());
             }

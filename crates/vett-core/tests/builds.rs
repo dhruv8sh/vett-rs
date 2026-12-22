@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
+use futures::FutureExt;
 use futures::future::BoxFuture;
 use vett_core::Timestamp;
 use vett_core::build::BuildJob;
@@ -1121,4 +1122,105 @@ async fn fetch_needs_a_successful_remote_build() {
         1,
         "refused fetches never reach the host"
     );
+}
+
+#[tokio::test]
+async fn staging_a_remote_build_does_not_hold_up_the_service() {
+    let r = remote_harness(1, &[("big", 1, false)]);
+    let staging =
+        r.h.builds
+            .submit(remote("make r", "big", BuildPriority::Interactive))
+            .await
+            .unwrap();
+    let release = r.host("big").hold_next_start();
+    let mut first = r.h.builds.pump().boxed();
+    assert!((&mut first).now_or_never().is_none(), "still staging");
+
+    let local =
+        r.h.builds
+            .submit(new("make l", BuildPriority::Interactive))
+            .now_or_never()
+            .expect("submit blocked behind staging")
+            .unwrap();
+    let other = pump(&r.h)
+        .now_or_never()
+        .expect("pump blocked behind staging");
+    assert_eq!(other.len(), 1);
+    assert_eq!(r.h.runner.started(), vec!["make l"]);
+    assert_eq!(
+        r.h.builds
+            .running_count()
+            .now_or_never()
+            .expect("status blocked behind staging"),
+        2
+    );
+    assert_eq!(
+        r.h.builds.host_counts().await.unwrap(),
+        vec![("big".to_string(), 1, 0)]
+    );
+
+    release.send(()).unwrap();
+    assert_eq!(first.await.started.len(), 1);
+    assert_eq!(r.host("big").stages().len(), 1);
+    let states = [staging.id, local.id];
+    for id in states {
+        assert_eq!(r.h.builds.get(id).await.unwrap().state, BuildState::Running);
+    }
+}
+
+#[tokio::test]
+async fn a_build_cancelled_or_shut_down_while_staging_is_stopped_once_started() {
+    for shutdown in [false, true] {
+        let r = remote_harness(1, &[("big", 1, false)]);
+        let job =
+            r.h.builds
+                .submit(remote("make r", "big", BuildPriority::Interactive))
+                .await
+                .unwrap();
+        let release = r.host("big").hold_next_start();
+        let mut first = r.h.builds.pump().boxed();
+        assert!((&mut first).now_or_never().is_none(), "still staging");
+        if shutdown {
+            r.h.builds
+                .shutdown()
+                .now_or_never()
+                .expect("shutdown blocked")
+                .unwrap();
+        } else {
+            r.h.builds
+                .cancel(job.id, "changed my mind".into())
+                .now_or_never()
+                .expect("cancel blocked")
+                .unwrap();
+        }
+        release.send(()).unwrap();
+        for done in first.await.started {
+            done.await.unwrap();
+        }
+        assert_eq!(r.host("big").inner.cancelled(), vec!["make r"]);
+        assert_eq!(
+            r.h.builds.get(job.id).await.unwrap().state,
+            BuildState::Cancelled
+        );
+        assert_eq!(r.h.builds.running_count().await, 0);
+    }
+}
+
+#[tokio::test]
+async fn recover_retries_a_kill_that_never_reached_its_host() {
+    let r = remote_harness(1, &[("big", 1, false)]);
+    let job =
+        r.h.builds
+            .submit(remote("make r", "big", BuildPriority::Interactive))
+            .await
+            .unwrap();
+    let mut started = pump(&r.h).await;
+    r.h.builds
+        .cancel_running("daemon stopped".into())
+        .await
+        .unwrap();
+    started.remove(0).await.unwrap();
+
+    r.h.builds.recover().await.unwrap();
+    assert_eq!(r.host("big").inner.reaped(), vec![job.log]);
 }

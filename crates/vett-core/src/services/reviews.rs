@@ -1712,7 +1712,7 @@ impl ReviewService {
         // duplicate under the user's name.
         let found = self
             .forge
-            .find_review(&run.repo, run.number, &review.commit_id, &review.body)
+            .find_review(&run.repo, run.number, &review)
             .await?;
         let url = match found {
             Some(url) => url,

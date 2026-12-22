@@ -40,7 +40,7 @@ fn open_pr_args() {
             "--limit",
             "25",
             "--json",
-            "number,title,author,state,isDraft,url,headRefName,baseRefName,milestone,labels,updatedAt,reviewRequests,reviews,mergeable,statusCheckRollup",
+            "number,title,author,state,isDraft,url,headRefName,isCrossRepository,baseRefName,milestone,labels,updatedAt,reviewRequests,reviews,mergeable,statusCheckRollup",
             "--state",
             "open",
             "--author",
@@ -1227,9 +1227,9 @@ mod create {
                 "--state",
                 "open",
                 "--json",
-                "number,url",
+                "number,url,isCrossRepository",
                 "--limit",
-                "1",
+                "100",
             ]
         );
     }
@@ -1304,6 +1304,13 @@ mod create {
                 .unwrap();
         assert_eq!(open.number, 12);
         assert_eq!(parse_pr_for_head("[]").unwrap(), None);
+        // `gh pr list --head` matches the branch name alone, so a fork's `main` is listed
+        // too; it is not a pull request of this repository's branch.
+        let fork = r#"{"number":99,"url":"https://github.com/acme/widget/pull/99","isCrossRepository":true}"#;
+        let own = r#"{"number":12,"url":"https://github.com/acme/widget/pull/12","isCrossRepository":false}"#;
+        assert_eq!(parse_pr_for_head(&format!("[{fork}]")).unwrap(), None);
+        let found = parse_pr_for_head(&format!("[{fork},{own}]")).unwrap();
+        assert_eq!(found.map(|p| p.number), Some(12));
         assert_eq!(
             parse_item_add(r#"{"id":"PVTI_1","title":"x"}"#).unwrap(),
             "PVTI_1"

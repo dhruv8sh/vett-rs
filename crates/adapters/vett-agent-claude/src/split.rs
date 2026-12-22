@@ -214,7 +214,8 @@ fn one_line(text: &str) -> String {
 
 /// Joins the parts' outcomes (in part order) into the review's. A cancelled part cancels
 /// the review; when every part failed, it fails. Otherwise the drafts become one: it
-/// requests changes when any part does, its summary says how the review was split and what
+/// requests changes when any part does and approves only when all do and nothing went
+/// unreviewed. Its summary says how the review was split and what
 /// went unreviewed (a failed part, a skipped file) before each part's summary, and its
 /// comments are capped at `max_comments` like one agent's.
 pub fn merge(
@@ -280,13 +281,17 @@ pub fn merge(
     if !unreviewed.is_empty() {
         let _ = write!(
             summary,
-            "\n**Not everything was reviewed.** No agent reviewed:\n{}\n",
+            "\n**Not everything was reviewed**, so this is not an approval. No agent \
+             reviewed:\n{}\n",
             unreviewed.join("\n")
         );
     }
-    let verdict = if drafts
-        .iter()
-        .any(|(_, _, d)| d.verdict == Verdict::RequestChanges)
+    // It approves only when every part does and nothing went unreviewed. There is no third
+    // verdict to post, and the draft can be edited before posting.
+    let verdict = if !unreviewed.is_empty()
+        || drafts
+            .iter()
+            .any(|(_, _, d)| d.verdict == Verdict::RequestChanges)
     {
         Verdict::RequestChanges
     } else {
@@ -487,10 +492,16 @@ mod tests {
         let ReviewOutcome::Drafted(d) = out else {
             panic!("{out:?}")
         };
-        assert_eq!(d.verdict, Verdict::Approve);
+        // What nobody reviewed cannot be approved.
+        assert_eq!(d.verdict, Verdict::RequestChanges);
+        assert!(
+            d.summary.contains("so this is not an approval"),
+            "{}",
+            d.summary
+        );
         assert!(
             d.summary.contains(
-                "**Not everything was reviewed.** No agent reviewed:\n\
+                "**Not everything was reviewed**, so this is not an approval. No agent reviewed:\n\
                  - part 2 of 3 (1 file), `b??.rs`: claude exited with status 1\n\
                  - part 3 of 3 (1 file): the diff is 9 MiB"
             ),

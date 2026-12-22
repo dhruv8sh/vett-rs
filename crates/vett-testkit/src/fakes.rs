@@ -369,6 +369,8 @@ struct ForgeData {
     retargets: Vec<(RepoSlug, u64, String)>,
     /// How many `pr_merge_info` answers after a retarget say mergeability is unknown.
     unknown_after_retarget: u32,
+    /// The head a pull request has from its next `set_pr_base` on.
+    push_on_retarget: HashMap<(RepoSlug, u64), String>,
     /// Per pull request: unknown answers left, and the mergeability to restore after.
     recomputing: HashMap<(RepoSlug, u64), (u32, vett_core::forge::MergeState)>,
     rate_limits: Option<vett_core::ratelimit::RateLimits>,
@@ -489,6 +491,14 @@ impl FakeForge {
     /// request say mergeability is unknown, as GitHub's do while it recomputes.
     pub fn unknown_after_retarget(&self, answers: u32) {
         self.0.lock().unwrap().unknown_after_retarget = answers;
+    }
+    /// Someone pushes `head_sha` to `repo`#`number` while `set_pr_base` retargets it.
+    pub fn push_on_retarget(&self, repo: &str, number: u64, head_sha: &str) {
+        self.0
+            .lock()
+            .unwrap()
+            .push_on_retarget
+            .insert((slug(repo), number), head_sha.to_string());
     }
     /// The `set_pr_base` calls so far: pull request and new base, in order.
     pub fn retargets(&self) -> Vec<(RepoSlug, u64, String)> {
@@ -962,8 +972,7 @@ impl Forge for FakeForge {
         &self,
         repo: &RepoSlug,
         number: u64,
-        commit_id: &str,
-        body: &str,
+        review: &PostReview,
     ) -> Result<Option<String>, PortError> {
         let data = self.0.lock().unwrap();
         if let Some(err) = data.failures.get(repo) {
@@ -973,7 +982,12 @@ impl Forge for FakeForge {
             .posted
             .iter()
             .position(|(r, n, p)| {
-                r == repo && *n == number && p.commit_id == commit_id && p.body == body
+                r == repo
+                    && *n == number
+                    && p.commit_id == review.commit_id
+                    && p.event == review.event
+                    && p.body == review.body
+                    && (!p.body.trim().is_empty() || p.comments == review.comments)
             })
             .map(|i| {
                 format!(
@@ -1368,12 +1382,16 @@ impl Forge for FakeForge {
         if let Some(err) = data.failures.get(repo) {
             return Err(err.clone());
         }
+        let pushed = data.push_on_retarget.remove(&(repo.clone(), number));
         let Some(info) = data.merge_infos.get_mut(&(repo.clone(), number)) else {
             return Err(PortError::new(
                 PortErrorKind::NotFound,
                 format!("no pull request {repo}#{number}"),
             ));
         };
+        if let Some(sha) = pushed {
+            info.head_sha = sha;
+        }
         info.base_ref = base.to_string();
         let was = info.mergeable;
         let answers = data.unknown_after_retarget;
@@ -1708,6 +1726,8 @@ pub struct FakeVcs {
     unpushed: Mutex<HashMap<PathBuf, u64>>,
     past: Mutex<HashMap<(PathBuf, String), u64>>,
     branch_stats: Mutex<HashMap<(PathBuf, String), (u64, u64)>>,
+    branch_heads: Mutex<HashMap<(PathBuf, String), String>>,
+    unreferenced: Mutex<HashMap<String, u64>>,
     fail_next_remove: Mutex<Option<PortError>>,
     fail_next_create: Mutex<Option<PortError>>,
     worktree_bases: Mutex<Vec<String>>,
@@ -1873,6 +1893,20 @@ impl FakeVcs {
     }
     /// Adds local branch `branch` with `unpushed` commits no remote has and `ahead` commits
     /// beyond the default branch (both 0 for a branch added with `add_branch`).
+    /// `rev` has `commits` commits that no ref reaches.
+    pub fn set_unreferenced(&self, rev: &str, commits: u64) {
+        self.unreferenced
+            .lock()
+            .unwrap()
+            .insert(rev.to_string(), commits);
+    }
+    /// The commit at the tip of `branch` (`head` when not set).
+    pub fn set_branch_head(&self, root: &str, branch: &str, head: &str) {
+        self.branch_heads
+            .lock()
+            .unwrap()
+            .insert((PathBuf::from(root), branch.to_string()), head.to_string());
+    }
     pub fn set_branch_stats(&self, root: &str, branch: &str, unpushed: u64, ahead: u64) {
         self.add_branch(root, branch);
         self.branch_stats
@@ -1972,6 +2006,16 @@ impl Vcs for FakeVcs {
 
     async fn is_dirty(&self, path: &Path) -> Result<bool, PortError> {
         Ok(self.dirty.lock().unwrap().iter().any(|d| d == path))
+    }
+
+    async fn unreferenced_commits(&self, _root: &Path, rev: &str) -> Result<u64, PortError> {
+        Ok(self
+            .unreferenced
+            .lock()
+            .unwrap()
+            .get(rev)
+            .copied()
+            .unwrap_or(0))
     }
 
     async fn commits_past(&self, path: &Path, rev: &str) -> Result<u64, PortError> {
@@ -2115,8 +2159,16 @@ impl Vcs for FakeVcs {
                     .get(&(root.to_path_buf(), name.clone()))
                     .copied()
                     .unwrap_or((0, 0));
+                let head = self
+                    .branch_heads
+                    .lock()
+                    .unwrap()
+                    .get(&(root.to_path_buf(), name.clone()))
+                    .cloned()
+                    .unwrap_or_else(|| "head".to_string());
                 LocalBranch {
                     name,
+                    head,
                     unpushed,
                     ahead,
                 }
@@ -2563,9 +2615,15 @@ pub struct FakeRunner {
     fail_next: Mutex<Option<PortError>>,
     /// The logs `reap` was asked about, in order.
     reaped: Mutex<Vec<PathBuf>>,
+    cancelled: Arc<Mutex<Vec<String>>>,
 }
 
 impl FakeRunner {
+    /// Commands of the running builds that were asked to stop, in order.
+    pub fn cancelled(&self) -> Vec<String> {
+        self.cancelled.lock().unwrap().clone()
+    }
+
     /// The logs whose leftover builds `reap` was asked to stop, in order.
     pub fn reaped(&self) -> Vec<PathBuf> {
         self.reaped.lock().unwrap().clone()
@@ -2615,12 +2673,14 @@ impl BuildRunner for FakeRunner {
         self.running.lock().unwrap().push((command.to_string(), tx));
         let running = self.running.clone();
         let cancel_command = command.to_string();
+        let cancelled = self.cancelled.clone();
         Ok(StartedBuild {
             // Tests use distinct commands, so the command identifies the build.
             cancel: Box::new(move || {
                 let mut running = running.lock().unwrap();
                 if let Some(i) = running.iter().position(|(c, _)| *c == cancel_command) {
                     let (_, tx) = running.remove(i);
+                    cancelled.lock().unwrap().push(cancel_command.clone());
                     let _ = tx.send(BuildOutcome::Cancelled);
                 }
             }),
@@ -2639,9 +2699,17 @@ pub struct FakeRemoteRunner {
     pub inner: FakeRunner,
     stages: Mutex<Vec<vett_core::ports::RemoteStage>>,
     fetches: Mutex<Vec<(String, PathBuf, Vec<PathBuf>)>>,
+    held: Mutex<Option<futures::channel::oneshot::Receiver<()>>>,
 }
 
 impl FakeRemoteRunner {
+    /// The next `start` is still staging until the returned sender is used (or dropped).
+    pub fn hold_next_start(&self) -> futures::channel::oneshot::Sender<()> {
+        let (release, held) = futures::channel::oneshot::channel();
+        *self.held.lock().unwrap() = Some(held);
+        release
+    }
+
     /// Stages of started builds, in start order.
     pub fn stages(&self) -> Vec<vett_core::ports::RemoteStage> {
         self.stages.lock().unwrap().clone()
@@ -2658,6 +2726,10 @@ impl vett_core::ports::RemoteBuildRunner for FakeRemoteRunner {
         &self,
         stage: &vett_core::ports::RemoteStage,
     ) -> Result<vett_core::ports::StartedRemoteBuild, PortError> {
+        let held = self.held.lock().unwrap().take();
+        if let Some(held) = held {
+            let _ = held.await;
+        }
         let build = self
             .inner
             .start(&stage.command, &stage.source_root, &stage.log)

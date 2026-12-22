@@ -162,15 +162,15 @@ pub trait Forge: Send + Sync {
         review: &PostReview,
     ) -> Result<String, PortError>;
     /// The web URL of a review of pull request `number` already submitted by the current
-    /// user against `commit_id` with exactly `body`, if there is one. Checked before posting
+    /// user with the commit, verdict and body of `review` (and, without a body, its inline
+    /// comments), if there is one. Checked before posting
     /// so a post whose outcome was lost (the daemon died after GitHub accepted it) is not
     /// submitted a second time.
     async fn find_review(
         &self,
         repo: &RepoSlug,
         number: u64,
-        commit_id: &str,
-        body: &str,
+        review: &PostReview,
     ) -> Result<Option<String>, PortError>;
     /// Issue `number` of `repo`, with its body (no linked PRs, no board status). `NotFound`
     /// when it does not exist, `Invalid` when it is a pull request.
@@ -397,6 +397,10 @@ pub trait Vcs: Send + Sync {
     /// Like [`Vcs::unpushed_commits`], but also leaving out the commits `rev` has: what the
     /// worktree at `path` added past `rev`. Fails when `rev` does not exist.
     async fn commits_past(&self, path: &Path, rev: &str) -> Result<u64, PortError>;
+    /// Commits reachable from `rev` that no branch, tag, remote-tracking branch or
+    /// `refs/vett/` ref of the repository at `root` reaches: what removing a detached
+    /// checkout of `rev` would orphan.
+    async fn unreferenced_commits(&self, root: &Path, rev: &str) -> Result<u64, PortError>;
     /// Whether the local branch `branch` exists in the repository at `root`.
     async fn branch_exists(&self, root: &Path, branch: &str) -> Result<bool, PortError>;
     /// The branches of the remote `origin` as last fetched (`refs/remotes/origin/*`, without

@@ -492,3 +492,57 @@ async fn a_build_that_ended_leaves_nothing_to_reap() {
     remote.push(".remote");
     assert!(!PathBuf::from(remote).exists());
 }
+
+/// Starts a long build and waits for its remote group, whose id it answers.
+async fn started_group(fx: &Fx, stage: &RemoteStage) -> (vett_core::build::StartedBuild, i32) {
+    let started = fx.runner().start(stage).await.unwrap().build;
+    let pid_file = fx.path(&format!("remote/widget/{}/pid", stage.job));
+    let t0 = Instant::now();
+    loop {
+        let pid = std::fs::read_to_string(&pid_file).unwrap_or_default();
+        if let Ok(pgid) = pid.trim().parse() {
+            return (started, pgid);
+        }
+        assert!(t0.elapsed() < Duration::from_secs(5), "never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn assert_reaped(fx: &Fx, stage: &RemoteStage, pgid: i32) {
+    assert_eq!(fx.runner().reap(&stage.log).await.unwrap(), 1);
+    let t0 = Instant::now();
+    while !live_group_members(pgid).is_empty() {
+        assert!(
+            t0.elapsed() < Duration::from_secs(5),
+            "group {pgid} survived"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_build_dropped_by_a_stopping_daemon_is_still_reaped_later() {
+    let fx = Fx::new();
+    let stage = fx.stage(11, "sleep 30");
+    let (started, pgid) = started_group(&fx, &stage).await;
+    (started.cancel)();
+    // The daemon gives up waiting and exits before the kill ran.
+    drop(started.done);
+    assert_reaped(&fx, &stage, pgid).await;
+}
+
+#[tokio::test]
+async fn a_cancel_that_cannot_reach_the_host_keeps_the_records() {
+    let fx = Fx::new();
+    let stage = fx.stage(12, "sleep 30");
+    let (started, pgid) = started_group(&fx, &stage).await;
+    fx.script("bin/ssh", DOWN_SSH);
+    (started.cancel)();
+    assert_eq!(started.done.await, BuildOutcome::Cancelled);
+    assert!(
+        fx.runner().reap(&stage.log).await.is_err(),
+        "still unreachable"
+    );
+    fx.script("bin/ssh", FAKE_SSH);
+    assert_reaped(&fx, &stage, pgid).await;
+}

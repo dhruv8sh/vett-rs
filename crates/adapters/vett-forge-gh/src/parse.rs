@@ -18,7 +18,7 @@ use vett_core::project_view::{
     ContentKind, FieldDef, FieldKind, FieldValue, Iteration, ProjectEntry, ProjectSnapshot,
     ProjectView, SortDirection, SortField, ViewLayout,
 };
-use vett_core::review::ReviewRequest;
+use vett_core::review::{PostReview, ReviewRequest, Verdict};
 
 #[derive(Deserialize)]
 struct GhUser {
@@ -206,6 +206,8 @@ struct GhPr {
     url: String,
     head_ref_name: String,
     #[serde(default)]
+    is_cross_repository: bool,
+    #[serde(default)]
     base_ref_name: String,
     #[serde(default)]
     milestone: Option<GhMilestoneRef>,
@@ -331,6 +333,7 @@ pub fn parse_prs(repo: &RepoSlug, json: &str) -> Result<Vec<PullRequest>, PortEr
             is_draft: p.is_draft,
             url: p.url,
             head_ref: p.head_ref_name,
+            cross_repository: p.is_cross_repository,
             base_ref: p.base_ref_name,
             milestone: milestone_title(p.milestone),
             labels: label_names(p.labels),
@@ -661,37 +664,86 @@ pub fn parse_review_url(json: &str) -> Result<String, PortError> {
 
 #[derive(Deserialize)]
 struct GhListedReview {
+    id: u64,
     #[serde(default)]
     login: Option<String>,
     #[serde(default)]
     commit_id: Option<String>,
     #[serde(default)]
     body: Option<String>,
+    #[serde(default)]
+    state: String,
     html_url: String,
 }
 
-/// Output of [`crate::args::list_reviews_args`]: the URL of the first review by `login` on
-/// `commit_id` whose body is `body` (line endings and surrounding blanks ignored).
-pub fn parse_found_review(
+/// A submitted review that may be the one about to be posted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FoundReview {
+    pub id: u64,
+    pub url: String,
+}
+
+/// Text as GitHub may hand it back: line endings and surrounding blanks changed.
+fn normalized(s: &str) -> String {
+    s.replace("\r\n", "\n").trim().to_string()
+}
+
+/// Output of [`crate::args::list_reviews_args`]: the reviews by `login` on the commit of
+/// `review` with its verdict and body. A dismissed review, or one with another verdict (a
+/// reply to a thread makes an empty `COMMENTED` one), is not it.
+pub fn parse_found_reviews(
     out: &str,
     login: &str,
-    commit_id: &str,
-    body: &str,
-) -> Result<Option<String>, PortError> {
-    let norm = |s: &str| s.replace("\r\n", "\n").trim().to_string();
-    let want = norm(body);
+    review: &PostReview,
+) -> Result<Vec<FoundReview>, PortError> {
+    let state = match review.event {
+        Verdict::Approve => "APPROVED",
+        Verdict::RequestChanges => "CHANGES_REQUESTED",
+        Verdict::Comment => "COMMENTED",
+    };
+    let want = normalized(&review.body);
+    let mut found = Vec::new();
     for line in out.lines().filter(|l| !l.trim().is_empty()) {
         let r: GhListedReview = decode(line)?;
         if r.login
             .as_deref()
             .is_some_and(|l| l.eq_ignore_ascii_case(login))
-            && r.commit_id.as_deref() == Some(commit_id)
-            && norm(r.body.as_deref().unwrap_or("")) == want
+            && r.commit_id.as_deref() == Some(review.commit_id.as_str())
+            && r.state == state
+            && normalized(r.body.as_deref().unwrap_or("")) == want
         {
-            return Ok(Some(r.html_url));
+            found.push(FoundReview {
+                id: r.id,
+                url: r.html_url,
+            });
         }
     }
-    Ok(None)
+    Ok(found)
+}
+
+#[derive(Deserialize)]
+struct GhListedComment {
+    path: String,
+    #[serde(default)]
+    body: String,
+}
+
+/// Output of [`crate::args::review_comments_args`]: whether those are the inline comments of
+/// `review` (by file and text; GitHub moves their lines as the pull request changes).
+pub fn parse_same_comments(out: &str, review: &PostReview) -> Result<bool, PortError> {
+    let mut found = Vec::new();
+    for line in out.lines().filter(|l| !l.trim().is_empty()) {
+        let c: GhListedComment = decode(line)?;
+        found.push((c.path, normalized(&c.body)));
+    }
+    let mut want: Vec<(String, String)> = review
+        .comments
+        .iter()
+        .map(|c| (c.path.clone(), normalized(&c.body)))
+        .collect();
+    found.sort();
+    want.sort();
+    Ok(found == want)
 }
 
 #[derive(Deserialize)]
@@ -1445,15 +1497,21 @@ fn first_line(text: &str) -> String {
 struct GhCreatedRef {
     number: u64,
     url: String,
+    #[serde(default, rename = "isCrossRepository")]
+    cross_repository: bool,
 }
 
-/// Output of [`crate::args::pr_for_head_args`]: the open pull request, if any.
+/// Output of [`crate::args::pr_for_head_args`]: the open pull request whose head is that
+/// branch of this repository, if any. A fork's branch of the same name is not it.
 pub fn parse_pr_for_head(json: &str) -> Result<Option<Created>, PortError> {
     let found: Vec<GhCreatedRef> = decode(json)?;
-    Ok(found.into_iter().next().map(|p| Created {
-        number: p.number,
-        url: p.url,
-    }))
+    Ok(found
+        .into_iter()
+        .find(|p| !p.cross_repository)
+        .map(|p| Created {
+            number: p.number,
+            url: p.url,
+        }))
 }
 
 /// The last `https://github.com/.../pull/N` (or `/issues/N`) URL `gh pr|issue create`
@@ -2244,6 +2302,14 @@ pub fn parse_rate_limit(
 struct RestRef {
     #[serde(rename = "ref")]
     name: String,
+    /// The repository the branch is in; `null` once a fork is deleted.
+    #[serde(default)]
+    repo: Option<RestRepo>,
+}
+
+#[derive(Deserialize)]
+struct RestRepo {
+    full_name: String,
 }
 
 #[derive(Deserialize)]
@@ -2292,6 +2358,10 @@ pub fn parse_rest_pulls(repo: &RepoSlug, json: &str) -> Result<Vec<PullRequest>,
                 state,
                 is_draft: p.draft,
                 url: p.html_url,
+                cross_repository: p
+                    .head
+                    .repo
+                    .is_none_or(|r| !r.full_name.eq_ignore_ascii_case(&repo.to_string())),
                 head_ref: p.head.name,
                 base_ref: p.base.name,
                 milestone: milestone_title(p.milestone),
@@ -2359,29 +2429,67 @@ pub fn parse_rest_issues(repo: &RepoSlug, json: &str) -> Result<(Vec<Issue>, usi
 
 #[cfg(test)]
 mod found_review_tests {
-    use super::parse_found_review;
+    use super::{parse_found_reviews, parse_same_comments};
+    use vett_core::review::{PostComment, PostReview};
+    use vett_core::review::{Side, Verdict};
+
+    fn review(event: Verdict, body: &str) -> PostReview {
+        PostReview {
+            commit_id: "abc".into(),
+            event,
+            body: body.into(),
+            comments: Vec::new(),
+        }
+    }
+
+    fn line(id: u64, login: &str, commit: &str, body: &str, state: &str) -> String {
+        format!(
+            r#"{{"id":{id},"login":"{login}","commit_id":"{commit}","body":"{body}","state":"{state}","html_url":"u{id}"}}"#
+        )
+    }
+
+    fn ids(out: &str, review: &PostReview) -> Vec<u64> {
+        let found = parse_found_reviews(out, "me", review).unwrap();
+        found.iter().map(|f| f.id).collect()
+    }
 
     #[test]
     fn finds_only_the_users_review_on_that_commit_with_that_body() {
-        let out = concat!(
-            r#"{"login":"other","commit_id":"abc","body":"Two problems.","html_url":"u1"}"#,
-            "\n",
-            r#"{"login":"me","commit_id":"old","body":"Two problems.","html_url":"u2"}"#,
-            "\n",
-            r#"{"login":null,"commit_id":"abc","body":"Two problems.","html_url":"u3"}"#,
-            "\n",
-            r#"{"login":"Me","commit_id":"abc","body":"Two problems.\r\n","html_url":"u4"}"#,
-            "\n",
-        );
-        assert_eq!(
-            parse_found_review(out, "me", "abc", "Two problems.").unwrap(),
-            Some("u4".to_string())
-        );
-        assert_eq!(
-            parse_found_review(out, "me", "abc", "Other.").unwrap(),
-            None
-        );
-        assert_eq!(parse_found_review("", "me", "abc", "x").unwrap(), None);
-        assert!(parse_found_review("not json", "me", "abc", "x").is_err());
+        let out = [
+            line(1, "other", "abc", "Two problems.", "COMMENTED"),
+            line(2, "me", "old", "Two problems.", "COMMENTED"),
+            line(3, "Me", "abc", "Two problems.\\r\\n", "COMMENTED"),
+        ]
+        .join("\n");
+        assert_eq!(ids(&out, &review(Verdict::Comment, "Two problems.")), [3]);
+        assert_eq!(ids(&out, &review(Verdict::Comment, "Other.")), [0_u64; 0]);
+        assert_eq!(ids("", &review(Verdict::Comment, "x")), [0_u64; 0]);
+        assert!(parse_found_reviews("not json", "me", &review(Verdict::Comment, "x")).is_err());
+    }
+
+    #[test]
+    fn an_empty_review_of_another_verdict_is_not_the_approval() {
+        let out = [
+            line(1, "me", "abc", "", "COMMENTED"),
+            line(2, "me", "abc", "", "DISMISSED"),
+        ]
+        .join("\n");
+        assert_eq!(ids(&out, &review(Verdict::Approve, "")), [0_u64; 0]);
+        let out = line(3, "me", "abc", "", "APPROVED");
+        assert_eq!(ids(&out, &review(Verdict::Approve, "")), [3]);
+    }
+
+    #[test]
+    fn compares_inline_comments_by_file_and_text() {
+        let mut wanted = review(Verdict::Approve, "");
+        wanted.comments.push(PostComment {
+            path: "a.rs".into(),
+            line: 3,
+            side: Side::Right,
+            body: "nit".into(),
+        });
+        assert!(parse_same_comments(r#"{"path":"a.rs","body":"nit\r\n"}"#, &wanted).unwrap());
+        assert!(!parse_same_comments("", &wanted).unwrap());
+        assert!(!parse_same_comments(r#"{"path":"b.rs","body":"nit"}"#, &wanted).unwrap());
     }
 }

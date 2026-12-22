@@ -7,7 +7,7 @@ use vett_core::forge::{
 use vett_core::project::RepoSlug;
 use vett_core::review::PostReview;
 
-pub const PR_FIELDS: &str = "number,title,author,state,isDraft,url,headRefName,baseRefName,milestone,labels,updatedAt,reviewRequests,reviews,mergeable,statusCheckRollup";
+pub const PR_FIELDS: &str = "number,title,author,state,isDraft,url,headRefName,isCrossRepository,baseRefName,milestone,labels,updatedAt,reviewRequests,reviews,mergeable,statusCheckRollup";
 pub const ISSUE_FIELDS: &str =
     "number,title,author,assignees,state,labels,milestone,url,updatedAt,parent,blockedBy";
 
@@ -209,7 +209,21 @@ pub fn list_reviews_args(repo: &RepoSlug, number: u64) -> Vec<String> {
         ),
         "--paginate".into(),
         "--jq".into(),
-        ".[] | {login: .user.login, commit_id, body, html_url}".into(),
+        ".[] | {id, login: .user.login, commit_id, body, state, html_url}".into(),
+    ]
+}
+
+/// The inline comments of one review, one compact JSON object per line.
+pub fn review_comments_args(repo: &RepoSlug, number: u64, review: u64) -> Vec<String> {
+    vec![
+        "api".into(),
+        format!(
+            "repos/{}/{}/pulls/{number}/reviews/{review}/comments?per_page=100",
+            repo.owner, repo.name
+        ),
+        "--paginate".into(),
+        "--jq".into(),
+        ".[] | {path, body}".into(),
     ]
 }
 
@@ -610,7 +624,9 @@ pub fn item_labels_args(repo: &RepoSlug, kind: ItemKind, number: u64) -> Vec<Str
     ]
 }
 
-/// The open pull request whose head is `head`.
+/// The open pull requests whose head branch is named `head`. `gh` matches the name alone,
+/// forks included, so the parser drops the cross-repository ones; the limit leaves room for
+/// forks using the same name.
 pub fn pr_for_head_args(repo: &RepoSlug, head: &str) -> Vec<String> {
     vec![
         "pr".into(),
@@ -621,9 +637,9 @@ pub fn pr_for_head_args(repo: &RepoSlug, head: &str) -> Vec<String> {
         "--state".into(),
         "open".into(),
         "--json".into(),
-        "number,url".into(),
+        "number,url,isCrossRepository".into(),
         "--limit".into(),
-        "1".into(),
+        "100".into(),
     ]
 }
 

@@ -1908,3 +1908,67 @@ async fn a_review_checkout_is_removable_once_its_pr_merged_unless_the_reviewer_c
         .unwrap();
     assert_eq!(report.removed, vec![review.worktree.clone()]);
 }
+
+#[tokio::test]
+async fn prune_keeps_a_branch_whose_commits_are_nowhere_else() {
+    let m = MapWorld::new().await;
+    let root = m.p("src/widget").display().to_string();
+    m.w.vcs.set_branch_stats(&root, "stray", 2, 2);
+    let only = [m.p("gone/stray")];
+    let report = m
+        .worktrees()
+        .prune_with(
+            Scope::All,
+            vett_core::services::worktrees::PruneOpts {
+                delete_branch: true,
+                force: true,
+                only: Some(&only),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(names(&m.base, &report.removed), vec!["gone/stray"]);
+    assert!(report.branches_deleted.is_empty(), "{report:?}");
+    assert!(m.w.vcs.has_branch(&root, "stray"));
+    assert_eq!(report.failed.len(), 1);
+    assert!(
+        report.failed[0].1.message.contains("2 unpushed commit(s)"),
+        "{report:?}"
+    );
+}
+
+#[tokio::test]
+async fn prune_keeps_a_detached_worktree_with_commits_on_no_branch() {
+    let m = MapWorld::new().await;
+    // The review checkout is detached; `head` is the commit the fake gives every worktree.
+    let root = m.p("src/widget").display().to_string();
+    let mut entries = m.w.vcs.list_worktrees(Path::new(&root)).await.unwrap();
+    for e in &mut entries {
+        if e.path == m.p("data/reviews/abc/wt") {
+            e.detached = true;
+            e.head = "only-here".to_string();
+        }
+    }
+    m.w.vcs.set_worktrees(&root, entries);
+    m.w.vcs.set_unreferenced("only-here", 3);
+    for force in [false, true] {
+        let report = m
+            .worktrees()
+            .prune(Scope::All, force, false, None)
+            .await
+            .unwrap();
+        assert!(
+            !names(&m.base, &report.removed).contains(&"data/reviews/abc/wt".to_string()),
+            "{report:?}"
+        );
+        assert!(
+            report
+                .skipped
+                .iter()
+                .any(|(p, why)| *p == m.p("data/reviews/abc/wt")
+                    && why == "3 commit(s) on no branch"),
+            "{report:?}"
+        );
+    }
+}

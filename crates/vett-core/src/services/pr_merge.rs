@@ -247,7 +247,20 @@ impl TaskService {
             None
         } else {
             if let Some(base) = onto.filter(|b| *b != info.base_ref) {
+                // What was checked is the head listed before the retarget: a newer one
+                // has passed none of the checks, forced or not.
+                let checked = std::mem::take(&mut info.head_sha);
                 info = self.retarget(repo, number, &base, report).await?;
+                if info.head_sha != checked {
+                    return Err(CoreError::Refused {
+                        message: format!(
+                            "{repo}#{number} got new commits after it was checked; merged so \
+                             far: {}",
+                            merged_list(report)
+                        ),
+                        hint: Some("look at them, then run `vett pr merge` again".into()),
+                    });
+                }
                 retargeted = Some(base);
             }
             let method = choose_method(&info.methods, wanted, repo)?;
