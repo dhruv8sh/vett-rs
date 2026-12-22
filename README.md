@@ -233,11 +233,11 @@ vett completions fish > ~/.config/fish/completions/vett.fish
 
 ## Terminal UI
 
-`vett` with no arguments opens the TUI. Switch screens with `1`–`9` or `tab`, refresh with `r`,
+`vett` with no arguments opens the TUI. Switch screens with `ctrl+1`–`9` or `tab`, refresh with `r`,
 and press `?` for every key.
 
-- **Project focus.** Press `F` on any screen to pick the projects you are working on (`space`
-  toggles one, `c` clears, `enter` applies). Every screen then shows only those projects, and the
+- **Project focus.** Press `P` or `F` on any screen to pick the projects you are working on
+  (`space` toggles one, `a` is all, `enter` applies). Every screen then shows only those projects, and the
   top bar shows `Focus: …`. The Dashboard's Projects pane does the same (`space` toggles,
   `a` all, `c` clears). Focus lasts for the session; choosing every project is the same as none.
   To start focused, set `vett config set ui.default_projects widget,acme/gadget`.
@@ -341,7 +341,7 @@ vett worktree gc [--dry-run] [--yes]                    # apply the cleanup poli
   claude with no prompt. When a session already runs there it asks first; with `--yes` it
   refuses instead, so two sessions are never started unasked.
 - In the TUI, the Worktrees tab (`7`) shows the same table, refreshed every 10 seconds while
-  open, with a `size` column (measured every 2 minutes). Keys: `t` open a terminal, `l` launch (asks when a session runs), `P` prune,
+  open, with a `size` column (measured every 2 minutes). Keys: `t` open a terminal, `e` editor, `l` launch (asks when a session runs), `x` remove, `X` prune,
   `S` suggest worktrees for removal (clean, pushed/up-to-date, merged/done, idle; asks first), `i` idle only, `/` filter, `r` refresh.
 - `--suggested` works completely offline using local git state (clean tree, no unpushed commits,
   and ancestry, cherry-pick, or squash-merge into the default branch) plus locally synced task/PR

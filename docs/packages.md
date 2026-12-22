@@ -111,8 +111,30 @@ References that cannot work (unknown package or action, an unknown, missing or m
 parameter, an unknown placeholder, a key bound twice) are left out and reported: in the
 diagnostics of the TUI and desktop app, in `GET /v1/packages`, and by `vett doctor`.
 
-The desktop app applies the list keys (`vett:list:*`), `next_tab`, `prev_tab` and
-`diagnostics`, and every package binding. It has no `quit`, `help` or `focus_projects` key.
+The desktop app applies the list keys (`vett:list:*`), the shell keys and every package
+binding. Its `quit` does nothing while a wizard is open.
+
+### Default keys
+
+| Keys | Everywhere |
+|---|---|
+| `k` `j` `g` `G` (or arrows, `home`, `end`), `pageup`/`ctrl+u`, `pagedown`/`ctrl+d` | move |
+| `space`, `ctrl+a`, `esc` | select, select all, close what is open and then clear the selection |
+| `/` | edit the query |
+| `tab` `]`, `shift+tab` `[` | next, previous tab (a tab with pages uses `[` `]` for them) |
+| `ctrl+1`..`ctrl+9`, `ctrl+<tab's letter>` (or `alt+`) | go to a tab |
+| `P` or `F`, `D`, `r` or `f5`, `?`, `q` `ctrl+c` `ctrl+q` | focus projects, diagnostics, reload, help, quit |
+
+First-party packages give one verb one key: `enter` inspect, `o` open in the browser, `t`
+terminal, `e` editor (also `c`), `x` remove or delete, `y` copy, `l` start a task or agent,
+`n` new, `L` labels, `m` milestone, `c` cancel (builds, review runs). A test
+(`packages/testkit/tests/default_keys.rs`) fails on any conflicting default.
+
+A changed default does not change a `keymaps.ron` that is already there: the file lists the
+keys each action had when it was written, and those stay. Only actions and shell keys the file
+does not mention get the current defaults (unless their key is already used in that group). To
+take the new keys, edit the lines, or delete a package's groups (they are written again the
+next time it runs) or the whole file.
 
 ### theme.ron
 
