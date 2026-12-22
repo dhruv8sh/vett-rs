@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use serde_json::json;
 
+use crate::Timestamp;
 use crate::error::{CoreError, CoreResult, PortError, PortErrorKind};
 use crate::event::{EventKind, NewEvent};
 use crate::forge::{CachedPr, ItemState, ListQuery, PullRequest, StateFilter};
@@ -999,8 +1000,15 @@ fn task_pr<'a>(task: &Task, prs: &'a [PullRequest]) -> Option<&'a PullRequest> {
     {
         return Some(pr);
     }
-    prs.iter()
-        .find(|p| !p.cross_repository && p.head_ref == task.branch)
+    prs.iter().find(|p| {
+        !p.cross_repository && p.head_ref == task.branch && may_be_of(task, p.state, p.updated_at)
+    })
+}
+
+/// Whether a pull request found by branch name alone can be `task`'s: one finished before
+/// the task existed belongs to an earlier use of the name.
+pub(crate) fn may_be_of(task: &Task, state: ItemState, updated_at: Timestamp) -> bool {
+    state == ItemState::Open || updated_at >= task.created_at
 }
 
 fn expand_tilde(raw: &str) -> CoreResult<PathBuf> {

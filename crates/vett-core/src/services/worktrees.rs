@@ -17,7 +17,7 @@ use crate::services::disk::{self, Sizes};
 use crate::services::events::EventLog;
 use crate::services::forge_query::{Listing, RepoWarning, Scope, scope_projects};
 use crate::services::settings::SettingsService;
-use crate::services::tasks::review_head_ref;
+use crate::services::tasks::{may_be_of, review_head_ref};
 use crate::task::{Task, TaskKind, TaskStatus};
 use crate::vcs::{WorktreeEntry, WorktreeGitStatus};
 
@@ -1307,7 +1307,9 @@ fn find_cached_pr(prs: &[CachedPr], task: Option<&Task>, branch: Option<&str>) -
         return Some(pr.clone());
     }
     let branch = branch?;
-    prs.iter().find(|p| p.head_ref == branch).cloned()
+    prs.iter()
+        .find(|p| p.head_ref == branch && task.is_none_or(|t| may_be_of(t, p.state, p.updated_at)))
+        .cloned()
 }
 
 fn branch_checked_out_elsewhere(scan: &Scan, idx: usize, branch: &str) -> bool {

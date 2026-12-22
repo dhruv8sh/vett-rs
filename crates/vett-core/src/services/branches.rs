@@ -8,7 +8,7 @@ use crate::forge::{ItemState, PullRequest};
 use crate::ports::Processes;
 use crate::project::Project;
 use crate::services::forge_query::{Scope, scope_projects};
-use crate::services::tasks::TaskService;
+use crate::services::tasks::{TaskService, may_be_of};
 use crate::task::{Task, TaskStatus};
 use crate::vcs::{LocalBranch, WorktreeEntry};
 
@@ -122,9 +122,12 @@ impl ProjectState<'_> {
         {
             return Some(pr);
         }
-        self.prs
-            .iter()
-            .find(|p| !p.cross_repository && p.head_ref == branch)
+        let task = self.task(branch);
+        self.prs.iter().find(|p| {
+            !p.cross_repository
+                && p.head_ref == branch
+                && task.is_none_or(|t| may_be_of(t, p.state, p.updated_at))
+        })
     }
 
     /// `b`'s merged or closed pull request when `b` has commits that neither the default

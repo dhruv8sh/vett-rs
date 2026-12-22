@@ -1192,3 +1192,19 @@ async fn a_task_on_a_pr_needs_an_open_pr_from_this_repository() {
     assert!(matches!(&err, CoreError::Invalid { .. }), "{err:?}");
     assert_eq!(h.store.list_tasks(None).await.unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn sync_prs_ignores_a_pull_request_merged_before_the_task_existed() {
+    let h = harness().await;
+    let task = h.tasks.create(new(h.widget, "Fix login")).await.unwrap();
+    // An earlier task of the same name had this branch.
+    let mut old = task_pr(9, ItemState::Merged, &task.branch);
+    old.updated_at = "2020-01-01T00:00:00Z".parse().unwrap();
+    h.forge.add_pr(old);
+
+    let report = h.tasks.sync_prs(None).await.unwrap();
+    assert_eq!(report.moved, Vec::new());
+    let task = h.store.get_task(task.id).await.unwrap().unwrap();
+    assert_eq!(task.status, TaskStatus::Planned);
+    assert_eq!(task.pr_number, None);
+}
