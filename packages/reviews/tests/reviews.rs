@@ -218,7 +218,10 @@ fn p_posts_the_drafted_runs_or_says_why_not() {
     host.action(REQUESTS, "post", rows, Value::Null).unwrap();
     assert_eq!(
         calls(&mut host),
-        [("review.post".to_owned(), json!({ "key": "r300aaaa" }))]
+        [(
+            "review.post".to_owned(),
+            json!({ "key": "r300aaaa", "expected_draft": drafted()["draft"] })
+        )]
     );
     let rows = s.action_input(&["o/demo#7".into()]);
     assert!(host.action(REQUESTS, "post", rows, Value::Null).is_err());
@@ -388,7 +391,7 @@ fn run_actions_and_exports_call_the_primitives() {
         [
             (
                 "review.post".to_owned(),
-                json!({ "key": "r300aaaa", "allow_stale": true })
+                json!({ "key": "r300aaaa", "allow_stale": true, "expected_draft": drafted()["draft"] })
             ),
             ("review.cancel".to_owned(), json!({ "key": "r300aaaa" })),
             ("review.delete".to_owned(), json!({ "key": "r300aaaa" })),
@@ -484,4 +487,16 @@ fn the_desktop_opens_the_pane_and_offers_post_for_a_draft() {
     runs.press(&mut host, "esc");
     runs.focus("r302aaaa");
     assert_eq!(buttons(&runs.render(&mut host)), ["Requests", "Cancel"]);
+}
+
+/// A run that drafted after the row was drawn is not posted unseen.
+#[test]
+fn a_draft_that_was_not_shown_is_not_posted() {
+    let mut host = start();
+    let s = Screen::open(&mut host, RUNS, Surface::Tui);
+    calls(&mut host);
+    let rows = s.action_input(&["r302aaaa".into()]);
+    let e = host.action(RUNS, "post", rows, Value::Null).unwrap_err();
+    assert!(e.message.contains("no draft of it was shown"), "{e}");
+    assert_eq!(calls(&mut host), []);
 }

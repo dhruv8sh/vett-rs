@@ -3,7 +3,7 @@
 use std::cmp::Reverse;
 
 use serde_json::{Value, json};
-use vett_pkg_ui::{column, declared_action, field, prune, rule, words};
+use vett_pkg_ui::{column, declared_action, drafted, field, prune, rule, words};
 use vett_sdk::Host;
 use vett_sdk::protocol::Error;
 
@@ -196,27 +196,43 @@ fn set_priority(host: &Host, rows: &[Value], by: isize) -> Result<Value, Error> 
     })
 }
 
-/// The agent drafts the title and body unless given; then the branch is pushed and the
-/// pull request opened.
+/// With a title: pushes the branch and opens the pull request. Without one the agent
+/// drafts the title and body and nothing is opened, so the text can be read first (see
+/// [`vett_pkg_ui::drafted`]).
 fn open_pr(host: &Host, r: &Value, a: &Value) -> Result<Value, Error> {
-    let (mut title, mut body) = (a["title"].clone(), a["body"].clone());
-    if title.is_null() {
+    // A confirmed draft says which task it was written for; the cursor may have moved.
+    let a = match &a["for"] {
+        target @ Value::Object(_) => vett_pkg_ui::merge(a.clone(), target.clone()),
+        _ => a.clone(),
+    };
+    let key = if a["key"].is_null() {
+        &r["id"]
+    } else {
+        &a["key"]
+    };
+    if a["title"].is_null() {
         let d = host.primitive(
             "pr.draft",
-            prune(json!({ "key": r["id"], "base": a["base"], "model": a["model"], "effort": a["effort"] })),
+            prune(json!({ "key": key, "base": a["base"], "model": a["model"], "effort": a["effort"] })),
         )?;
-        (title, body) = if matches!(d["dry_run"], Value::Null | Value::Bool(false)) {
-            (d["title"].clone(), d["body"].clone())
-        } else {
-            (json!("(drafted by the agent)"), Value::Null)
-        };
+        if d["dry_run"] == true {
+            return Ok(json!({ "dry_run": true }));
+        }
+        let target = prune(json!({
+            "key": key,
+            "base": a["base"],
+            "draft": a["draft"],
+            "milestone": a["milestone"],
+            "labels": a["labels"],
+        }));
+        return Ok(drafted(&d["title"], &d["body"], target));
     }
     host.primitive(
         "pr.create",
         prune(json!({
-            "key": r["id"],
-            "title": title,
-            "body": body,
+            "key": key,
+            "title": a["title"],
+            "body": a["body"],
             "base": a["base"],
             "draft": a["draft"],
             "milestone": a["milestone"],

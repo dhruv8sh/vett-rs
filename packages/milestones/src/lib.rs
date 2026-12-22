@@ -44,6 +44,20 @@ impl Package for Milestones {
         actions::run(host, tab, action, &rows, &args)
     }
 
+    fn action_result(
+        &self,
+        _host: &Host,
+        view: ViewContext,
+        result: Value,
+    ) -> Result<Value, Error> {
+        Ok(vett_pkg_ui::draft_result(
+            &view,
+            &result,
+            "issue",
+            view::CONFIRM,
+        ))
+    }
+
     fn invoke(&self, host: &Host, function: &str, args: Value) -> Result<Value, Error> {
         actions::invoke(host, function, &args)
     }

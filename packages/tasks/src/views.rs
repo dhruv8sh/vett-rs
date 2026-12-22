@@ -4,8 +4,8 @@
 use serde_json::{Value, json};
 use vett_pkg_ui::{
     Model, Page, TableOpts, ViewState, block, button, close, col, command as cmd, copy, counts,
-    detail_open, field_spec, fill, form, kv, len, merge, nothing, notify, on_row, open, page, pair,
-    prune, s, table, text, title, toolbar, with_toolbar, words,
+    detail_open, draft_wizard, field_spec, fill, form, kv, len, merge, nothing, notify, on_row,
+    open, page, pair, prune, s, table, text, title, toolbar, with_toolbar, words,
 };
 use vett_sdk::protocol::{Command, Error, Surface, ViewContext};
 
@@ -199,6 +199,9 @@ fn detail(view: &ViewContext) -> Value {
     )
 }
 
+/// The wizard showing a drafted pull request.
+pub(crate) const CONFIRM: &str = "pr_confirm";
+
 /// The open wizard's form, if any.
 #[allow(clippy::too_many_lines, reason = "one arm per case")]
 fn wizard(view: &ViewContext) -> Option<Value> {
@@ -369,7 +372,14 @@ pub(crate) fn render(view: &ViewContext) -> Value {
         ),
         detail: detail_open(view).then(|| detail(view)),
         actions: gui.then(|| actions(view)).flatten(),
-        wizard: wizard(view),
+        wizard: draft_wizard(
+            view,
+            CONFIRM,
+            "The drafted pull request",
+            "Open pull request (asks first)",
+            "open_pr",
+        )
+        .or_else(|| wizard(view)),
         item_hints: (!gui).then(|| model.focused().is_some()),
         ..Page::default()
     });

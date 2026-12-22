@@ -144,13 +144,7 @@ fn actions_call_the_primitives() {
         (
             "open_pr",
             json!({ "title": "", "base": "main", "draft": true }),
-            vec![
-                ("pr.draft", json!({ "key": "t1", "base": "main" })),
-                (
-                    "pr.create",
-                    json!({ "key": "t1", "title": "Drafted", "body": "Body", "base": "main", "draft": true }),
-                ),
-            ],
+            vec![("pr.draft", json!({ "key": "t1", "base": "main" }))],
         ),
         (
             "open_pr",
@@ -331,4 +325,50 @@ fn desktop_view_has_buttons_and_an_open_pane() {
     s.focus("t2");
     let tree = s.render(&mut h).to_string();
     assert!(!tree.contains("\"Terminal\""), "no worktree: {tree}");
+}
+
+/// The agent's text is shown and then posted exactly, never posted unseen.
+#[test]
+fn a_drafted_pull_request_is_confirmed_before_it_is_opened() {
+    let mut h = host();
+    let mut s = Screen::open(&mut h, "tasks", Surface::Tui);
+    s.focus("t1");
+    h.take_calls();
+    let rows = s.action_input(&["t1".to_owned()]);
+    let value = h
+        .action(
+            "tasks",
+            "open_pr",
+            rows,
+            json!({ "base": "main", "draft": true }),
+        )
+        .unwrap();
+    let made: Vec<String> = h.take_calls().into_iter().map(|c| c.0).collect();
+    assert_eq!(made, ["pr.draft"]);
+
+    let effects = h.action_result(
+        s.view(),
+        json!({ "action": "open_pr", "ok": true, "value": value }),
+    );
+    s.apply(&effects);
+    let screen = s.text(&mut h);
+    for wanted in ["The drafted pull request", "Drafted", "Body"] {
+        assert!(screen.contains(wanted), "`{wanted}`:\n{screen}");
+    }
+    let sent = s.submit(&mut h, "pr_confirm", json!({ "title": "Edited" }));
+    let rows = s.action_input(&sent.rows);
+    let value = h.action("tasks", &sent.action, rows, sent.args).unwrap();
+    assert_eq!(
+        h.take_calls(),
+        [(
+            "pr.create".to_owned(),
+            json!({ "key": "t1", "title": "Edited", "body": "Body", "base": "main", "draft": true })
+        )]
+    );
+    let effects = h.action_result(
+        s.view(),
+        json!({ "action": "open_pr", "ok": true, "value": value }),
+    );
+    s.apply(&effects);
+    assert!(s.state.get("mode").is_none(), "{}", s.state);
 }

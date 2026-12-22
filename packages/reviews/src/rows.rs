@@ -75,6 +75,15 @@ fn marked_comments(run: &Value) -> Vec<String> {
         .collect()
 }
 
+/// The draft as it is stored, sent back on post so that a newer, unseen one is refused.
+fn draft_json(run: &Value) -> Value {
+    if run["draft"].is_object() {
+        run["draft"].to_string().into()
+    } else {
+        Value::Null
+    }
+}
+
 fn run_list(host: &Host) -> Result<Vec<Value>, Error> {
     let list = host.primitive("review.list", json!({ "limit": RUN_LIMIT }))?;
     Ok(list.as_array().cloned().unwrap_or_default())
@@ -152,6 +161,7 @@ fn request_row(r: &Value, run: Option<&Value>) -> Value {
         "run_comments": some(marked_comments(run)),
         "run_cost": run["cost_usd"],
         "run_reason": run["reason"],
+        "draft_json": draft_json(run),
         "updated": r["updated_at"],
         "url": r["url"],
     }))
@@ -206,6 +216,7 @@ fn run_row(r: &Value) -> Value {
         "note": if r["reason"].is_null() { &r["title"] } else { &r["reason"] },
         "queued": r["queued_at"],
         "when": when,
+        "draft_json": draft_json(r),
         "url": r["url"],
     }))
 }

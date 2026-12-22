@@ -69,10 +69,21 @@ fn each(rows: &[Value], f: impl FnMut(&Value) -> Result<Value, Error>) -> Result
         .map(Value::Array)
 }
 
-fn post(host: &Host, key: &Value, args: &Value) -> Result<Value, Error> {
+/// Posts run `key` only as `row` showed its draft: the daemon refuses when the stored
+/// draft differs.
+fn post(host: &Host, key: &Value, row: &Value, args: &Value) -> Result<Value, Error> {
+    let shown: Value = row["draft_json"]
+        .as_str()
+        .and_then(|d| serde_json::from_str(d).ok())
+        .ok_or_else(|| {
+            Error::failed(format!(
+                "not posting review of {}: no draft of it was shown; refresh and look again",
+                row["pr"].as_str().unwrap_or("this pull request")
+            ))
+        })?;
     host.primitive(
         "review.post",
-        prune(json!({ "key": key, "allow_stale": args["allow_stale"] })),
+        prune(json!({ "key": key, "allow_stale": args["allow_stale"], "expected_draft": shown })),
     )
 }
 
@@ -88,7 +99,7 @@ fn post_requests(host: &Host, rows: &[Value], args: &Value) -> Result<Value, Err
             "nothing to post: no drafted review on these pull requests",
         ));
     }
-    each(&drafted, |r| post(host, &r["run_key"], args))
+    each(&drafted, |r| post(host, &r["run_key"], r, args))
 }
 
 fn edit_draft(host: &Host, rows: &[Value], args: &Value) -> Result<Value, Error> {
@@ -183,7 +194,7 @@ pub(crate) fn run(
                 forge_edit(host, "forge.edit_labels", r, edit.clone())
             })
         }
-        (RUNS, "post") => each(rows, |r| post(host, &r["id"], args)),
+        (RUNS, "post") => each(rows, |r| post(host, &r["id"], r, args)),
         (RUNS, "cancel") => each(rows, |r| {
             host.primitive(
                 "review.cancel",

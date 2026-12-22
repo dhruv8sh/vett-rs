@@ -20,6 +20,7 @@
 
 mod cell;
 mod command;
+mod draft;
 mod spec;
 mod state;
 mod view;
@@ -30,6 +31,7 @@ pub use command::{
     command, copy, label_edit, notify, open_tab, open_url, page_commands, pass, run_page_command,
     words,
 };
+pub use draft::{draft_result, draft_wizard, drafted};
 pub use spec::{column, declared_action, field, rule};
 pub use state::{ViewState, close, detail_open, open};
 pub use view::{Model, on_row};

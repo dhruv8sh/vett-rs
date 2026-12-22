@@ -2,9 +2,9 @@
 
 use serde_json::{Value, json};
 use vett_pkg_ui::{
-    Model, Page, TableOpts, ViewState, block, button, card, col, counts, detail_open, empty,
-    field_spec, fill, form, grid, kv, len, link, markdown, nothing, num, open, open_tab, page,
-    pair, progress_bar, prune, s, table, text, title, toolbar, with_toolbar,
+    Model, Page, TableOpts, ViewState, block, button, card, col, counts, detail_open, draft_wizard,
+    empty, field_spec, fill, form, grid, kv, len, link, markdown, nothing, num, open, open_tab,
+    page, pair, progress_bar, prune, s, table, text, title, toolbar, with_toolbar,
 };
 use vett_sdk::protocol::{Surface, ViewContext};
 
@@ -24,6 +24,9 @@ const ITEM_RULES: [(&str, &str, &str); 2] = [
 
 /// Cells of the terminal's progress bar, fitting a quarter of the detail pane.
 const BAR: usize = 7;
+
+/// The wizard showing a drafted issue.
+pub(crate) const CONFIRM: &str = "issue_confirm";
 
 /// `YYYY-MM-DD` of an RFC 3339 cell.
 pub(crate) fn day(cell: &Value) -> String {
@@ -276,7 +279,7 @@ fn milestone_wizard(model: Model<'_>, mode: &str) -> Option<Value> {
                 input("title", "title (empty: drafted)", json!({})),
                 input("labels", "labels", json!({})),
             ],
-            "Draft and open (asks first)",
+            "Draft it, or open with a title (asks first)",
             None,
         ),
         _ => return None,
@@ -484,7 +487,14 @@ pub(crate) fn render(view: &ViewContext) -> Option<Value> {
         detail,
         actions,
         wizard: if milestones {
-            milestone_wizard(model, mode)
+            draft_wizard(
+                view,
+                CONFIRM,
+                "The drafted issue",
+                "Open issue (asks first)",
+                "issue",
+            )
+            .or_else(|| milestone_wizard(model, mode))
         } else {
             item_wizard(model, mode)
         },

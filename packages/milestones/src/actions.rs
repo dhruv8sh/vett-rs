@@ -1,7 +1,7 @@
 //! What the tabs' actions and the exported functions run.
 
 use serde_json::{Map, Value, json};
-use vett_pkg_ui::{label_edit, prune, words};
+use vett_pkg_ui::{drafted, label_edit, prune, words};
 use vett_sdk::Host;
 use vett_sdk::protocol::Error;
 
@@ -101,40 +101,43 @@ fn create_issue(host: &Host, a: &Value) -> Result<Value, Error> {
     )
 }
 
-/// The agent drafts the issue from `description`; it is opened with the draft's title and
-/// body (or the title and body given).
-fn draft_and_create(host: &Host, a: &Value) -> Result<Value, Error> {
-    let (mut title, mut body) = (a["title"].clone(), a["body"].clone());
-    if title.is_null() {
-        let draft = call(
+/// Opens the issue when it has a title; else the agent drafts one from `description` and
+/// nothing is opened, so the text can be read first (see [`vett_pkg_ui::drafted`]).
+fn draft_or_create(host: &Host, a: &Value) -> Result<Value, Error> {
+    if !a["title"].is_null() {
+        return create_issue(
             host,
-            "issue.draft",
-            json!({
+            &json!({
                 "project": a["project"],
-                "description": a["description"],
+                "title": a["title"],
+                "body": a["body"],
                 "milestone": a["milestone"],
-                "model": a["model"],
-                "effort": a["effort"],
+                "labels": a["labels"],
+                "status": a["status"],
             }),
-        )?;
-        if draft["dry_run"].as_bool() == Some(true) {
-            title = "(drafted by the agent)".into();
-        } else {
-            title = draft["title"].clone();
-            body = draft["body"].clone();
-        }
+        );
     }
-    create_issue(
+    let draft = call(
         host,
-        &json!({
+        "issue.draft",
+        json!({
             "project": a["project"],
-            "title": title,
-            "body": body,
+            "description": a["description"],
             "milestone": a["milestone"],
-            "labels": a["labels"],
-            "status": a["status"],
+            "model": a["model"],
+            "effort": a["effort"],
         }),
-    )
+    )?;
+    if draft["dry_run"] == true {
+        return Ok(json!({ "dry_run": true }));
+    }
+    let target = prune(json!({
+        "project": a["project"],
+        "milestone": a["milestone"],
+        "labels": a["labels"],
+        "status": a["status"],
+    }));
+    Ok(drafted(&draft["title"], &draft["body"], target))
 }
 
 fn new_milestone(host: &Host, a: &Value) -> Result<Value, Error> {
@@ -226,11 +229,13 @@ fn milestone_action(
             )
         }),
         "issue" => row().and_then(|r| {
-            let a = vett_pkg_ui::merge(
-                a,
-                json!({ "project": project_of(r), "milestone": r["title"] }),
-            );
-            draft_and_create(host, &a)
+            // A confirmed draft says what it was written for; the cursor may have moved.
+            let target = if a["for"].is_object() {
+                a["for"].clone()
+            } else {
+                json!({ "project": project_of(r), "milestone": r["title"] })
+            };
+            draft_or_create(host, &vett_pkg_ui::merge(a, target))
         }),
         _ => return None,
     })
@@ -316,12 +321,13 @@ fn item_action(
 }
 
 /// The exported functions: `new_milestone` (`{repo, bump}` or a `title`), `new_issue`
-/// (`{project, title, body}`) and `draft_issue` (the agent drafts it from `description`).
+/// (`{project, title, body}`) and `draft_issue` (the agent drafts it from `description`; without
+/// a `title` it answers the draft and opens nothing).
 pub(crate) fn invoke(host: &Host, function: &str, args: &Value) -> Result<Value, Error> {
     match function {
         "new_milestone" => new_milestone(host, args),
         "new_issue" => create_issue(host, args),
-        "draft_issue" => draft_and_create(host, args),
+        "draft_issue" => draft_or_create(host, args),
         _ => Err(unknown(format!("no function `{function}`"))),
     }
 }

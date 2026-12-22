@@ -51,6 +51,20 @@ impl Package for Tasks {
         views::command(command, &view)
     }
 
+    fn action_result(
+        &self,
+        _host: &Host,
+        view: ViewContext,
+        result: Value,
+    ) -> Result<Value, Error> {
+        Ok(vett_pkg_ui::draft_result(
+            &view,
+            &result,
+            "open_pr",
+            views::CONFIRM,
+        ))
+    }
+
     fn invoke(&self, host: &Host, function: &str, args: Value) -> Result<Value, Error> {
         model::invoke(host, function, &args)
     }

@@ -291,19 +291,10 @@ fn milestone_wizards_run_the_primitives() {
     );
     assert_eq!(
         calls,
-        vec![
-            (
-                "issue.draft".into(),
-                json!({ "project": "demo", "description": "login breaks", "milestone": "v1.0" })
-            ),
-            (
-                "issue.create".into(),
-                json!({
-                    "project": "demo", "title": "Drafted", "body": "Body", "milestone": "v1.0",
-                    "labels": ["bug", "p1"],
-                })
-            ),
-        ]
+        vec![(
+            "issue.draft".into(),
+            json!({ "project": "demo", "description": "login breaks", "milestone": "v1.0" })
+        ),]
     );
 
     host.take_calls();
@@ -464,23 +455,65 @@ fn exported_functions() {
             "milestone.create",
             "issue.create",
             "issue.draft",
-            "issue.create",
         ]
     );
-    // A dry run has no draft to open the issue with.
-    host.set_primitives(|name, _| {
-        Ok(match name {
-            "issue.draft" => json!({ "dry_run": true }),
-            _ => Value::Null,
-        })
-    });
-    host.invoke(
-        "draft_issue",
-        json!({ "project": "demo", "description": "d" }),
-    )
-    .unwrap();
-    assert_eq!(
-        host.take_calls()[1].1,
-        json!({ "project": "demo", "title": "(drafted by the agent)" })
+    // A dry run has no draft to show, and opens nothing.
+    host.set_primitives(|_, _| Ok(json!({ "dry_run": true })));
+    let out = host
+        .invoke(
+            "draft_issue",
+            json!({ "project": "demo", "description": "d" }),
+        )
+        .unwrap();
+    assert_eq!(out, json!({ "dry_run": true }));
+    assert_eq!(host.take_calls().len(), 1);
+}
+
+/// The agent's text is shown and then posted exactly, never posted unseen.
+#[test]
+fn a_drafted_issue_is_confirmed_before_it_is_opened() {
+    let mut host = host();
+    let mut v = Screen::open(&mut host, "milestones", Surface::Tui);
+    v.focus("o/demo/1");
+    v.press(&mut host, "I");
+    let sent = v.submit(&mut host, "issue", json!({ "description": "login breaks" }));
+    host.take_calls();
+    let rows = v.action_input(&sent.rows);
+    let value = host
+        .action("milestones", &sent.action, rows, sent.args)
+        .unwrap();
+    let made: Vec<String> = host.take_calls().into_iter().map(|c| c.0).collect();
+    assert_eq!(made, ["issue.draft"]);
+
+    let effects = host.action_result(
+        v.view(),
+        json!({ "action": "issue", "ok": true, "value": value }),
     );
+    v.apply(&effects);
+    let screen = v.text(&mut host);
+    for wanted in ["The drafted issue", "Drafted", "Body", "Open issue"] {
+        assert!(screen.contains(wanted), "`{wanted}`:\n{screen}");
+    }
+
+    // The cursor moved while the agent wrote: the draft keeps its milestone.
+    v.focus("o/demo/2");
+    let sent = v.submit(&mut host, "issue_confirm", json!({}));
+    let rows = v.action_input(&sent.rows);
+    let value = host
+        .action("milestones", &sent.action, rows, sent.args)
+        .unwrap();
+    assert_eq!(
+        host.take_calls(),
+        [(
+            "issue.create".to_owned(),
+            json!({ "project": "demo", "title": "Drafted", "body": "Body", "milestone": "v1.0" })
+        )]
+    );
+    let effects = host.action_result(
+        v.view(),
+        json!({ "action": "issue", "ok": true, "value": value }),
+    );
+    v.apply(&effects);
+    assert!(v.state.get("mode").is_none(), "{}", v.state);
+    assert!(v.state.get("draft").is_none(), "{}", v.state);
 }
