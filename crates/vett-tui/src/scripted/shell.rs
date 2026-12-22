@@ -1837,9 +1837,10 @@ impl ScriptedApp {
             } else if self.catalogue.is_none() || !self.bar().is_empty() {
                 "loading…"
             } else {
-                "no tabs: no packages are installed (D shows problems)"
+                vett_view::NO_PACKAGES
             };
-            frame.render_widget(Paragraph::new(text.dim()).centered(), area);
+            let text = Paragraph::new(text.dim()).wrap(Wrap { trim: true });
+            frame.render_widget(text.centered(), area);
             return;
         };
         match tab.shown() {
