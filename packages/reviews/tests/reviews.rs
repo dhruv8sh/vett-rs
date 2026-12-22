@@ -52,7 +52,14 @@ fn request(number: u64, run: Option<(&str, &str)>) -> Value {
         "labels": ["bug"],
         "review": run.map(|(id, state)| json!({ "id": id, "short_id": &id[..4], "state": state })),
         "mergeable": if number == 5 { "conflicting" } else { "mergeable" },
-        "ci_status": { "state": if number == 5 { "failure" } else { "success" } },
+        "ci_status": if number == 5 {
+            json!({ "state": "failure", "failed": [
+                { "name": "lint", "detail": "" },
+                { "name": "test", "detail": "2 failed", "url": "https://ci/2" },
+            ] })
+        } else {
+            json!({ "state": "success" })
+        },
     })
 }
 
@@ -304,6 +311,62 @@ fn other_request_keys() {
 }
 
 #[test]
+fn e_edits_the_draft_of_a_request_in_place() {
+    for surface in [Surface::Tui, Surface::Gui] {
+        let mut host = start();
+        let mut s = Screen::open(&mut host, REQUESTS, surface);
+        for (row, why) in [("o/demo#6", "is failed"), ("o/demo#7", "no review run")] {
+            s.focus(row);
+            let e = s.press(&mut host, "e");
+            assert!(e["notify"].as_str().unwrap().contains(why), "{e}");
+        }
+        s.focus("o/demo#5");
+        s.press(&mut host, "e");
+        has(
+            &s.render(&mut host).to_string(),
+            &["Draft of r300", "a.rs:3 major: x", "Save draft"],
+        );
+        let sub = s.submit(
+            &mut host,
+            "draft",
+            json!({ "summary": "Looks fine", "include": ["b.rs:9 nit: y"] }),
+        );
+        assert_eq!(sub.args["for"], "r300aaaa");
+
+        // The cursor moving on closes the editor rather than retargeting it.
+        s.focus("o/demo#6");
+        assert!(!s.render(&mut host).to_string().contains("Save draft"));
+
+        calls(&mut host);
+        let rows = s.action_input(&["o/demo#6".into()]);
+        host.action(REQUESTS, &sub.action, rows, sub.args).unwrap();
+        let made = calls(&mut host);
+        assert_eq!(made[0].1["key"], "r300aaaa");
+        assert_eq!(made[1].0, "review.edit_draft");
+        assert_eq!(made[1].1["key"], "r300aaaa");
+        assert_eq!(made[1].1["summary"], "Looks fine");
+        assert_eq!(made[1].1["comments"][0]["included"], false);
+        assert_eq!(made[1].1["comments"][1]["included"], true);
+    }
+}
+
+#[test]
+fn the_status_pane_names_failing_checks_and_f_opens_one() {
+    for surface in [Surface::Tui, Surface::Gui] {
+        let mut host = start();
+        let mut s = Screen::open(&mut host, REQUESTS, surface);
+        s.press(&mut host, "v");
+        let tree = s.render(&mut host).to_string();
+        has(&tree, &["lint", "test: 2 failed"]);
+        assert_eq!(tree.contains("Failing check"), surface == Surface::Gui);
+        assert_eq!(s.press(&mut host, "f")["open_url"], "https://ci/2");
+        s.focus("o/demo#6");
+        let e = s.press(&mut host, "f");
+        assert!(e["notify"].as_str().unwrap().contains("no failing"), "{e}");
+    }
+}
+
+#[test]
 fn run_keys_and_the_draft_editor() {
     let mut host = start();
     let mut s = Screen::open(&mut host, RUNS, Surface::Tui);
@@ -460,7 +523,14 @@ fn the_desktop_opens_the_pane_and_offers_post_for_a_draft() {
     assert!(json.contains("Review r300 · o/demo#5"), "{json}");
     assert_eq!(
         buttons(&tree),
-        ["Runs", "Start review", "Post", "Milestone", "Labels"]
+        [
+            "Runs",
+            "Start review",
+            "Edit draft",
+            "Post",
+            "Milestone",
+            "Labels"
+        ]
     );
     s.press(&mut host, "v");
     assert!(

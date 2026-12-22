@@ -6,8 +6,8 @@ use vett_sdk::protocol::{Command, Error, Surface, ViewContext};
 use vett_ui::{
     Model, Page, TabPage, TableOpts, ViewState, block, button, command as cmd, copy, counts,
     detail_open, dismiss, field_spec, form, kv, len, link, merge, nothing, notify, on_row, open,
-    open_url, page, page_commands, paged, pair, prune, run_page_command, s, table, text, title,
-    toolbar, v, with_toolbar,
+    open_tab_at, open_url, page, page_commands, paged, pair, prune, run_page_command, s, table,
+    text, title, toolbar, v, with_toolbar,
 };
 
 const TAB: &str = "prs";
@@ -24,7 +24,7 @@ const RULES: [(&str, &str, &str); 5] = [
 const PAGES: [&str; 3] = ["Overview", "Checks", "Labels"];
 
 /// Key, command, short name, help.
-const ITEM_KEYS: [(&str, &str, &str, &str); 13] = [
+const ITEM_KEYS: [(&str, &str, &str, &str); 14] = [
     ("o", "open", "open", "open the PR in the browser"),
     (
         "f",
@@ -71,6 +71,7 @@ const ITEM_KEYS: [(&str, &str, &str, &str); 13] = [
         "mark the PR as draft, or as ready for review",
     ),
     ("m", "milestone", "milestone", "set the PR's milestone"),
+    ("V", "runs", "review runs", "go to the PR's review runs"),
     ("L", "labels", "labels", "add or remove the PR's labels"),
     (
         "I",
@@ -168,6 +169,7 @@ fn key_line(r: &Value) -> String {
         ("f", "failing check", "failing"),
         ("c", "comment", ""),
         ("s", "review", ""),
+        ("V", "review runs", ""),
         ("l", "task", ""),
         ("M", "merge", "merge"),
         ("d", "draft/ready", ""),
@@ -499,6 +501,7 @@ fn actions(view: &ViewContext) -> Option<Value> {
         merge(opens("Review", "review"), json!({ "variant": "primary" })),
         runs("Task", "task"),
         opens("Comment", "comment"),
+        button("Review runs", review_runs(r)),
     ];
     if !is_empty(r, "failed_url") {
         items.push(link("Failing check", cell(r, "failed_url")));
@@ -565,6 +568,12 @@ pub(crate) fn render(view: &ViewContext) -> Value {
 
 // ---------------------------------------------------------------- keys
 
+/// The Review runs tab, showing this PR's runs.
+fn review_runs(r: &Value) -> Value {
+    let query = format!("repo:{} number:{}", cell(r, "repo"), cell(r, "number"));
+    open_tab_at("review_runs", &query)
+}
+
 /// Opens wizard `mode` on the highlighted PR.
 fn opener(view: &ViewContext, mode: &str, values: impl FnOnce(&Value) -> Value) -> Value {
     on_row(view, "pull request", |r| open(view, mode, values(r)))
@@ -591,6 +600,7 @@ pub(crate) fn command(name: &str, view: &ViewContext) -> Result<Value, Error> {
         "close" => dismiss(view, detail_open(view)),
         "toggle_mine" => json!({ "query": toggled_mine(Model::of(view).query()) }),
         "open" => on_pr(&|r| open_url(&cell(r, "url"))),
+        "runs" => on_pr(&review_runs),
         "failing_check" => guarded(view, "failing", |r| open_url(&cell(r, "failed_url"))),
         "comment" => opener(view, "comment", |_| none()),
         "copy_url" => on_pr(&|r| copy(&cell(r, "url"))),

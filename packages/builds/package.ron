@@ -13,5 +13,6 @@
         (id: "row:fetch"),
         (id: "row:terminal"),
         (id: "row:copy"),
+        (id: "row:go_to_task"),
     ],
 )

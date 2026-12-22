@@ -16,6 +16,7 @@
         (id: "page:clean_up"),
         (id: "page:idle"),
         (id: "row:copy_path"),
+        (id: "row:go_to_task"),
         (id: "page:prune_suggested"),
     ],
 )

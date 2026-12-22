@@ -19,6 +19,7 @@
         (id: "row:lower"),
         (id: "row:status"),
         (id: "row:open_pr"),
+        (id: "row:pr"),
         (id: "row:copy_branch"),
         (id: "row:new_from_pr", params: [
             (name: "title", type: string, required: true),

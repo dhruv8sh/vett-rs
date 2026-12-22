@@ -21,6 +21,8 @@ pub(crate) fn tab() -> Value {
     let none = || json!({});
     let text = || json!({ "text": true });
     let fields = vec![
+        // What other tabs name a task by (a build's `task`).
+        field("id", "text", none()),
         field("slug", "text", json!({ "text": true, "aliases": ["task"] })),
         field("name", "text", text()),
         field("project", "text", text()),

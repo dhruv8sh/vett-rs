@@ -264,3 +264,21 @@ fn desktop_view() {
     let tree = screen.render(&mut host).to_string();
     assert!(!tree.contains("Launch agent") && tree.contains("Remove…"));
 }
+
+#[test]
+fn v_goes_to_the_task_of_a_worktree() {
+    for surface in [Surface::Tui, Surface::Gui] {
+        let mut host = host();
+        let mut screen = Screen::open(&mut host, "worktrees", surface);
+        screen.focus(FIX);
+        assert_eq!(
+            screen.press(&mut host, "V")["open_tab"],
+            json!({"tab": "tasks", "query": "slug:fix-login"})
+        );
+        let tree = screen.render(&mut host).to_string();
+        assert_eq!(tree.contains("\"Task\""), surface == Surface::Gui);
+        screen.focus("/w/old");
+        let none = screen.press(&mut host, "V");
+        assert!(none["notify"].as_str().unwrap().contains("no task"));
+    }
+}

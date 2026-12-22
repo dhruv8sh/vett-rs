@@ -90,6 +90,13 @@ pub(crate) fn commands() -> Vec<Command> {
             "copy the worktree's path",
             true,
         ),
+        (
+            "go_to_task",
+            "V",
+            "go to task",
+            "show the worktree's task on the Tasks tab",
+            true,
+        ),
     ]
     .into_iter()
     .map(|(name, key, short, help, on_item)| {
@@ -185,7 +192,7 @@ fn detail(surface: Surface, r: Option<&Value>) -> Value {
         let help = if truthy(&r["missing"]) {
             "x clean up"
         } else {
-            "t terminal · l launch · e editor · x remove · y copy path"
+            "t terminal · l launch · e editor · x remove · y copy path · V task"
         };
         children.push(text(help, Some("muted")));
         sizes.push(len(1));
@@ -316,6 +323,14 @@ fn toolbar(view: &ViewContext) -> Option<Value> {
     ])
 }
 
+/// The Tasks tab, showing the worktree's task.
+fn task_of(r: &Value) -> Value {
+    if empty(&r["task"]) {
+        return ui::notify(format!("no task uses {}", s(&r["path"])));
+    }
+    ui::open_tab_at("tasks", &format!("slug:{}", s(&r["task"])))
+}
+
 /// What the highlighted worktree can do (desktop).
 fn actions(view: &ViewContext) -> Option<Value> {
     let r = Model::of(view).focused()?;
@@ -333,6 +348,9 @@ fn actions(view: &ViewContext) -> Option<Value> {
             ));
         }
         buttons[0]["variant"] = json!("primary");
+    }
+    if !empty(&r["task"]) {
+        buttons.push(button("Task", task_of(r)));
     }
     buttons.push(button("Remove…", remove_form(view)));
     ui::toolbar(buttons)
@@ -378,6 +396,7 @@ pub(crate) fn run_command(name: &str, view: &ViewContext) -> Result<Value, Error
         "clean_up" => prune_form(view, "prune_suggested"),
         "idle" => json!({ "query": idle_query(Model::of(view)) }),
         "copy_path" => on_row(view, "worktree", |r| ui::copy(&s(&r["path"]))),
+        "go_to_task" => on_row(view, "worktree", task_of),
         other => {
             return Err(Error::new(
                 "unknown_method",

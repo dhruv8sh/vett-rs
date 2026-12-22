@@ -66,6 +66,20 @@ pub(crate) fn commands() -> Vec<Command> {
         ),
         r("open", "o", "open", "open the PR in the browser", true),
         r(
+            "failing_check",
+            "f",
+            "failing check",
+            "open the first failing CI check in the browser",
+            true,
+        ),
+        r(
+            "edit",
+            "e",
+            "edit draft",
+            "edit the drafted review: verdict, summary and which comments are posted",
+            true,
+        ),
+        r(
             "milestone",
             "m",
             "milestone",
@@ -225,13 +239,41 @@ fn post_requests(view: &ViewContext) -> Value {
     }
 }
 
+/// Opens the draft editor on the highlighted request's drafted run.
+pub(crate) fn edit_request_draft(view: &ViewContext, r: &Value) -> Value {
+    if s(&r["run"]) != "drafted" {
+        let pr = s(&r["pr"]);
+        return notify(match s(&r["run"]).as_str() {
+            "" => format!("{pr} has no review run (s starts one)"),
+            state => format!("no draft to edit: the review of {pr} is {state}"),
+        });
+    }
+    let included = vett_ui::v(&r["included"]);
+    let included = if included.is_null() {
+        json!([])
+    } else {
+        included
+    };
+    let mut out = open(
+        view,
+        "draft",
+        json!({
+            "verdict": s(&r["run_verdict"]),
+            "summary": s(&r["run_summary"]),
+            "include": included,
+        }),
+    );
+    out["state"]["draft_for"] = json!(s(&r["run_key"]));
+    out
+}
+
 fn requests(name: &str, view: &ViewContext) -> Option<Value> {
     Some(match name {
         "inspect" => inspect(view, false),
         "status" => inspect(view, true),
         "close" if detail_open(view) || ViewState::of(view).mode().is_some() => merge(
             close(view),
-            json!({ "state": ViewState::of(view).with(json!({ "detail": false }), &["mode", "status"]) }),
+            json!({ "state": ViewState::of(view).with(json!({ "detail": false }), &["mode", "status", "draft_for"]) }),
         ),
         "close" => pass(),
         "start" => on_row(view, "request", |_| {
@@ -239,6 +281,15 @@ fn requests(name: &str, view: &ViewContext) -> Option<Value> {
         }),
         "post" => post_requests(view),
         "open" => on_row(view, "request", open_link),
+        "failing_check" => on_row(view, "request", |r| {
+            let url = s(&r["failed_url"]);
+            if url.is_empty() {
+                notify(format!("{}: no failing check with a link", s(&r["pr"])))
+            } else {
+                open_url(&url)
+            }
+        }),
+        "edit" => on_row(view, "request", |r| edit_request_draft(view, r)),
         "milestone" => on_row(view, "request", |r| {
             open(
                 view,

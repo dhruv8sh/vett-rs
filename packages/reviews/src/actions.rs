@@ -102,10 +102,12 @@ fn post_requests(host: &Host, rows: &[Value], args: &Value) -> Result<Value, Err
     each(&drafted, |r| post(host, &r["run_key"], r, args))
 }
 
-fn edit_draft(host: &Host, rows: &[Value], args: &Value) -> Result<Value, Error> {
+fn edit_draft(host: &Host, key: &Value, args: &Value) -> Result<Value, Error> {
     let a = given(args);
-    let row = rows.first().ok_or_else(|| Error::failed("no review run"))?;
-    let run = host.primitive("review.get", json!({ "key": row["id"] }))?;
+    if !key.is_string() {
+        return Err(Error::failed("no review run"));
+    }
+    let run = host.primitive("review.get", json!({ "key": key }))?;
     let draft = if run["draft"].is_object() {
         run["draft"].clone()
     } else {
@@ -148,7 +150,7 @@ fn edit_draft(host: &Host, rows: &[Value], args: &Value) -> Result<Value, Error>
         s => s.clone(),
     };
     let mut out = json!({
-        "key": row["id"],
+        "key": key,
         "verdict": a.get("verdict").unwrap_or(&draft["verdict"]),
         "summary": summary,
     });
@@ -173,6 +175,8 @@ pub(crate) fn run(
     match (tab, action) {
         (REQUESTS, "start") => host.primitive("review.start", start_args(&prs(rows), &given(args))),
         (REQUESTS, "post") => post_requests(host, rows, args),
+        // The editor names its run: the cursor may have moved since it opened.
+        (REQUESTS, "edit_draft") => edit_draft(host, &args["for"], args),
         (REQUESTS, "milestone") => {
             let milestone = match &args["milestone"] {
                 v if v == "" => Value::Null,
@@ -204,7 +208,10 @@ pub(crate) fn run(
         (RUNS, "delete") => each(rows, |r| {
             host.primitive("review.delete", json!({ "key": r["id"] }))
         }),
-        (RUNS, "edit_draft") => edit_draft(host, rows, args),
+        (RUNS, "edit_draft") => {
+            let key = rows.first().map_or(&Value::Null, |r| &r["id"]);
+            edit_draft(host, key, args)
+        }
         (RUNS, "retry") => {
             let mut a = given(args);
             if !a.contains_key("effort")

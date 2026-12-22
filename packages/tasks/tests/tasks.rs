@@ -386,3 +386,28 @@ fn finished_tasks_come_after_open_ones() {
     let ids: Vec<Value> = h.source("tasks").iter().map(|r| r["id"].clone()).collect();
     assert_eq!(ids[0], "p");
 }
+
+#[test]
+fn v_goes_to_the_pull_request_of_a_task() {
+    for surface in [Surface::Tui, Surface::Gui] {
+        let mut h = host();
+        let mut s = Screen::open(&mut h, "tasks", surface);
+        s.focus("t1");
+        let none = s.press(&mut h, "V");
+        assert!(none.get("open_tab").is_none(), "{none}");
+        assert!(none["notify"].as_str().unwrap().contains("no pull request"));
+        s.focus("t2");
+        let jump = json!({ "tab": "prs", "query": "repo:o/vett number:12" });
+        assert_eq!(s.press(&mut h, "V")["open_tab"], jump);
+        let tree = s.render(&mut h).to_string();
+        assert_eq!(tree.contains("Pull request\""), surface == Surface::Gui);
+    }
+}
+
+/// A build's row jumps here with `id:…`, so `id` must be a field the query knows.
+#[test]
+fn tasks_can_be_queried_by_id() {
+    let h = host();
+    let fields = h.declaration().tabs["tasks"]["fields"].as_array().unwrap();
+    assert!(fields.iter().any(|f| f["key"] == "id"));
+}

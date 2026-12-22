@@ -59,6 +59,13 @@ pub(crate) fn commands() -> Vec<Command> {
             true,
         ),
         c("copy", "y", "copy", "copy the build's command", true),
+        c(
+            "go_to_task",
+            "V",
+            "go to task",
+            "show the build's task on the Tasks tab",
+            true,
+        ),
     ]
 }
 
@@ -104,6 +111,17 @@ fn terminal(path: &str) -> Value {
     json!({ "launch": { "kind": "terminal", "path": path } })
 }
 
+/// The Tasks tab, showing the task the build ran for.
+fn task_of(r: &Value) -> Value {
+    if ui::empty(&r["task"]) {
+        return ui::notify(format!(
+            "build {} belongs to no task",
+            ui::s(&r["short_id"])
+        ));
+    }
+    ui::open_tab_at("tasks", &format!("id:{}", ui::s(&r["task"])))
+}
+
 fn detail(r: Option<&Value>, surface: Surface) -> Value {
     let Some(r) = r else {
         return ui::block(Some("Build"), ui::nothing("no build selected"), None);
@@ -145,6 +163,9 @@ fn detail(r: Option<&Value>, surface: Surface) -> Value {
         .to_owned();
         if is_local(r) {
             hint.push_str(" · t terminal");
+        }
+        if !ui::empty(&r["task"]) {
+            hint.push_str(" · V task");
         }
         children.push(ui::text(hint, Some("muted")));
         sizes.push(ui::len(1));
@@ -226,6 +247,9 @@ fn actions(view: &ViewContext) -> Option<Value> {
         items.push(ui::button("Terminal", terminal(&ui::s(&r["cwd"]))));
     }
     items.push(ui::button("Copy command", ui::copy(&ui::s(&r["command"]))));
+    if !ui::empty(&r["task"]) {
+        items.push(ui::button("Task", task_of(r)));
+    }
     ui::toolbar(items)
 }
 
@@ -292,6 +316,7 @@ pub(crate) fn command(name: &str, view: &ViewContext) -> Result<Value, Error> {
             }
         }),
         "copy" => ui::on_row(view, "build", |r| ui::copy(&ui::s(&r["command"]))),
+        "go_to_task" => ui::on_row(view, "build", task_of),
         _ => {
             return Err(Error::new("unknown_method", format!("no command `{name}`")));
         }

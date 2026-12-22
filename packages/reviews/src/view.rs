@@ -8,7 +8,7 @@ use vett_ui::{
     toolbar, truthy, v, with_toolbar,
 };
 
-use crate::keys::postable;
+use crate::keys::{edit_request_draft, postable};
 use crate::{REQUESTS, RUNS};
 
 const EFFORTS: [&str; 5] = ["", "low", "medium", "high", "max"];
@@ -98,6 +98,7 @@ fn status_detail(r: &Value, surface: Surface) -> Value {
             Some(if conflict { "danger" } else { "success" }),
         ),
         pair("CI", ci.clone(), ci_tone(&ci)),
+        pair("failing", s(&r["failed"]), Some("danger")),
         pair("reviews", s(&r["review_status"]), None),
         pair("board", s(&r["status"]), None),
         pair("milestone", s(&r["milestone"]), None),
@@ -108,8 +109,13 @@ fn status_detail(r: &Value, surface: Surface) -> Value {
     if surface == Surface::Tui {
         let keys = match s(&r["run"]).as_str() {
             "" => "s start review · o open · m milestone · L labels",
-            "drafted" => "enter review run · P post · s start review · o open",
+            "drafted" => "enter review run · e edit draft · P post · o open",
             _ => "enter review run · s start review · o open · m milestone · L labels",
+        };
+        let keys = if empty(&r["failed_url"]) {
+            keys.to_owned()
+        } else {
+            format!("f failing check · {keys}")
         };
         parts.push((text(keys, Some("muted")), len(1)));
     }
@@ -161,7 +167,7 @@ fn request_run_detail(r: &Value, surface: Surface) -> Value {
     }
     if surface == Surface::Tui {
         let keys = if state == "drafted" {
-            "P post · v PR status · J runs · o open"
+            "e edit draft · P post · v PR status · J runs · o open"
         } else {
             "v PR status · J runs · o open"
         };
@@ -269,12 +275,19 @@ fn request_actions(view: &ViewContext) -> Option<Value> {
     let state = ViewState::of(view);
     let wizard = |label: &str, mode: &str| button(label, state.set(json!({ "mode": mode })));
     let mut items = vec![wizard("Start review", "start")];
+    if s(&r["run"]) == "drafted" {
+        items.push(button("Edit draft", edit_request_draft(view, r)));
+    }
     let drafted = postable(view);
     if !drafted.is_empty() {
         items.push(button("Post", json!({ "action": "post", "rows": drafted })));
     }
     items.push(wizard("Milestone", "milestone"));
     items.push(wizard("Labels", "labels"));
+    let failing = s(&r["failed_url"]);
+    if !failing.is_empty() {
+        items.push(link("Failing check", failing));
+    }
     items.extend(link_to(r));
     toolbar(items)
 }
@@ -303,7 +316,11 @@ fn layout(view: &ViewContext, mut page_of: Page, other: (&str, &str)) -> Value {
 pub(crate) fn requests(view: &ViewContext) -> Value {
     let model = Model::of(view);
     let focused = model.focused().unwrap_or(&Value::Null);
-    let wizard = match ViewState::of(view).mode() {
+    let state = ViewState::of(view);
+    let wizard = match state.mode() {
+        Some("draft") => state
+            .str("draft_for")
+            .and_then(|key| request_draft_editor(focused, key)),
         Some("start") => Some(start_form(model)),
         Some("milestone") => Some(milestone_form(focused)),
         Some("labels") => Some(labels_form(focused)),
@@ -370,8 +387,23 @@ fn run_detail(r: Option<&Value>, surface: Surface) -> Value {
     )
 }
 
+/// The draft editor of a request's run. It shows only on the request it was opened on.
+fn request_draft_editor(r: &Value, run_key: &str) -> Option<Value> {
+    (s(&r["run_key"]) == run_key && s(&r["run"]) == "drafted").then(|| {
+        let run = json!({
+            "short_id": r["run_id"],
+            "pr": r["pr"],
+            "verdict": r["run_verdict"],
+            "summary": r["run_summary"],
+            "draft_comments": r["draft_comments"],
+            "included": r["included"],
+        });
+        draft_editor(&run, Some(json!({ "for": run_key })), "P post")
+    })
+}
+
 /// The draft editor: verdict, summary, and which comments are posted.
-fn draft_editor(r: &Value) -> Value {
+fn draft_editor(r: &Value, args: Option<Value>, keys: &str) -> Value {
     let list = |cell: &Value| match v(cell) {
         Value::Array(a) => a,
         _ => Vec::new(),
@@ -402,11 +434,11 @@ fn draft_editor(r: &Value) -> Value {
     }
     block(
         Some(&format!(
-            "Draft of {} · {} ({count} comments) · P post · d discard",
+            "Draft of {} · {} ({count} comments) · {keys}",
             s(&r["short_id"]),
             s(&r["pr"])
         )),
-        form("draft", fields, "Save draft", "edit_draft", None),
+        form("draft", fields, "Save draft", "edit_draft", args),
         Some("info"),
     )
 }
@@ -443,7 +475,7 @@ pub(crate) fn runs(view: &ViewContext) -> Value {
     let model = Model::of(view);
     let focused = model.focused();
     let wizard = match (ViewState::of(view).mode(), focused) {
-        (Some("draft"), Some(r)) => Some(draft_editor(r)),
+        (Some("draft"), Some(r)) => Some(draft_editor(r, None, "P post · d discard")),
         _ => None,
     };
     layout(
