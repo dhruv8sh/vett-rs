@@ -46,8 +46,8 @@ pub(crate) fn tab() -> Value {
         ],
         "rules": [ui::rule("changed", "Changed", "info", "is:changed")],
         "actions": {
-            "set": ui::declared_action("Set", "enter", "one", false),
-            "reset": ui::declared_action("Reset to inherited", "x", "one", false),
+            "set": ui::declared_action("Save setting", "enter", "one", false),
+            "reset": ui::declared_action("Reset setting", "x", "one", false),
         },
         "refresh_on": ["project.*"],
     })

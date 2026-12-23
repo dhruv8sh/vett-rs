@@ -115,9 +115,9 @@ fn focus_items(ui: &mut Ui, dialog: &FocusDialog, out: &mut Vec<Command>) {
         for (label, k, shown) in [
             (label, "enter", true),
             ("All projects", "a", true),
-            ("Save as group", "s", true),
-            ("Rename", "r", on_group),
-            ("Delete", "d", on_group),
+            ("Save as group…", "s", true),
+            ("Rename…", "r", on_group),
+            ("Delete…", "d", on_group),
             ("Cancel", "esc", true),
         ] {
             if shown && ui.button(label).clicked() {

@@ -87,11 +87,11 @@ fn requests() -> Value {
         ],
         "actions": {
             "start": declared_action("Start reviews", "s", "many", true),
-            "post": declared_action("Post", "P", "many", false),
+            "post": declared_action("Post review", "P", "many", false),
             // The draft editor's save, for the run named by `args.for`.
             "edit_draft": declared_action("Save draft", "w", "any", false),
             "milestone": declared_action("Set milestone", "m", "many", false),
-            "labels": declared_action("Edit labels", "L", "many", false),
+            "labels": declared_action("Change labels", "L", "many", false),
         },
         "refresh_on": ["review.*", "forge.*"],
         "refresh_every": "90s",
@@ -146,13 +146,13 @@ fn runs() -> Value {
             rule("running", "Running", "warning", "is:running"),
         ],
         "actions": {
-            "post": declared_action("Post", "P", "many", false),
-            "cancel": declared_action("Cancel", "c", "many", false),
-            "delete": declared_action("Delete", "x", "many", false),
+            "post": declared_action("Post review", "P", "many", false),
+            "cancel": declared_action("Cancel review", "c", "many", false),
+            "delete": declared_action("Delete run", "x", "many", false),
             // The draft editor's save: verdict, summary and which comments are included
             // (`include`: the comment lines, as in `draft_comments`).
             "edit_draft": declared_action("Save draft", "w", "one", false),
-            "retry": declared_action("Retry", "R", "many", true),
+            "retry": declared_action("Retry review", "R", "many", true),
         },
         "refresh_on": ["review.*"],
     })
@@ -202,8 +202,8 @@ fn drafts() -> Value {
             rule("approves", "Approves", "success", "verdict:approve"),
         ],
         "actions": {
-            "post": declared_action("Post", "P", "many", false),
-            "delete": declared_action("Delete", "x", "many", false),
+            "post": declared_action("Post review", "P", "many", false),
+            "delete": declared_action("Delete draft", "x", "many", false),
             // The draft editor's save, for the run named by `args.for`.
             "edit_draft": declared_action("Save draft", "w", "any", false),
         },

@@ -208,11 +208,20 @@ fn check(key: &str, label: &str) -> Value {
     ui::field_spec(key, label, "check", json!({ "value": false }))
 }
 
+/// What removing does, by what is selected.
+fn remove_label(model: Model<'_>, r: &Value) -> String {
+    match model.selected().len() {
+        n if n > 1 => format!("Remove {n} worktrees"),
+        _ if truthy(&r["missing"]) => "Clean up".to_owned(),
+        _ => "Remove worktree".to_owned(),
+    }
+}
+
 fn wizard(model: Model<'_>, state: &ViewState) -> Option<Value> {
-    let confirm = |title: String, id: &str, fields, tone| {
+    let confirm = |title: String, id: &str, label: &str, fields, tone| {
         block(
             Some(&title),
-            ui::form(id, fields, "Remove", id, None),
+            ui::form(id, fields, label, id, None),
             Some(tone),
         )
     };
@@ -230,6 +239,7 @@ fn wizard(model: Model<'_>, state: &ViewState) -> Option<Value> {
             Some(confirm(
                 title,
                 "remove",
+                &remove_label(model, r),
                 vec![
                     check("delete_branch", "delete the branch too"),
                     check("force", "force (discard local changes)"),
@@ -240,6 +250,7 @@ fn wizard(model: Model<'_>, state: &ViewState) -> Option<Value> {
         "prune" => Some(confirm(
             "Remove idle non-task and finished-task worktrees?".to_owned(),
             "prune",
+            "Remove worktrees",
             vec![check("delete_branch", "delete their branches too")],
             "warning",
         )),
@@ -249,6 +260,7 @@ fn wizard(model: Model<'_>, state: &ViewState) -> Option<Value> {
                 model.rule_count("removable")
             ),
             "prune_suggested",
+            "Remove worktrees",
             vec![check("delete_branch", "delete their branches too")],
             "warning",
         )),
@@ -322,7 +334,7 @@ fn toolbar(view: &ViewContext) -> Option<Value> {
     };
     ui::toolbar(vec![
         button(label, json!({ "query": idle_query(model) })),
-        button("Prune idle…", prune_form(view, "prune")),
+        button("Remove idle…", prune_form(view, "prune")),
         button("Remove suggested…", prune_form(view, "prune_suggested")),
     ])
 }
@@ -354,9 +366,12 @@ fn actions(view: &ViewContext) -> Option<Value> {
         buttons[0]["variant"] = json!("primary");
     }
     if !empty(&r["task"]) {
-        buttons.push(button("Task", task_of(r)));
+        buttons.push(button("Go to task", task_of(r)));
     }
-    buttons.push(button("Remove…", remove_form(view)));
+    buttons.push(button(
+        &format!("{}…", remove_label(Model::of(view), r)),
+        remove_form(view),
+    ));
     ui::toolbar(buttons)
 }
 

@@ -227,12 +227,12 @@ fn desktop_view() {
     // The detail pane starts open on the desktop.
     for wanted in [
         "Idle only",
-        "Prune idle…",
+        "Remove idle…",
         "Remove suggested…",
         "Launch agent",
         "Terminal",
         "Editor",
-        "Remove…",
+        "Remove worktree…",
         "Worktree: vett",
     ] {
         assert!(tree.contains(wanted), "{wanted}: {tree}");
@@ -251,7 +251,7 @@ fn desktop_view() {
     }
     screen.focus("/w/gone");
     let tree = screen.render(&mut host).to_string();
-    assert!(!tree.contains("Launch agent") && tree.contains("Remove…"));
+    assert!(!tree.contains("Launch agent") && tree.contains("Clean up…"));
 }
 
 #[test]
@@ -265,7 +265,7 @@ fn v_goes_to_the_task_of_a_worktree() {
             json!({"tab": "page:tasks:tasks", "query": "slug:fix-login"})
         );
         let tree = screen.render(&mut host).to_string();
-        assert_eq!(tree.contains("\"Task\""), surface == Surface::Gui);
+        assert_eq!(tree.contains("\"Go to task\""), surface == Surface::Gui);
         screen.focus("/w/old");
         let none = screen.press(&mut host, "V");
         assert!(none["notify"].as_str().unwrap().contains("no task"));

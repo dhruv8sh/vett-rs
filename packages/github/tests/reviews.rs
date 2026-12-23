@@ -532,7 +532,13 @@ fn the_desktop_opens_the_pane_and_offers_post_for_a_draft() {
     assert!(json.contains("Review r300 · o/demo#5"), "{json}");
     assert_eq!(
         buttons(&tree),
-        ["Start review", "Edit draft", "Post", "Milestone", "Labels"]
+        [
+            "Start review…",
+            "Edit draft…",
+            "Post review",
+            "Set milestone…",
+            "Edit labels…"
+        ]
     );
     s.press(&mut host, "v");
     assert!(
@@ -547,7 +553,7 @@ fn the_desktop_opens_the_pane_and_offers_post_for_a_draft() {
     s.focus("o/demo#7");
     let tree = s.render(&mut host);
     assert!(tree.to_string().contains("PR status: o/demo#7"));
-    assert!(!buttons(&tree).contains(&"Post".to_owned()));
+    assert!(!buttons(&tree).contains(&"Post review".to_owned()));
     for mode in ["start", "milestone", "labels"] {
         s.state = json!({ "mode": mode });
         s.render(&mut host);
@@ -556,13 +562,13 @@ fn the_desktop_opens_the_pane_and_offers_post_for_a_draft() {
     let mut runs = Screen::open(&mut host, RUNS, Surface::Gui);
     assert_eq!(
         buttons(&runs.render(&mut host)),
-        ["Edit draft", "Post", "Delete"]
+        ["Edit draft…", "Post review", "Delete draft"]
     );
     runs.press(&mut host, "enter");
     assert!(runs.render(&mut host).to_string().contains("Save draft"));
     runs.press(&mut host, "esc");
     runs.focus("r302aaaa");
-    assert_eq!(buttons(&runs.render(&mut host)), ["Cancel"]);
+    assert_eq!(buttons(&runs.render(&mut host)), ["Cancel review"]);
 }
 
 /// A run that drafted after the row was drawn is not posted unseen.
@@ -679,7 +685,7 @@ fn keys_and_buttons_of_a_draft() {
     let gui = Screen::open(&mut host, DRAFTS, Surface::Gui);
     assert_eq!(
         buttons(&gui.render(&mut host)),
-        ["Edit draft", "Post", "Delete"]
+        ["Edit draft…", "Post review", "Delete draft"]
     );
 }
 

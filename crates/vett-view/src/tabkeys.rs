@@ -40,6 +40,7 @@ mod tests {
             page_title: None,
             schema: Schema::default(),
             initial_query: String::new(),
+            action_labels: std::collections::BTreeMap::new(),
         }
     }
 

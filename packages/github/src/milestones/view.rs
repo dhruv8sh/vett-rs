@@ -223,33 +223,37 @@ fn wizard(heading: &str, id: &str, fields: Vec<Value>, label: &str, tone: Option
     block(Some(heading), form(id, fields, label, id, None), tone)
 }
 
+fn new_milestone(model: Model<'_>) -> Value {
+    let bumps = ["patch", "minor", "major"].map(str::to_owned);
+    wizard(
+        "New milestone",
+        "new",
+        vec![
+            select(
+                "repo",
+                "repo",
+                &repos(model),
+                // A select submits only a value it was given.
+                json!({ "value": repos(model).first(), "required": true }),
+            ),
+            input("title", "title (empty: the next version)", json!({})),
+            select(
+                "bump",
+                "next version bump",
+                &bumps,
+                json!({ "value": "minor" }),
+            ),
+            input("due_on", "due (YYYY-MM-DD)", json!({})),
+            input("description", "description", json!({})),
+        ],
+        "Create milestone",
+        None,
+    )
+}
+
 fn milestone_wizard(model: Model<'_>, mode: &str) -> Option<Value> {
     if mode == "new" {
-        let bumps = ["patch", "minor", "major"].map(str::to_owned);
-        return Some(wizard(
-            "New milestone",
-            "new",
-            vec![
-                select(
-                    "repo",
-                    "repo",
-                    &repos(model),
-                    // A select submits only a value it was given.
-                    json!({ "value": repos(model).first(), "required": true }),
-                ),
-                input("title", "title (empty: the next version)", json!({})),
-                select(
-                    "bump",
-                    "next version bump",
-                    &bumps,
-                    json!({ "value": "minor" }),
-                ),
-                input("due_on", "due (YYYY-MM-DD)", json!({})),
-                input("description", "description", json!({})),
-            ],
-            "Create (asks first)",
-            None,
-        ));
+        return Some(new_milestone(model));
     }
     let r = model.focused()?;
     let name = s(&r["title"]);
@@ -283,7 +287,7 @@ fn milestone_wizard(model: Model<'_>, mode: &str) -> Option<Value> {
                 &others(model, r),
                 json!({ "required": true }),
             )],
-            "Move",
+            "Move open items",
             None,
         ),
         "close" => {
@@ -301,12 +305,12 @@ fn milestone_wizard(model: Model<'_>, mode: &str) -> Option<Value> {
                     ),
                     check("force", "close with open items", false),
                 ],
-                "Close (asks first)",
+                "Close milestone",
                 Some("warning"),
             )
         }
         "issue" => wizard(
-            &format!("New issue in {name} (the agent drafts it)"),
+            &format!("New issue in {name}"),
             "issue",
             vec![
                 input(
@@ -314,10 +318,14 @@ fn milestone_wizard(model: Model<'_>, mode: &str) -> Option<Value> {
                     "what is it about",
                     json!({ "required": true }),
                 ),
-                input("title", "title (empty: drafted)", json!({})),
+                input(
+                    "title",
+                    "title (empty: the agent drafts the issue)",
+                    json!({}),
+                ),
                 input("labels", "labels", json!({})),
             ],
-            "Draft it, or open with a title (asks first)",
+            "Create issue",
             None,
         ),
         _ => return None,
@@ -378,14 +386,14 @@ fn item_wizard(model: Model<'_>, mode: &str) -> Option<Value> {
                 "milestone (empty: none)",
                 json!({ "value": s(&r["milestone"]) }),
             )],
-            "Set (asks first)",
+            "Set milestone",
             None,
         ),
         "labels" => wizard(
             &format!("Labels of {what}: {}", s(&r["labels"])),
             "labels",
             vec![input("edit", "+add -remove", json!({ "required": true }))],
-            "Apply",
+            "Change labels",
             None,
         ),
         "parent" => wizard(
@@ -396,7 +404,7 @@ fn item_wizard(model: Model<'_>, mode: &str) -> Option<Value> {
                 "parent issue #",
                 json!({ "value": s(&r["parent"]), "required": true }),
             )],
-            "Set",
+            "Set parent",
             None,
         ),
         "blocker" => wizard(
@@ -406,7 +414,7 @@ fn item_wizard(model: Model<'_>, mode: &str) -> Option<Value> {
                 input("by", "issue #", json!({ "required": true })),
                 check("blocked", "blocked by it (off: remove)", true),
             ],
-            "Apply",
+            "Save blocker",
             None,
         ),
         _ => return None,
@@ -425,14 +433,17 @@ fn github(r: &Value) -> Option<Value> {
 fn milestone_actions(view: &ViewContext) -> Option<Value> {
     let r = Model::of(view).focused()?;
     let mut items = vec![
-        button("Edit", open(view, "edit", edit_values(r))),
-        button("New issue", open(view, "issue", json!({}))),
+        button("Edit…", open(view, "edit", edit_values(r))),
+        button("New issue…", open(view, "issue", json!({}))),
     ];
     items.push(if s(&r["state"]) == "closed" {
-        button("Reopen", json!({ "action": "reopen", "rows": [r["id"]] }))
+        button(
+            "Reopen milestone",
+            json!({ "action": "reopen", "rows": [r["id"]] }),
+        )
     } else {
         button(
-            "Close",
+            "Close milestone…",
             open(view, "close", json!({ "roll_to": "", "force": false })),
         )
     });
@@ -445,8 +456,8 @@ fn item_actions(view: &ViewContext) -> Option<Value> {
     let r = Model::of(view).focused()?;
     let milestone = json!({ "milestone": s(&r["milestone"]) });
     let mut items = vec![
-        button("Milestone", open(view, "milestone", milestone)),
-        button("Labels", open(view, "labels", json!({}))),
+        button("Set milestone…", open(view, "milestone", milestone)),
+        button("Edit labels…", open(view, "labels", json!({}))),
     ];
     items.extend(github(r));
     toolbar(items)
@@ -501,14 +512,8 @@ pub(crate) fn render(view: &ViewContext) -> Option<Value> {
         detail,
         actions,
         wizard: if milestones {
-            draft_wizard(
-                view,
-                CONFIRM,
-                "The drafted issue",
-                "Open issue (asks first)",
-                "issue",
-            )
-            .or_else(|| milestone_wizard(model, mode))
+            draft_wizard(view, CONFIRM, "The drafted issue", "Create issue", "issue")
+                .or_else(|| milestone_wizard(model, mode))
         } else {
             item_wizard(model, mode)
         },

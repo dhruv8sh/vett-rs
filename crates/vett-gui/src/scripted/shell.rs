@@ -123,6 +123,10 @@ pub struct Toast {
 pub struct Confirmation {
     pub tab: TabId,
     pub action: String,
+    /// What the action is called, on the button that runs it.
+    pub label: String,
+    /// The name of the page `tab`.
+    pub page: String,
     /// `primitive: effect` lines from the preview's `effects`.
     pub effects: Vec<String>,
     /// The whole preview, pretty-printed.
@@ -397,7 +401,10 @@ impl Shell {
             }
             ViewEvent::Confirm(c) => {
                 let preview = c.preview();
+                let (label, page) = self.called(&c.tab, &c.title);
                 self.confirm = Some(Confirmation {
+                    label,
+                    page,
                     tab: c.tab.clone(),
                     action: c.title.clone(),
                     effects: effect_lines(&preview),
@@ -658,6 +665,16 @@ impl Shell {
         }
     }
 
+    /// What `action` and its page are called.
+    fn called(&self, tab: &TabId, action: &str) -> (String, String) {
+        let Some(c) = &self.catalogue else {
+            return (action.to_owned(), tab.0.clone());
+        };
+        let page = c.tabs.iter().find(|t| &t.id == tab);
+        let page = page.map_or_else(|| tab.0.clone(), |t| t.page_name().to_owned());
+        (c.action_label(tab, action), page)
+    }
+
     /// Shows how an action ended; returns its `on_result` table (`{ action, ok, value?,
     /// error? }`), or `None` while it waits for a confirmation.
     fn outcome(&mut self, p: Pending, outcome: ActionOutcome) -> Option<Json> {
@@ -691,7 +708,10 @@ impl Shell {
                 result(true, "value", preview)
             }
             ActionOutcome::NeedsConfirmation { preview, token } => {
+                let (label, page) = self.called(&p.tab, &p.action);
                 self.confirm = Some(Confirmation {
+                    label,
+                    page,
                     tab: p.tab,
                     action: p.action,
                     effects: effect_lines(&preview),

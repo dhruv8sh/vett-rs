@@ -449,6 +449,12 @@ impl Tab {
             page_title: self.spec.page_title.clone(),
             schema: self.schema.clone(),
             initial_query: self.spec.initial_query.clone(),
+            action_labels: self
+                .spec
+                .actions
+                .iter()
+                .filter_map(|(name, a)| Some((name.clone(), a.label.clone()?)))
+                .collect(),
         }
     }
 

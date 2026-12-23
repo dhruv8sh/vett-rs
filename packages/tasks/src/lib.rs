@@ -64,6 +64,9 @@ impl Package for Tasks {
         view: ViewContext,
         result: Value,
     ) -> Result<Value, Error> {
+        if let Some(launched) = views::launched(&view, &result) {
+            return Ok(launched);
+        }
         Ok(vett_ui::draft_result(
             &view,
             &result,

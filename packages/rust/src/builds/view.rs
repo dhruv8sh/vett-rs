@@ -223,7 +223,7 @@ fn new_form() -> Value {
                 needed("cwd", "directory"),
                 ui::field_spec("task", "task (optional)", "text", json!({})),
             ],
-            "Build",
+            "Start build",
             "submit",
             None,
         ),
@@ -272,7 +272,7 @@ fn wizard(view: &ViewContext) -> Option<Value> {
                         json!({ "required": true }),
                     ),
                 ],
-                "Fetch",
+                "Fetch files",
                 "fetch",
                 None,
             ),
@@ -288,7 +288,10 @@ fn actions(view: &ViewContext) -> Option<Value> {
     let state = ui::ViewState::of(view);
     let mut items = Vec::new();
     if active(r) {
-        items.push(ui::button("Cancel", state.set(json!({ "mode": "cancel" }))));
+        items.push(ui::button(
+            "Cancel build…",
+            state.set(json!({ "mode": "cancel" })),
+        ));
     }
     items.push(ui::merge(
         ui::button("Run again", json!({ "action": "rerun", "rows": [r["id"]] })),
@@ -296,7 +299,7 @@ fn actions(view: &ViewContext) -> Option<Value> {
     ));
     if !is_local(r) && ui::s(&r["state"]) == "succeeded" {
         items.push(ui::button(
-            "Fetch files",
+            "Fetch files…",
             state.set(json!({ "mode": "fetch" })),
         ));
     }
@@ -305,7 +308,7 @@ fn actions(view: &ViewContext) -> Option<Value> {
     }
     items.push(ui::button("Copy command", ui::copy(&ui::s(&r["command"]))));
     if !ui::empty(&r["task"]) {
-        items.push(ui::button("Task", task_of(r)));
+        items.push(ui::button("Go to task", task_of(r)));
     }
     ui::toolbar(items)
 }

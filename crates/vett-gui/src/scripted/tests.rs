@@ -99,6 +99,7 @@ fn tab(id: &str, position: i32) -> TabInfo {
             Field::new("project", FieldKind::Text),
         ]),
         initial_query: String::new(),
+        action_labels: [("delete".into(), "Delete branch".into())].into(),
     }
 }
 
@@ -288,6 +289,10 @@ async fn confirmation_flow() {
     .await;
     let c = s.confirmation().unwrap().clone();
     assert_eq!(c.effects, ["git.branch_delete (destructive)"]);
+    assert_eq!(
+        (c.label.as_str(), c.page.as_str()),
+        ("Delete branch", "ITEMS")
+    );
     assert!(c.preview.contains("branch_delete"));
     // While the dialog is open keys answer it, nothing else.
     s.command(Command::Key("j".into())).await;

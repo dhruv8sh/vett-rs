@@ -309,15 +309,17 @@ fn wizard(view: &ViewContext) -> Option<Value> {
             input("issue", "issue #", none()),
             input("pr", "pull request #", none()),
         ];
-        let form = form("new_task", fields, "Create", "create", None);
+        let form = form("new_task", fields, "Create task", "create", None);
         return Some(block(Some("New task"), form, None));
     }
     let r = model.focused()?;
     let slug = cell(r, "slug");
     let boxed = |heading: String, fields, label, action, tone| {
+        // Told from the key, which starts the agent itself.
+        let args = (mode == "launch").then(|| json!({ "start": true }));
         block(
             Some(&heading),
-            form(mode, fields, label, action, None),
+            form(mode, fields, label, action, args),
             tone,
         )
     };
@@ -340,7 +342,7 @@ fn wizard(view: &ViewContext) -> Option<Value> {
                 input("mentions", "files (@path, space separated)", none()),
                 input("terminal", "terminal", json!({ "value": "default" })),
             ],
-            "Record launch",
+            "Launch agent",
             "launch",
             None,
         ),
@@ -351,7 +353,7 @@ fn wizard(view: &ViewContext) -> Option<Value> {
                 check("delete_branch", "delete its branch too", false),
                 check("force", "force (discard uncommitted work)", false),
             ],
-            "Delete",
+            "Delete task",
             "delete",
             Some("danger"),
         ),
@@ -365,7 +367,7 @@ fn wizard(view: &ViewContext) -> Option<Value> {
                     "value": cell(r, "status"),
                 }),
             )],
-            "Set",
+            "Set status",
             "status",
             None,
         ),
@@ -377,7 +379,7 @@ fn wizard(view: &ViewContext) -> Option<Value> {
                 check("draft", "draft", false),
                 input("milestone", "milestone", none()),
             ],
-            "Open",
+            "Open pull request",
             "open_pr",
             None,
         ),
@@ -402,7 +404,7 @@ fn actions(view: &ViewContext) -> Option<Value> {
     if !is_empty(r, "worktree") {
         let path = cell(r, "worktree");
         items.push(button(
-            "Launch",
+            "Launch agent",
             json!({
                 "action": "launch",
                 "rows": [r["id"]],
@@ -420,12 +422,12 @@ fn actions(view: &ViewContext) -> Option<Value> {
         ));
     }
     if !is_empty(r, "pr") {
-        items.push(button("Pull request", pull_request(r)));
+        items.push(button("Go to pull request", pull_request(r)));
     }
-    items.push(runs("Raise", "raise"));
-    items.push(runs("Lower", "lower"));
-    items.push(runs("Abandon", "abandon"));
-    items.push(button("Delete…", delete_wizard(view)));
+    items.push(runs("Raise priority", "raise"));
+    items.push(runs("Lower priority", "lower"));
+    items.push(runs("Abandon task", "abandon"));
+    items.push(button("Delete task…", delete_wizard(view)));
     toolbar(items)
 }
 
@@ -450,7 +452,7 @@ pub(crate) fn render(view: &ViewContext) -> Value {
             view,
             CONFIRM,
             "The drafted pull request",
-            "Open pull request (asks first)",
+            "Open pull request",
             "open_pr",
         )
         .or_else(|| wizard(view)),
@@ -460,7 +462,7 @@ pub(crate) fn render(view: &ViewContext) -> Value {
     let top = gui
         .then(|| {
             let effect = json!({ "state": { "mode": "new_task", "detail": false } });
-            let new = merge(button("New task", effect), json!({ "variant": "primary" }));
+            let new = merge(button("New task…", effect), json!({ "variant": "primary" }));
             toolbar(vec![new])
         })
         .flatten();
@@ -499,6 +501,13 @@ fn launch(r: &Value, values: &Value) -> Value {
         });
     }
     out
+}
+
+/// Starts the agent the launch form asked for, now that the launch is recorded.
+pub(crate) fn launched(view: &ViewContext, result: &Value) -> Option<Value> {
+    let agent = &result["value"]["start"];
+    (result["ok"] == true && result["action"] == "launch" && agent.is_object())
+        .then(|| json!({ "launch": agent, "state": close(view)["state"] }))
 }
 
 /// The Pull requests tab, showing the task's pull request.

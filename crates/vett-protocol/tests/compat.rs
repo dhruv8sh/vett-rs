@@ -139,6 +139,7 @@ fn surfaces_parse_and_filter() {
         page_title: None,
         schema: vett_protocol::Schema::default(),
         initial_query: String::new(),
+        action_labels: std::collections::BTreeMap::new(),
     };
     let c = Catalogue {
         rev: 1,

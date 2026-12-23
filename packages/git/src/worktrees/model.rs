@@ -55,9 +55,9 @@ pub(crate) fn tab() -> Value {
             rule("unpushed", "Unpushed", "warning", "unpushed:>0"),
         ],
         "actions": {
-            "remove": declared_action("Remove", "x", "many", false),
-            "prune": declared_action("Prune idle", "X", "any", false),
-            "prune_suggested": declared_action("Remove suggested", "S", "any", false),
+            "remove": declared_action("Remove worktrees", "x", "many", false),
+            "prune": declared_action("Remove idle worktrees", "X", "any", false),
+            "prune_suggested": declared_action("Remove suggested worktrees", "S", "any", false),
         },
         "refresh_on": ["worktree.*", "task.*"],
         // Local changes and unpushed commits have no events.

@@ -82,11 +82,11 @@ pub(crate) fn tab() -> Value {
             "raise": declared_action("Raise priority", "+", "many", false),
             "lower": declared_action("Lower priority", "-", "many", false),
             "status": declared_action("Set status", "S", "many", false),
-            "delete": declared_action("Delete", "x", "one", false),
-            "abandon": declared_action("Abandon", "A", "one", false),
-            "create": declared_action("New task", "n", "any", false),
+            "delete": declared_action("Delete task", "x", "one", false),
+            "abandon": declared_action("Abandon task", "A", "one", false),
+            "create": declared_action("Create task", "n", "any", false),
             "open_pr": declared_action("Open pull request", "p", "one", true),
-            "launch": declared_action("Launch", "l", "one", true),
+            "launch": declared_action("Launch agent", "l", "one", true),
         },
         "refresh_on": ["task.*", "worktree.*", "pr.created", "pr.merged"],
     })
@@ -303,7 +303,20 @@ fn launch(host: &Host, r: &Value, a: &Value) -> Result<Value, Error> {
             "launcher": a["launcher"],
         })),
     )?;
-    Ok(json!({ "plan": plan, "task": task }))
+    // The form cannot open the agent itself: `views::launched` does, with this.
+    let start =
+        (a["start"] == true && r["worktree"].as_str().is_some_and(|w| !w.is_empty())).then(|| {
+            json!({
+                "kind": "agent",
+                "path": r["worktree"],
+                "task": r["slug"],
+                "prompt": a["prompt"],
+                "mode": a["mode"],
+                "effort": a["effort"],
+                "model": a["model"],
+            })
+        });
+    Ok(prune(json!({ "plan": plan, "task": task, "start": start })))
 }
 
 pub(crate) fn action(

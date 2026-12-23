@@ -389,7 +389,7 @@ async fn first_party_packages_work_from_rows_to_a_posted_review() {
 
     // Start a review, and let the agent draft it.
     ui.type_key('s').await;
-    ui.until(&["Start 1 review", "[ Start ]"]).await;
+    ui.until(&["Start 1 review", "[ Start review ]"]).await;
     // Closed and opened again, the form has the keys again; its button is one back.
     ui.press(KeyCode::Esc).await;
     ui.press(KeyCode::Esc).await;
@@ -399,10 +399,10 @@ async fn first_party_packages_work_from_rows_to_a_posted_review() {
         ui.pump().await;
     }
     ui.type_key('s').await;
-    ui.until(&["Start 1 review", "[ Start ]"]).await;
+    ui.until(&["Start 1 review", "[ Start review ]"]).await;
     ui.press(KeyCode::BackTab).await;
     ui.press(KeyCode::Enter).await;
-    ui.until(&["Confirm start", "review.start"]).await;
+    ui.until(&["Start reviews?", "review.start"]).await;
     ui.type_key('y').await;
     let deadline = Instant::now() + Duration::from_secs(30);
     while agent.running().is_empty() {
@@ -434,7 +434,7 @@ async fn first_party_packages_work_from_rows_to_a_posted_review() {
     ui.until(&["Two problems found."]).await;
     assert_eq!(forge.posted().len(), 0);
     ui.type_key('P').await;
-    ui.until(&["Confirm"]).await;
+    ui.until(&["Post review?"]).await;
     assert!(forge.posted().is_empty(), "nothing posts before the answer");
     ui.type_key('y').await;
     let deadline = Instant::now() + Duration::from_secs(30);

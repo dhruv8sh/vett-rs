@@ -96,6 +96,7 @@ fn info(id: &str, position: i32) -> TabInfo {
             Field::new("project", SchemaKind::Text),
         ]),
         initial_query: String::new(),
+        action_labels: [("delete".into(), "Delete branch".into())].into(),
     }
 }
 
@@ -1286,12 +1287,13 @@ async fn confirmation_flow_sends_confirm_on_yes() {
     let (buf, _) = app_screen(&h.app, 80, 20);
     let s = screen(&buf);
     for want in [
-        "Confirm delete",
+        "Delete branch?",
         "This will:",
         "• git.branch_delete (destructive)",
         "branch: feat/x",
         "• fs.write (write)",
-        "y run",
+        "y Delete branch",
+        "N Go back",
     ] {
         assert!(s.contains(want), "{want} in\n{s}");
     }
@@ -2624,16 +2626,16 @@ async fn a_confirmation_is_answered_by_its_buttons_only() {
         &mouse_at(
             &mut h.app,
             MouseEventKind::ScrollDown,
-            "Confirm",
+            "Delete branch?",
             0,
             KeyModifiers::NONE,
         )
         .await,
     );
-    nothing(&click(&mut h.app, "Confirm").await);
+    nothing(&click(&mut h.app, "Delete branch?").await);
     nothing(&click(&mut h.app, "1 Items").await);
     assert!(matches!(h.app.mode(), Mode::Confirm { .. }), "still open");
-    let out = click(&mut h.app, "y run").await;
+    let out = click(&mut h.app, "y Delete branch").await;
     assert!(matches!(sent(&out)[..], [ClientMsg::Confirm(_)]), "{out:?}");
 }
 

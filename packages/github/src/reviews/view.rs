@@ -226,7 +226,7 @@ fn start_form(model: Model<'_>) -> Value {
                     json!({ "value": false }),
                 ),
             ],
-            "Start",
+            &format!("Start review{plural}"),
             "start",
             None,
         ),
@@ -245,7 +245,7 @@ fn milestone_form(r: &Value) -> Value {
                 "text",
                 json!({ "value": s(&r["milestone"]) }),
             )],
-            "Set",
+            "Set milestone",
             "milestone",
             None,
         ),
@@ -266,7 +266,7 @@ fn labels_form(r: &Value) -> Value {
                 input("add", "add (space separated)"),
                 input("remove", "remove (space separated)"),
             ],
-            "Apply",
+            "Change labels",
             "labels",
             None,
         ),
@@ -283,16 +283,20 @@ fn request_actions(view: &ViewContext) -> Option<Value> {
     let r = Model::of(view).focused()?;
     let state = ViewState::of(view);
     let wizard = |label: &str, mode: &str| button(label, state.set(json!({ "mode": mode })));
-    let mut items = vec![wizard("Start review", "start")];
+    let mut items = vec![wizard("Start review…", "start")];
     if s(&r["run"]) == "drafted" {
-        items.push(button("Edit draft", edit_request_draft(view, r)));
+        items.push(button("Edit draft…", edit_request_draft(view, r)));
     }
     let drafted = postable(view);
     if !drafted.is_empty() {
-        items.push(button("Post", json!({ "action": "post", "rows": drafted })));
+        let label = match drafted.len() {
+            1 => "Post review".to_owned(),
+            n => format!("Post {n} reviews"),
+        };
+        items.push(button(&label, json!({ "action": "post", "rows": drafted })));
     }
-    items.push(wizard("Milestone", "milestone"));
-    items.push(wizard("Labels", "labels"));
+    items.push(wizard("Set milestone…", "milestone"));
+    items.push(wizard("Edit labels…", "labels"));
     let failing = s(&r["failed_url"]);
     if !failing.is_empty() {
         items.push(link("Failing check", failing));
@@ -470,17 +474,22 @@ fn run_actions(view: &ViewContext) -> Option<Value> {
         |label: &str, action: &str| button(label, json!({ "action": action, "rows": [r["id"]] }));
     let mut items = Vec::new();
     if state == "drafted" {
-        items.push(button("Edit draft", edit_run_draft(view, r)));
-        items.push(act("Post", "post"));
+        items.push(button("Edit draft…", edit_run_draft(view, r)));
+        items.push(act("Post review", "post"));
     }
     if matches!(state.as_str(), "queued" | "running") {
-        items.push(act("Cancel", "cancel"));
+        items.push(act("Cancel review", "cancel"));
     }
     if matches!(state.as_str(), "failed" | "cancelled") {
-        items.push(act("Retry", "retry"));
+        items.push(act("Retry review", "retry"));
     }
     if !matches!(state.as_str(), "queued" | "running") {
-        items.push(act("Delete", "delete"));
+        let label = if state == "drafted" {
+            "Delete draft"
+        } else {
+            "Delete run"
+        };
+        items.push(act(label, "delete"));
     }
     items.extend(link_to(r));
     toolbar(items)

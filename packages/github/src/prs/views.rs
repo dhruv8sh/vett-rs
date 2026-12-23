@@ -378,7 +378,11 @@ fn wizard(view: &ViewContext) -> Option<Value> {
                     check(),
                 ),
             ],
-            "Start",
+            if n > 1 {
+                "Start reviews"
+            } else {
+                "Start review"
+            },
             None,
         ),
         "merge" => boxed(
@@ -405,7 +409,7 @@ fn wizard(view: &ViewContext) -> Option<Value> {
                 "milestone (title)",
                 json!({ "value": cell(r, "milestone") }),
             )],
-            "Set",
+            "Set milestone",
             None,
         ),
         "labels" => {
@@ -418,7 +422,7 @@ fn wizard(view: &ViewContext) -> Option<Value> {
                 format!("Labels of {} (now: {now})", reference(r)),
                 "labels",
                 vec![text_field("edit", "+add -remove", required())],
-                "Apply",
+                "Change labels",
                 None,
             )
         }
@@ -441,14 +445,14 @@ fn wizard(view: &ViewContext) -> Option<Value> {
                 "status (a column of the board)",
                 json!({ "required": true, "value": cell(r, "status") }),
             )],
-            "Set",
+            "Set status",
             None,
         ),
         "comment" => boxed(
             format!("Comment on {}", reference(r)),
             "comment",
             vec![text_field("body", "comment (markdown)", required())],
-            "Post",
+            "Post comment",
             None,
         ),
         "issue" => boxed(
@@ -464,7 +468,7 @@ fn wizard(view: &ViewContext) -> Option<Value> {
                     json!({ "value": cell(r, "milestone") }),
                 ),
             ],
-            "Create",
+            "Create issue",
             None,
         ),
         _ => return None,
@@ -491,29 +495,32 @@ fn actions(view: &ViewContext) -> Option<Value> {
     let runs =
         |label: &str, action: &str| button(label, json!({ "action": action, "rows": [r["id"]] }));
     let mut items = vec![
-        merge(opens("Review", "review"), json!({ "variant": "primary" })),
-        opens("Comment", "comment"),
+        merge(
+            opens("Start review…", "review"),
+            json!({ "variant": "primary" }),
+        ),
+        opens("Comment…", "comment"),
         button("Review runs", review_runs(r)),
     ];
     if !is_empty(r, "failed_url") {
         items.push(link("Failing check", cell(r, "failed_url")));
     }
     if blocked(r, "merge").is_none() {
-        items.push(opens("Merge", "merge"));
+        items.push(opens("Merge…", "merge"));
     }
     let ready = if cell(r, "stage") == "draft" {
-        "Ready"
+        "Mark ready"
     } else {
-        "Draft"
+        "Convert to draft"
     };
     items.push(runs(ready, "draft"));
-    items.push(opens("Assign", "assign"));
+    items.push(opens("Assign…", "assign"));
     if blocked(r, "status").is_none() {
-        items.push(opens("Board status", "status"));
+        items.push(opens("Set board status…", "status"));
     }
-    items.push(opens("Milestone", "milestone"));
-    items.push(opens("Labels", "labels"));
-    items.push(opens("New issue", "issue"));
+    items.push(opens("Set milestone…", "milestone"));
+    items.push(opens("Edit labels…", "labels"));
+    items.push(opens("New issue…", "issue"));
     items.push(link("Open on GitHub", cell(r, "url")));
     toolbar(items)
 }

@@ -170,6 +170,7 @@ pub fn walk_tabs() -> Catalogue {
         page_title: None,
         schema: Schema::new(Vec::new()),
         initial_query: String::new(),
+        action_labels: std::collections::BTreeMap::new(),
     };
     let pages = [
         ("work", None),

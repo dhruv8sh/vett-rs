@@ -1,5 +1,7 @@
 //! The tab catalogue: which tabs exist and which surfaces can show them.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::model::TabId;
@@ -45,6 +47,9 @@ pub struct TabInfo {
     /// the tab's base query (applied on the daemon), it is only a starting point.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub initial_query: String,
+    /// What the tab's actions are called, by name, for the buttons of a question.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub action_labels: BTreeMap<String, String>,
 }
 
 impl TabInfo {
@@ -74,6 +79,20 @@ pub struct Catalogue {
 }
 
 impl Catalogue {
+    /// What action `name` of `tab` is called; made from its name when it has no label.
+    pub fn action_label(&self, tab: &TabId, name: &str) -> String {
+        // A package that goes on after an action asks under this name.
+        let name = name.strip_prefix("result of ").unwrap_or(name);
+        let info = self.tabs.iter().find(|t| &t.id == tab);
+        if let Some(label) = info.and_then(|t| t.action_labels.get(name)) {
+            return label.clone();
+        }
+        let words = name.replace('_', " ");
+        let mut chars = words.chars();
+        let first = chars.next().map(|c| c.to_uppercase().to_string());
+        first.unwrap_or_default() + chars.as_str()
+    }
+
     /// The tab bar for `surface`: [`Catalogue::for_surface`] without sub-tabs.
     pub fn bar(&self, surface: &Surface) -> Vec<&TabInfo> {
         self.for_surface(surface)
@@ -127,6 +146,7 @@ mod sub_tab_tests {
             page_title: None,
             schema: Schema::default(),
             initial_query: String::new(),
+            action_labels: std::collections::BTreeMap::new(),
         }
     }
 
@@ -145,6 +165,25 @@ mod sub_tab_tests {
         assert_eq!(c.for_surface(&Surface::Tui).len(), 2);
         assert_eq!(c.slot(&TabId::from("review_runs")).0, "reviews");
         assert_eq!(c.slot(&TabId::from("reviews")).0, "reviews");
+    }
+
+    #[test]
+    fn an_action_goes_by_its_label_else_its_name() {
+        let mut prs = tab("prs", None);
+        prs.action_labels = BTreeMap::from([("post".into(), "Post review".into())]);
+        let c = Catalogue {
+            tabs: vec![tab("other", None), prs],
+            rev: 1,
+        };
+        for (of, name, label) in [
+            ("prs", "post", "Post review"),
+            ("prs", "result of post", "Post review"),
+            ("prs", "build_here", "Build here"),
+            ("other", "post", "Post"),
+            ("gone", "", ""),
+        ] {
+            assert_eq!(c.action_label(&TabId::from(of), name), label, "{of} {name}");
+        }
     }
 
     #[test]

@@ -309,11 +309,11 @@ fn desktop_view_has_buttons_and_an_open_pane() {
     let tree = s.render(&mut h).to_string();
     for w in [
         "New task",
-        "Launch",
+        "Launch agent",
         "Terminal",
         "Editor",
-        "Raise",
-        "Delete…",
+        "Raise priority",
+        "Delete task…",
         "Task: fix-login",
     ] {
         assert!(tree.contains(w), "`{w}` in {tree}");
@@ -325,6 +325,44 @@ fn desktop_view_has_buttons_and_an_open_pane() {
     s.focus("t2");
     let tree = s.render(&mut h).to_string();
     assert!(!tree.contains("\"Terminal\""), "no worktree: {tree}");
+}
+
+/// Its button only recorded a launch: no agent ever started.
+#[test]
+fn the_launch_form_starts_the_agent_once_the_launch_is_recorded() {
+    let mut h = host();
+    for surface in [Surface::Tui, Surface::Gui] {
+        let mut s = Screen::open(&mut h, "tasks", surface);
+        s.focus("t1");
+        s.press(&mut h, "L");
+        assert!(s.render(&mut h).to_string().contains("\"Launch agent\""));
+        let sent = s.submit(
+            &mut h,
+            "launch",
+            json!({ "prompt": "fix it", "effort": "high" }),
+        );
+        let rows = s.action_input(&["t1".to_owned()]);
+        let value = h.action("tasks", &sent.action, rows, sent.args).unwrap();
+        let result = json!({ "action": "launch", "ok": true, "value": value });
+        let done = h.action_result(s.view(), result);
+        let agent = &done["launch"];
+        assert_eq!(agent["kind"], "agent", "{done}");
+        assert!(
+            agent["path"].is_string() && agent["task"].is_string(),
+            "{done}"
+        );
+        assert_eq!(agent["prompt"], "fix it");
+        assert_eq!(
+            (&agent["mode"], &agent["effort"]),
+            (&json!("plan"), &json!("high"))
+        );
+        assert_eq!(done["state"]["mode"], Value::Null, "the form closes");
+        // The key starts the agent itself, so its result must not start another.
+        let rows = s.action_input(&["t1".to_owned()]);
+        let value = h.action("tasks", "launch", rows, json!({})).unwrap();
+        let result = json!({ "action": "launch", "ok": true, "value": value });
+        assert_eq!(h.action_result(s.view(), result), json!({}));
+    }
 }
 
 /// The agent's text is shown and then posted exactly, never posted unseen.
@@ -400,7 +438,10 @@ fn v_goes_to_the_pull_request_of_a_task() {
         let jump = json!({ "tab": "page:github:prs", "query": "repo:o/vett number:12" });
         assert_eq!(s.press(&mut h, "V")["open_tab"], jump);
         let tree = s.render(&mut h).to_string();
-        assert_eq!(tree.contains("Pull request\""), surface == Surface::Gui);
+        assert_eq!(
+            tree.contains("\"Go to pull request\""),
+            surface == Surface::Gui
+        );
     }
 }
 

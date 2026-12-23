@@ -326,7 +326,7 @@ fn item_views_on_both_surfaces() {
 
     let gui = Screen::open(&mut host, "items", Surface::Gui);
     let tree = gui.render(&mut host).to_string();
-    for wanted in ["Issue o/demo#10", "Labels"] {
+    for wanted in ["Issue o/demo#10", "Edit labels…"] {
         assert!(tree.contains(wanted), "`{wanted}`: {tree}");
     }
     assert!(!tree.contains(r#""label":"Milestones""#), "{tree}");
@@ -473,7 +473,7 @@ fn a_drafted_issue_is_confirmed_before_it_is_opened() {
     );
     v.apply(&effects);
     let screen = v.text(&mut host);
-    for wanted in ["The drafted issue", "Drafted", "Body", "Open issue"] {
+    for wanted in ["The drafted issue", "Drafted", "Body", "Create issue"] {
         assert!(screen.contains(wanted), "`{wanted}`:\n{screen}");
     }
 

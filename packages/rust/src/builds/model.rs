@@ -52,8 +52,8 @@ pub(crate) fn tab() -> Value {
             ui::rule("queued", "Queued", "info", "is:queued"),
         ],
         "actions": {
-            "submit": ui::declared_action("Build", "n", "none", false),
-            "cancel": ui::declared_action("Cancel", "c", "many", false),
+            "submit": ui::declared_action("Start build", "n", "none", false),
+            "cancel": ui::declared_action("Cancel build", "c", "many", false),
             "rerun": ui::declared_action("Run again", "R", "many", true),
             "fetch": ui::declared_action("Fetch files", "f", "one", false),
         },

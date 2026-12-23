@@ -152,6 +152,7 @@ fn welcome_and_catalogue() {
                 page_title: None,
                 schema: vett_protocol::Schema::default(),
                 initial_query: String::new(),
+                action_labels: std::collections::BTreeMap::new(),
             }],
         }),
         &json!({"type": "catalogue", "rev": 2, "tabs": [{

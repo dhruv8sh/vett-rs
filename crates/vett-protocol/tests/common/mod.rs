@@ -305,6 +305,7 @@ pub fn tab_info() -> impl Strategy<Value = TabInfo> {
                 page_title: None,
                 schema: vett_protocol::Schema::default(),
                 initial_query: String::new(),
+                action_labels: std::collections::BTreeMap::new(),
             },
         )
 }

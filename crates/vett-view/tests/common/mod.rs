@@ -70,6 +70,7 @@ pub fn info(with_project: bool) -> TabInfo {
         page_title: None,
         schema: schema(with_project),
         initial_query: String::new(),
+        action_labels: std::collections::BTreeMap::new(),
     }
 }
 

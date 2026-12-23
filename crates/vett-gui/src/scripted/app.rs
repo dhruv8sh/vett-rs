@@ -762,10 +762,10 @@ impl ScriptedApp {
                     ui.add_space(6.0);
                     ui.vertical(|ui| {
                         ui.label(
-                            RichText::new(format!("Run `{}`?", c.action))
+                            RichText::new(format!("{}?", c.label))
                                 .font(egui::FontId::new(16.0, theme::bold())),
                         );
-                        ui.label(RichText::new(format!("on {}", c.tab)).color(theme::text3()));
+                        ui.label(RichText::new(format!("on {}", c.page)).color(theme::text3()));
                     });
                 });
                 ui.add_space(14.0);
@@ -806,12 +806,15 @@ impl ScriptedApp {
                 let row = egui::vec2(ui.available_width(), 32.0);
                 let layout = egui::Layout::right_to_left(egui::Align::Center);
                 ui.allocate_ui_with_layout(row, layout, |ui| {
-                    if ui.add(c::Button::primary("Run").icon(Icon::Play)).clicked() {
+                    if ui
+                        .add(c::Button::primary(&c.label).icon(Icon::Check))
+                        .clicked()
+                    {
                         self.send(Command::Confirm(true));
                     }
                     ui.add(c::Kbd("y", false));
                     ui.add_space(8.0);
-                    if ui.add(c::Button::new("Cancel")).clicked() {
+                    if ui.add(c::Button::new("Go back")).clicked() {
                         self.send(Command::Confirm(false));
                     }
                     ui.add(c::Kbd("n", false));
@@ -1172,11 +1175,11 @@ mod tests {
         let mut w = Window::new();
         let mut d = vett_view::FocusDialog::new(&[shop], &all, &Focus::default());
         let texts = draw(&mut w, &d);
-        for t in ["Groups", "Projects", "Shop: api", "[ ] web", "Rename"] {
+        for t in ["Groups", "Projects", "Shop: api", "[ ] web", "Rename…"] {
             assert!(texts.iter().any(|x| x == t), "{t}: {texts:?}");
         }
         assert_eq!(click(&mut w, "[ ] web"), [Command::PickFocus(2)]);
-        assert_eq!(click(&mut w, "Delete"), [key("d")]);
+        assert_eq!(click(&mut w, "Delete…"), [key("d")]);
         d.key("d");
         draw(&mut w, &d);
         assert_eq!(click(&mut w, "Delete"), [key("y")]);
@@ -1213,6 +1216,8 @@ mod tests {
         f.confirm = Some(crate::scripted::shell::Confirmation {
             tab: "one".into(),
             action: "post".into(),
+            label: "Post review".into(),
+            page: "Drafts".into(),
             effects: vec!["review.post: posts the review".into()],
             preview: "a line of the draft\n".repeat(30),
             token: None,
@@ -1222,8 +1227,9 @@ mod tests {
         for t in 0..3 {
             w.draw(f64::from(t));
         }
-        let places =
-            |w: &mut Window| ["Run `post`?", "Preview", "Run", "Cancel"].map(|t| w.find(t));
+        let places = |w: &mut Window| {
+            ["Post review?", "Preview", "Post review", "Go back"].map(|t| w.find(t))
+        };
         let before = places(&mut w);
         assert!(before.iter().all(Option::is_some), "{before:?}");
         click(&mut w, "Preview");

@@ -245,9 +245,14 @@ fn wizard(view: &ViewContext) -> Option<Value> {
 fn actions(view: &ViewContext) -> Option<Value> {
     let r = ui::Model::of(view).focused()?;
     let edit = ui::open(view, "edit", json!({ "value": ui::s(&r["value"]) }));
+    let reset = if ui::s(&r["scope"]) == "global" {
+        "Reset to default"
+    } else {
+        "Reset to inherited"
+    };
     ui::toolbar(vec![
         ui::merge(ui::button("Edit…", edit), json!({ "variant": "primary" })),
-        ui::button("Reset", json!({ "action": "reset", "rows": [r["id"]] })),
+        ui::button(reset, json!({ "action": "reset", "rows": [r["id"]] })),
     ])
 }
 

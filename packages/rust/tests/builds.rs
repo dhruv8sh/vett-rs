@@ -235,14 +235,20 @@ fn desktop_view_has_buttons_and_an_open_pane() {
     s.focus("b02-ok");
     buttons.clear();
     labels(&s.render(&mut h), &mut buttons);
-    assert_eq!(buttons, ["Run again", "Fetch files", "Copy command"]);
+    assert_eq!(buttons, ["Run again", "Fetch files…", "Copy command"]);
 
     s.focus("b03-run");
     buttons.clear();
     labels(&s.render(&mut h), &mut buttons);
     assert_eq!(
         buttons,
-        ["Cancel", "Run again", "Terminal", "Copy command", "Task"]
+        [
+            "Cancel build…",
+            "Run again",
+            "Terminal",
+            "Copy command",
+            "Go to task"
+        ]
     );
 
     s.press(&mut h, "c");
@@ -267,7 +273,7 @@ fn v_goes_to_the_task_of_a_build() {
             json!({ "tab": "page:tasks:tasks", "query": "id:fix" })
         );
         let tree = s.render(&mut h).to_string();
-        assert_eq!(tree.contains("\"Task\""), surface == Surface::Gui);
+        assert_eq!(tree.contains("\"Go to task\""), surface == Surface::Gui);
     }
 }
 

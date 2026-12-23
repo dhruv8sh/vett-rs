@@ -308,14 +308,14 @@ fn desktop_view_has_buttons_and_an_open_pane() {
     for w in [
         "Show mine",
         "Failing check",
-        "Board status",
+        "Set board status…",
         "Open on GitHub",
         "\"primary\"",
         "Overview",
     ] {
         assert!(tree.contains(w), "`{w}` in {tree}");
     }
-    assert!(!tree.contains("\"Merge\""), "blocked: {tree}");
+    assert!(!tree.contains("\"Merge…\""), "blocked: {tree}");
     for key in ["s", "m", "L", "I"] {
         s.press(&mut h, key);
         s.render(&mut h);
@@ -324,7 +324,7 @@ fn desktop_view_has_buttons_and_an_open_pane() {
     assert_eq!(s.press(&mut h, "2"), json!({ "pass": true }));
     s.focus(TWO);
     let tree = s.render(&mut h).to_string();
-    assert!(tree.contains("\"Ready\""));
+    assert!(tree.contains("\"Mark ready\""));
 }
 
 #[test]

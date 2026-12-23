@@ -644,7 +644,7 @@ fn actions(view: &ViewContext) -> Option<Value> {
         items.push(ui::link("Repository", uri));
     }
     items.push(button(
-        "Remove…",
+        "Remove project…",
         json!({ "action": "remove", "rows": [r["id"]] }),
     ));
     ui::toolbar(items)

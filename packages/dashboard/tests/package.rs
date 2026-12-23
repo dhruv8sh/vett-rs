@@ -322,7 +322,7 @@ fn desktop_view() {
         "Editor",
         "Sync tasks",
         "Repository",
-        "Remove…",
+        "Remove project…",
         "\"id\":\"cards\"",
     ] {
         assert!(tree.contains(wanted), "{wanted}: {tree}");

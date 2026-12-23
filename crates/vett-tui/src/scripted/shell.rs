@@ -297,6 +297,12 @@ impl ScriptedApp {
             .unwrap_or_default()
     }
 
+    /// What `action` of `tab` is called.
+    fn called(&self, tab: &TabId, action: &str) -> String {
+        let c = self.catalogue.as_ref();
+        c.map_or_else(|| action.to_owned(), |c| c.action_label(tab, action))
+    }
+
     /// The bar tab the active tab shows in: its parent for a sub-tab.
     fn active_slot(&self) -> Option<TabId> {
         let a = self.active.as_ref()?;
@@ -622,7 +628,7 @@ impl ScriptedApp {
             }
             ViewEvent::Confirm(c) => {
                 self.mode = Mode::ViewConfirm {
-                    title: c.title.clone(),
+                    title: self.called(&c.tab, &c.title),
                     preview: c.preview(),
                 };
                 self.view_confirm = Some(c);
@@ -1790,27 +1796,24 @@ impl ScriptedApp {
         }
         match &self.mode {
             Mode::Confirm {
+                tab,
                 action,
                 subject,
                 preview,
                 ..
             } => {
+                let label = self.called(tab, action);
                 // Only `y`, `N` or a key answers.
                 drawn.hit(area, Click::Nothing);
                 dialog(
                     frame,
                     &if subject.is_empty() {
-                        format!(" Confirm {action} ")
+                        format!(" {label}? ")
                     } else {
-                        format!(" Confirm {action}: {subject} ")
+                        format!(" {label}? {subject} ")
                     },
                     preview_lines(preview),
-                    Line::from(vec![
-                        Span::styled("y", key_style()),
-                        Span::from(" run   "),
-                        Span::styled("N", key_style()),
-                        Span::from(" cancel"),
-                    ]),
+                    answers(&label),
                     Style::new().yellow(),
                     &mut drawn,
                 );
@@ -1819,14 +1822,9 @@ impl ScriptedApp {
                 drawn.hit(area, Click::Nothing);
                 dialog(
                     frame,
-                    &format!(" Confirm {title} "),
+                    &format!(" {title}? "),
                     preview_lines(preview),
-                    Line::from(vec![
-                        Span::styled("y", key_style()),
-                        Span::from(" run   "),
-                        Span::styled("N", key_style()),
-                        Span::from(" cancel"),
-                    ]),
+                    answers(title),
                     Style::new().yellow(),
                     &mut drawn,
                 );
@@ -2526,6 +2524,16 @@ fn subject(rows: &[&Row], ids: &[RowId]) -> String {
             .unwrap_or_default(),
         many => format!("{} rows", many.len()),
     }
+}
+
+/// The answers to a question: do what is asked, or not.
+fn answers(label: &str) -> Line<'static> {
+    Line::from(vec![
+        Span::styled("y", key_style()),
+        Span::from(format!(" {label}   ")),
+        Span::styled("N", key_style()),
+        Span::from(" Go back"),
+    ])
 }
 
 /// How wide a dialog over `a` is.
