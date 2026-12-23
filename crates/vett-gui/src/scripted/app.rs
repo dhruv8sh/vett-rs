@@ -5,6 +5,9 @@ use std::time::Duration;
 
 use eframe::egui::{self, RichText, Ui};
 
+use vett_protocol::TabId;
+use vett_view::Pages;
+
 use super::keys;
 use super::render::{self, Cx, FormBuffers};
 use super::session::{Bridge, ToUi};
@@ -28,7 +31,22 @@ pub struct ScriptedApp {
     nav_collapsed: bool,
     /// The view area last reported.
     body_size: egui::Vec2,
+    /// The page clicked, until the session shows it.
+    going: Option<Going>,
 }
+
+struct Going {
+    to: TabId,
+    /// When it was clicked, in the window's time; set by the first frame after it.
+    since: Option<f64>,
+    /// The session's last frame, which is of another page.
+    before: Frame,
+}
+
+/// A page there sooner than this shows without a word about loading.
+const SAY_LOADING_SECS: f64 = 0.1;
+/// A click the session did not follow (the page is gone) is forgotten after this.
+const GIVE_UP_SECS: f64 = 3.0;
 
 const NAV_WIDE: f32 = 208.0;
 const NAV_NARROW: f32 = 60.0;
@@ -51,11 +69,55 @@ impl ScriptedApp {
             show_diagnostics: false,
             nav_collapsed: false,
             body_size: egui::Vec2::ZERO,
+            going: None,
         }
     }
 
     fn send(&self, c: Command) {
         let _ = self.bridge.commands.send(c);
+    }
+
+    /// Goes to a page that was clicked. It is highlighted from this frame on: neither the
+    /// session's answer nor the page's first drawing, which takes longest, is waited for.
+    fn go(&mut self, to: &TabId) {
+        self.send(Command::SelectTab(to.clone()));
+        if self.frame.active.as_ref() == Some(to) {
+            return;
+        }
+        let before = self.going.take().map(|g| g.before);
+        self.going = Some(Going {
+            to: to.clone(),
+            since: None,
+            before: before.unwrap_or_else(|| self.frame.clone()),
+        });
+        self.show_going();
+    }
+
+    /// Shows the page being gone to in place of the one the session sent.
+    fn show_going(&mut self) {
+        let Some(to) = self.going.as_ref().map(|g| g.to.clone()) else {
+            return;
+        };
+        let f = &mut self.frame;
+        if let Some(i) = f.pages.pages.iter().position(|(id, _)| *id == to) {
+            f.pages.shown = i;
+        } else {
+            f.slot = Some(to.clone());
+            f.pages = Pages::default();
+        }
+        f.active = Some(to);
+        f.body = Body::Loading;
+    }
+
+    /// Forgets a click that is answered, or that never will be.
+    fn arrive(&mut self, now: f64) {
+        let Some(g) = &mut self.going else { return };
+        let since = *g.since.get_or_insert(now);
+        if now - since > GIVE_UP_SECS
+            && let Some(g) = self.going.take()
+        {
+            self.frame = g.before;
+        }
     }
 
     fn pump(&mut self, ctx: &egui::Context) {
@@ -65,6 +127,14 @@ impl ScriptedApp {
                     let switched = f.active != self.frame.active;
                     let query_changed = f.query != self.frame.query || switched;
                     self.frame = *f;
+                    if let Some(g) = &mut self.going {
+                        if self.frame.active.as_ref() == Some(&g.to) {
+                            self.going = None;
+                        } else {
+                            g.before = self.frame.clone();
+                            self.show_going();
+                        }
+                    }
                     if query_changed {
                         self.query.clone_from(&self.frame.query);
                     }
@@ -196,7 +266,7 @@ impl ScriptedApp {
                 );
             }
             if resp.clicked() {
-                self.send(Command::SelectTab(id.clone()));
+                self.go(id);
             }
         }
         // Footer: diagnostics and collapse.
@@ -323,7 +393,10 @@ impl ScriptedApp {
         let mut out = Vec::new();
         render::page_switcher(ui, &self.frame, &mut out);
         for c in out {
-            self.send(c);
+            match c {
+                Command::SelectTab(id) => self.go(&id),
+                c => self.send(c),
+            }
         }
         for p in &self.frame.problems {
             ui.add_space(6.0);
@@ -766,10 +839,18 @@ fn spawn(command: &[std::ffi::OsString]) -> Option<()> {
 }
 
 impl eframe::App for ScriptedApp {
-    #[allow(clippy::too_many_lines, reason = "one frame, top to bottom")]
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        self.window(ui);
+    }
+}
+
+impl ScriptedApp {
+    /// Draws the whole window.
+    #[allow(clippy::too_many_lines, reason = "one frame, top to bottom")]
+    pub fn window(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
         self.pump(&ctx);
+        self.arrive(ctx.input(|i| i.time));
         self.keys(&ctx);
         let narrow = ctx.animate_bool_with_time_and_easing(
             egui::Id::unique("nav-collapse"),
@@ -814,6 +895,16 @@ impl eframe::App for ScriptedApp {
                     });
                 }
                 match &self.frame.body {
+                    // A loaded page is there within a frame or two: no flash of a spinner.
+                    Body::Loading
+                        if self
+                            .going
+                            .as_ref()
+                            .and_then(|g| g.since)
+                            .is_some_and(|s| now - s < SAY_LOADING_SECS) =>
+                    {
+                        ctx.request_repaint();
+                    }
                     Body::Loading => {
                         let c = ui.max_rect().center();
                         icons::spinner(
@@ -859,5 +950,139 @@ impl eframe::App for ScriptedApp {
         self.toasts(&ctx);
         self.confirm(&ctx);
         self.overlay(&ctx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vett_protocol::TabId;
+
+    struct Window {
+        app: ScriptedApp,
+        ctx: egui::Context,
+        sent: tokio::sync::mpsc::UnboundedReceiver<Command>,
+        session: std::sync::mpsc::Sender<ToUi>,
+        time: f64,
+    }
+
+    /// The bar `one two`; `one` is shown and has the pages `one` and `more`.
+    fn page(active: &str, text: &str) -> ToUi {
+        let slot = if active == "more" { "one" } else { active };
+        let mut f = Frame {
+            status: Status::Connected,
+            tabs: ["one", "two"]
+                .map(|t| (t.into(), t.to_uppercase()))
+                .to_vec(),
+            active: Some(active.into()),
+            slot: Some(slot.into()),
+            ..Frame::default()
+        };
+        if slot == "one" {
+            f.pages.pages = ["one", "more"].map(|t| (t.into(), t.to_owned())).to_vec();
+            f.pages.shown = usize::from(active == "more");
+        }
+        let tree = serde_json::json!({ "type": "text", "text": text });
+        f.body = Body::Tree(serde_json::from_value(tree).unwrap());
+        ToUi::Frame(Box::new(f))
+    }
+
+    impl Window {
+        fn new() -> Self {
+            let (commands, sent) = tokio::sync::mpsc::unbounded_channel();
+            let (session, updates) = std::sync::mpsc::channel();
+            let ctx = egui::Context::default();
+            theme::apply(&ctx);
+            let app = ScriptedApp::new(Bridge { commands, updates });
+            let mut w = Window {
+                app,
+                ctx,
+                sent,
+                session,
+                time: 0.0,
+            };
+            w.session.send(page("one", "first page")).unwrap();
+            w.draw(0.0);
+            w
+        }
+
+        /// The texts on screen `secs` later.
+        fn draw(&mut self, secs: f64) -> Vec<String> {
+            self.time += secs;
+            let size = egui::vec2(1280.0, 800.0);
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                time: Some(self.time),
+                ..Default::default()
+            };
+            let app = &mut self.app;
+            let mut o = self.ctx.run_ui(input, |ui| app.window(ui));
+            o.textures_delta.clear();
+            let mut out = Vec::new();
+            let mut left: Vec<_> = o.shapes.into_iter().map(|s| s.shape).collect();
+            while let Some(s) = left.pop() {
+                match s {
+                    egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                    egui::Shape::Vec(v) => left.extend(v),
+                    _ => {}
+                }
+            }
+            out
+        }
+
+        fn shows(&mut self, secs: f64, text: &str) -> bool {
+            self.draw(secs).iter().any(|t| t == text)
+        }
+    }
+
+    #[test]
+    fn a_click_on_a_tab_shows_at_once_and_says_loading_while_it_waits() {
+        let mut w = Window::new();
+        w.app.go(&TabId::from("two"));
+        assert!(!w.shows(0.0, "first page"), "the old page is gone");
+        assert_eq!(w.app.frame.slot, Some("two".into()), "highlighted");
+        // Not for the blink a loaded page takes.
+        assert!(!w.shows(0.01, "Loading"));
+        assert!(w.shows(0.2, "Loading"));
+        // A frame of before the click changes nothing.
+        w.session.send(page("one", "first page")).unwrap();
+        assert!(!w.shows(0.0, "first page"));
+        assert_eq!(w.app.frame.slot, Some("two".into()));
+        w.session.send(page("two", "second page")).unwrap();
+        assert!(w.shows(0.0, "second page"));
+        let went = std::iter::from_fn(|| w.sent.try_recv().ok());
+        let went = went.filter(|c| matches!(c, Command::SelectTab(_))).count();
+        assert_eq!(went, 1);
+    }
+
+    #[test]
+    fn a_page_of_the_tab_is_highlighted_at_once_too() {
+        let mut w = Window::new();
+        w.app.go(&TabId::from("more"));
+        w.draw(0.0);
+        assert_eq!(w.app.frame.slot, Some("one".into()));
+        assert_eq!(w.app.frame.pages.shown, 1);
+        w.app.go(&TabId::from("one"));
+        w.session.send(page("more", "more page")).unwrap();
+        assert!(!w.shows(0.0, "more page"), "clicked on since");
+        w.session.send(page("one", "first page")).unwrap();
+        assert!(w.shows(0.0, "first page"));
+    }
+
+    #[test]
+    fn a_click_that_leads_nowhere_gives_the_page_back() {
+        let mut w = Window::new();
+        w.app.go(&TabId::from("two"));
+        w.draw(0.0);
+        w.session.send(page("one", "first page")).unwrap();
+        assert!(!w.shows(1.0, "first page"));
+        assert!(w.shows(GIVE_UP_SECS, "first page"));
+    }
+
+    #[test]
+    fn the_page_already_shown_stays() {
+        let mut w = Window::new();
+        w.app.go(&TabId::from("one"));
+        assert!(w.shows(0.0, "first page"));
     }
 }
