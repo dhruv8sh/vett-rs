@@ -410,19 +410,19 @@ fn request_draft_editor(r: &Value, run_key: &str) -> Option<Value> {
             "draft_comments": r["draft_comments"],
             "included": r["included"],
         });
-        draft_editor(&run, run_key, "P post")
+        draft_editor(&run, run_key)
     })
 }
 
 /// The draft editor of the highlighted run, while it is open on that run.
-fn run_draft_editor(view: &ViewContext, keys: &str) -> Option<Value> {
+fn run_draft_editor(view: &ViewContext) -> Option<Value> {
     let r = Model::of(view).focused().filter(|r| editing(view, r))?;
-    Some(draft_editor(r, &s(&r["id"]), keys))
+    Some(draft_editor(r, &s(&r["id"])))
 }
 
 /// The draft editor: verdict, summary, and which comments are posted. Its save names the
 /// run: the cursor may have moved since it opened.
-fn draft_editor(r: &Value, run_key: &str, keys: &str) -> Value {
+fn draft_editor(r: &Value, run_key: &str) -> Value {
     let list = |cell: &Value| match v(cell) {
         Value::Array(a) => a,
         _ => Vec::new(),
@@ -442,8 +442,7 @@ fn draft_editor(r: &Value, run_key: &str, keys: &str) -> Value {
             json!({ "value": s(&r["summary"]) }),
         ),
     ];
-    let count = comments.len();
-    if count > 0 {
+    if !comments.is_empty() {
         fields.push(field_spec(
             "include",
             "comments to post",
@@ -452,11 +451,7 @@ fn draft_editor(r: &Value, run_key: &str, keys: &str) -> Value {
         ));
     }
     block(
-        Some(&format!(
-            "Draft of {} · {} ({count} comments) · {keys}",
-            s(&r["short_id"]),
-            s(&r["pr"])
-        )),
+        Some(&format!("Draft of {} · {}", s(&r["short_id"]), s(&r["pr"]))),
         form(
             "draft",
             fields,
@@ -494,7 +489,7 @@ fn run_actions(view: &ViewContext) -> Option<Value> {
 pub(crate) fn runs(view: &ViewContext) -> Value {
     let model = Model::of(view);
     let focused = model.focused();
-    let wizard = run_draft_editor(view, "P post · d discard");
+    let wizard = run_draft_editor(view);
     layout(
         view,
         Page {
@@ -548,7 +543,7 @@ pub(crate) fn drafts(view: &ViewContext) -> Value {
             ),
             actions: run_actions(view),
             detail: detail_open(view).then(|| draft_detail(view)),
-            wizard: run_draft_editor(view, "P post"),
+            wizard: run_draft_editor(view),
             ..Page::default()
         },
     )

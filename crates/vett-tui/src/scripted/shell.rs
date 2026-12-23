@@ -59,6 +59,10 @@ pub enum Out {
     Quit,
 }
 
+/// The keys that send a form from any of its fields. Terminals that cannot tell ctrl+enter
+/// from enter send `ctrl+j` for it, or have alt+enter.
+const SEND_KEYS: [&str; 3] = ["ctrl+enter", "ctrl+j", "alt+enter"];
+
 /// How long a success or information message stays.
 pub const NOTICE_TTL: Duration = Duration::from_secs(3);
 /// Two clicks on a row within this are a double click.
@@ -1219,7 +1223,11 @@ impl ScriptedApp {
                 form,
                 target,
                 text_x,
-            } => return self.click_form(&form, target, ev.column, text_x).await,
+                from,
+            } => {
+                let cell = ev.column.checked_sub(text_x);
+                return self.click_form(&form, target, cell, from).await;
+            }
             Click::Option {
                 form,
                 field,
@@ -1312,18 +1320,26 @@ impl ScriptedApp {
         self.form_key(ev, name).await.unwrap_or_default()
     }
 
-    async fn click_form(&mut self, form: &str, target: Target, x: u16, text_x: u16) -> Vec<Out> {
+    /// `cell`: where in the value it was clicked, which shows from its char `from` on.
+    async fn click_form(
+        &mut self,
+        form: &str,
+        target: Target,
+        cell: Option<u16>,
+        from: usize,
+    ) -> Vec<Out> {
         let Some((tab, field)) = self.focus_form(form, target) else {
             return Vec::new();
         };
         match field {
             Some(f) if matches!(f.kind, FieldKind::Text | FieldKind::Secret) => {
-                if x >= text_x {
+                if let Some(cell) = cell {
                     let v = field_value(&tab.view.form_values(form), &f);
                     let text = v.as_str().unwrap_or_default();
                     let secret = f.kind == FieldKind::Secret;
-                    let at = char_at(text, usize::from(x - text_x), secret);
-                    tab.ui.set_cursor(form, &f.key, at);
+                    let shown: String = text.chars().skip(from).collect();
+                    let at = char_at(&shown, usize::from(cell), secret);
+                    tab.ui.set_cursor(form, &f.key, from + at);
                 }
                 Vec::new()
             }
@@ -1515,6 +1531,21 @@ impl ScriptedApp {
             && tab.ui.focused(&tree).as_ref().is_some_and(in_busy)
         {
             return Some(Vec::new());
+        }
+        if SEND_KEYS.contains(&name) {
+            // The form with the keys, or the popup's when `esc` left its fields.
+            let popup = || tree.popup_forms().last().map(|f| (*f).to_owned());
+            let form = tab.ui.focused(&tree).map(|f| f.form).or_else(popup);
+            if let Some(form) = form {
+                if let Some(p) = tab.ui.popup.take()
+                    && let Some(o) = form_fields(&tree, &p.form)
+                        .and_then(|fs| fs.iter().find(|f| f.key == p.key))
+                        .and_then(|f| f.options.get(p.cursor))
+                {
+                    set(tab, &p.form, &p.key, Json::String(o.clone()));
+                }
+                return Some(self.submit(&id, &tree, &form));
+            }
         }
         if tab.ui.focus.is_none() {
             // Tab steps into the form when one is shown.

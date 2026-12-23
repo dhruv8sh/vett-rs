@@ -596,13 +596,20 @@ impl Widget for Checkbox<'_> {
     #[allow(clippy::many_single_char_names)]
     fn ui(self, ui: &mut Ui) -> Response {
         const SIDE: f32 = 18.0;
+        const ROW: f32 = 22.0;
         let g = (!self.label.is_empty()).then(|| {
-            ui.painter()
-                .layout_no_wrap(self.label.to_owned(), theme::ui_font(13.0), theme::text())
+            let room = (ui.max_rect().width() - SIDE - 8.0).max(80.0);
+            ui.painter().layout(
+                self.label.to_owned(),
+                theme::ui_font(13.0),
+                theme::text(),
+                room,
+            )
         });
-        let tw = g.as_ref().map_or(0.0, |g| g.size().x + 8.0);
-        let (rect, mut resp) =
-            ui.allocate_exact_size(vec2(SIDE + tw, SIDE.max(22.0)), Sense::click());
+        let size = g.as_ref().map_or(vec2(SIDE, ROW), |g| {
+            vec2(SIDE + 8.0 + g.size().x, ROW.max(g.size().y + 6.0))
+        });
+        let (rect, mut resp) = ui.allocate_exact_size(size, Sense::click());
         if resp.clicked() {
             *self.on = !*self.on;
             resp.mark_changed();
@@ -612,7 +619,8 @@ impl Widget for Checkbox<'_> {
             .animate_bool_with_time(resp.id.with("check"), *self.on, MOTION);
         let hover = hover_t(ui, &resp);
         let b = Rect::from_center_size(
-            pos2(rect.left() + SIDE / 2.0, rect.center().y),
+            // Beside the label's first line.
+            pos2(rect.left() + SIDE / 2.0, rect.top() + ROW / 2.0),
             Vec2::splat(SIDE),
         );
         let p = ui.painter();

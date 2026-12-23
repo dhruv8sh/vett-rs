@@ -35,11 +35,12 @@ pub enum Click {
     /// Shows page `index` (1-based) of a `tabs` with `select = { state_key }`.
     Page { state_key: String, index: usize },
     /// Focuses a form's target and uses it: places the text cursor (the text starts at
-    /// column `text_x`), opens a select, ticks a box, submits.
+    /// column `text_x` with its char `from`), opens a select, ticks a box, submits.
     Form {
         form: String,
         target: Target,
         text_x: u16,
+        from: usize,
     },
     /// Toggles an option of a form's `multi` field.
     Option {

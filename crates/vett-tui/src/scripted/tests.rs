@@ -763,7 +763,7 @@ async fn overlay_is_centred_over_its_base() {
     assert_eq!(buf[(10, 2)].symbol(), "┌", "{s}");
     assert_eq!(buf[(29, 6)].symbol(), "┘", "{s}");
     assert!(line_text(&buf, 2).contains("Sure?"), "{s}");
-    assert_eq!(find_text(&buf, "TOP"), Some((11, 3)));
+    assert_eq!(find_text(&buf, "TOP"), Some((12, 3)));
     // The base shows around it and is cleared under it.
     assert_eq!(buf[(0, 0)].symbol(), "x");
     assert_eq!(buf[(15, 4)].symbol(), " ");
@@ -3630,4 +3630,205 @@ async fn a_failing_component_shows_why_and_leaves_the_rest() {
         text.contains("it broke") && text.contains("below"),
         "{text}"
     );
+}
+
+// ------------------------------------------------------------------ sending a form
+
+fn sends() -> [KeyEvent; 3] {
+    [
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::CONTROL),
+        // What ctrl+enter is in terminals without the keyboard protocol, or what they have.
+        ctrl('j'),
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+    ]
+}
+
+#[tokio::test]
+async fn ctrl_enter_sends_the_form_from_any_field() {
+    for send in sends() {
+        for tabs in 0..=5 {
+            let mut h = connected().await;
+            h.app.key(ctrl('3')).await;
+            h.app.key(key('t')).await;
+            for _ in 0..tabs {
+                h.app.key(code(KeyCode::Tab)).await;
+            }
+            let out = h.app.key(send).await;
+            let [ClientMsg::Action(req)] = sent(&out)[..] else {
+                panic!("{send:?} after {tabs}: {out:?}")
+            };
+            assert_eq!(req.action, "create");
+            assert_eq!(req.args["title"], "t");
+        }
+    }
+}
+
+#[tokio::test]
+async fn ctrl_enter_takes_the_highlighted_option_of_an_open_list() {
+    let mut h = connected().await;
+    h.app.key(ctrl('3')).await;
+    h.app.key(key('t')).await;
+    h.app.key(code(KeyCode::Tab)).await;
+    h.app.key(code(KeyCode::Tab)).await;
+    h.app.key(code(KeyCode::Enter)).await;
+    h.app.key(code(KeyCode::Down)).await;
+    let out = h.app.key(sends()[0]).await;
+    let [ClientMsg::Action(req)] = sent(&out)[..] else {
+        panic!("{out:?}")
+    };
+    assert_eq!(req.args["kind"], "feat");
+}
+
+#[tokio::test]
+async fn ctrl_enter_says_what_is_missing() {
+    let mut h = connected().await;
+    h.app.key(ctrl('3')).await;
+    nothing(&h.app.key(sends()[0]).await);
+    let s = screen(&app_screen(&h.app, 70, 20).0);
+    assert!(s.contains("required field `title` is empty"), "{s}");
+}
+
+#[tokio::test]
+async fn ctrl_enter_sends_a_popup_once_even_after_esc_left_its_fields() {
+    let mut h = app_over(tui(&[("items", popup_view())])).await;
+    h.app
+        .connect(catalogue(1, vec![info("items", 0)]), Vec::new())
+        .await;
+    h.app
+        .server(ServerMsg::Snapshot(snap("items", 1, vec![row("a", "p")])))
+        .await;
+    nothing(&h.app.key(sends()[0]).await);
+    h.app.key(key('o')).await;
+    h.app.key(code(KeyCode::Esc)).await;
+    assert_eq!(h.app.active_tab().unwrap().ui.focus, None);
+    let out = h.app.key(sends()[0]).await;
+    assert!(matches!(sent(&out)[..], [ClientMsg::Action(_)]), "{out:?}");
+    nothing(&h.app.key(sends()[0]).await);
+}
+
+// ------------------------------------------------------------------ how a form looks
+
+/// A popup as packages make it: a titled block with a form.
+fn popup_of(fields: &Json) -> TuiWidget {
+    let tree = json!({ "type": "overlay", "width": 80, "height": 80,
+        "child": { "type": "text", "text": "the page behind" },
+        "top": { "type": "block", "title": "Start 1 review", "child": {
+            "type": "form", "id": "f", "fields": fields,
+            "submit": { "label": "Start", "action": "go" } } } });
+    ok(&tree.to_string())
+}
+
+fn focused_on(i: usize) -> FormUi {
+    FormUi {
+        focus: Some(i),
+        ..FormUi::default()
+    }
+}
+
+#[tokio::test]
+async fn a_popup_is_one_frame_as_tall_as_its_form_over_a_dimmed_page() {
+    let v = instance(snap("t", 1, vec![])).await;
+    let tree = popup_of(&json!([
+        { "key": "effort", "label": "effort", "kind": "select", "options": ["", "low"] },
+        { "key": "model", "label": "model", "kind": "text", "required": true },
+    ]));
+    let (buf, _) = draw_tree(&tree, &v, &focused_on(0), 80, 30);
+    let s = screen(&buf);
+    assert_eq!(s.matches('┌').count(), 1, "one frame:\n{s}");
+    let (x, y) = find_text(&buf, "Start 1 review").unwrap();
+    assert_eq!(buf[(x, y)].fg, Color::Cyan);
+    let rows = s.lines().filter(|l| l.contains('│')).count();
+    assert!((6..=10).contains(&rows), "{rows} rows:\n{s}");
+    let (x, y) = find_text(&buf, "the page behind").unwrap();
+    assert!(buf[(x, y)].modifier.contains(Modifier::DIM));
+
+    // An option that is empty text still shows as one.
+    assert!(s.contains("‹ – ›"), "{s}");
+    // Only the field with the keys is marked.
+    let (x, y) = find_text(&buf, "▌").unwrap();
+    assert_eq!(s.matches('▌').count(), 1, "{s}");
+    assert_eq!(find_text(&buf, "effort").unwrap().1, y);
+    assert_eq!(buf[(x, y)].fg, Color::Cyan);
+    // An empty text field shows where it is.
+    let (x, y) = find_text(&buf, "model*").unwrap();
+    assert!(
+        buf[(x + 12, y)].modifier.contains(Modifier::UNDERLINED),
+        "{s}"
+    );
+    // The way to send it stands beside the button.
+    let button = s.lines().find(|l| l.contains("[ Start ]")).unwrap();
+    assert!(button.contains("ctrl+enter"), "{s}");
+}
+
+#[tokio::test]
+async fn a_long_form_scrolls_to_the_field_and_keeps_its_button() {
+    let v = instance(snap("t", 1, vec![])).await;
+    let options: Vec<String> = (0..40).map(|i| format!("comment-{i}")).collect();
+    let tree = popup_of(&json!([
+        { "key": "summary", "label": "summary", "kind": "text" },
+        { "key": "include", "label": "include", "kind": "multi", "options": options },
+    ]));
+    let (buf, _) = draw_tree(&tree, &v, &focused_on(0), 60, 16);
+    let s = screen(&buf);
+    assert!(s.contains("summary") && s.contains("[ Start ]"), "{s}");
+    assert!(s.contains("more ↓"), "{s}");
+    assert!(!s.contains("comment-30"), "{s}");
+
+    let mut ui = focused_on(1);
+    ui.options.insert(("f".into(), "include".into()), 30);
+    let (buf, drawn) = draw_tree(&tree, &v, &ui, 60, 16);
+    let s = screen(&buf);
+    assert!(s.contains("comment-30") && s.contains("[ Start ]"), "{s}");
+    assert!(!s.contains("summary"), "{s}");
+    // A click lands on the option drawn there.
+    let (x, y) = find_text(&buf, "comment-30").unwrap();
+    let hit = drawn
+        .hits
+        .iter()
+        .rev()
+        .find(|h| h.area.contains((x, y).into()));
+    assert!(
+        matches!(hit.unwrap().click, Click::Option { option: 30, .. }),
+        "{hit:?}"
+    );
+}
+
+#[tokio::test]
+async fn long_text_stays_visible_at_its_cursor() {
+    let mut v = instance(snap("t", 1, vec![])).await;
+    let tree = ok(r#"{ "type": "form", "id": "f",
+        "fields": [{ "key": "a", "label": "a", "kind": "text" }, { "key": "b", "label": "b", "kind": "text" }],
+        "submit": { "label": "Go", "action": "go" } }"#);
+    let long: String = ('a'..='z').chain('A'..='Z').collect();
+    v.form_set("f", "a", json!(long)).unwrap();
+    let (buf, _) = draw_tree(&tree, &v, &focused_on(0), 30, 10);
+    let s = screen(&buf);
+    assert!(s.contains("XYZ") && !s.contains("abc"), "{s}");
+    let (buf, _) = draw_tree(&tree, &v, &focused_on(1), 30, 10);
+    let s = screen(&buf);
+    assert!(s.contains("abc") && s.contains('…'), "{s}");
+}
+
+#[tokio::test]
+async fn a_click_in_scrolled_text_puts_the_cursor_there() {
+    let mut h = connected().await;
+    h.app.key(ctrl('3')).await;
+    for c in ('a'..='z').chain('A'..='Z') {
+        h.app.key(key(c)).await;
+    }
+    let left = MouseEventKind::Down(MouseButton::Left);
+    let mut t = Terminal::new(TestBackend::new(40, 20)).unwrap();
+    let mut drawn = Drawn::default();
+    t.draw(|f| drawn = h.app.draw(f)).unwrap();
+    let (x, y) = find_text(t.backend().buffer(), "XYZ").unwrap();
+    let ev = crossterm::event::MouseEvent {
+        kind: left,
+        column: x,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    };
+    h.app.mouse(ev, &drawn.hits).await;
+    h.app.key(key('_')).await;
+    let title = h.app.active_tab().unwrap().view.form_values("new")["title"].clone();
+    assert!(title.as_str().unwrap().ends_with("W_XYZ"), "{title}");
 }

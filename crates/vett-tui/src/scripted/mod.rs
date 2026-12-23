@@ -9,6 +9,7 @@
 
 pub mod cells;
 pub mod form;
+mod form_view;
 pub mod keys;
 pub mod launch;
 pub mod mouse;

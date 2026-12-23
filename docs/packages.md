@@ -93,6 +93,11 @@ switcher (under the bar in the TUI, under the header in the desktop app): `[` an
 itself, and the switcher names the pair that works), and a digit picks one. `key` is pressed
 with `ctrl`. Tabs do not nest.
 
+`ctrl+enter` sends a form from any of its fields, in a popup also when none has the keys. A
+terminal has to tell it from `enter` (kitty, Ghostty, WezTerm, foot and Alacritty do); in the
+others use `alt+enter`. In the terminal a popup whose whole content is a form is as tall as
+that form, and a titled `block` in an `overlay` is the popup itself.
+
 While a form's action runs, vett shows `ACTION: in progress…` in place of its button and the
 form takes no input; in a popup nothing else does either, except `esc`, which hides the popup
 while the action goes on. A package's command that does not answer at once shows the same way

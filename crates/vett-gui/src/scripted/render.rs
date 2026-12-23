@@ -1357,10 +1357,24 @@ fn table_cell(
     open
 }
 
+/// The longest option, in chars, that shares its line with others.
+const SHORT_OPTION: usize = 28;
+
+/// Whether ctrl+enter (or cmd+enter) was just pressed.
+fn sends(ui: &Ui) -> bool {
+    let send = |e: &egui::Event| {
+        matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, modifiers, .. }
+            if modifiers.ctrl || modifiers.command)
+    };
+    ui.input(|i| i.events.iter().any(send))
+}
+
 #[allow(clippy::too_many_lines, reason = "one arm per field kind")]
 fn form(ui: &mut Ui, id: &str, fields: &[Field], submit: &Submit, cx: &mut Cx<'_>) {
     let values = cx.frame.forms.get(id).cloned().unwrap_or_default();
     let busy = cx.frame.busy_forms.get(id);
+    // Whether a field of it has the keys; a dialog's form has them anyway.
+    let mut typing = ui.layer_id().order != egui::Order::Background;
     ui.push_id(("form", id), |ui| {
         if busy.is_some() {
             ui.disable();
@@ -1390,7 +1404,9 @@ fn form(ui: &mut Ui, id: &str, fields: &[Field], submit: &Submit, cx: &mut Cx<'_
                     FieldKind::Text | FieldKind::Secret => {
                         let buf = cx.forms.text.entry(k).or_default();
                         let w = ui.available_width();
-                        if c::text_field(ui, buf, "", f.kind == FieldKind::Secret, w).changed() {
+                        let field = c::text_field(ui, buf, "", f.kind == FieldKind::Secret, w);
+                        typing |= field.has_focus() || field.lost_focus();
+                        if field.changed() {
                             let v = Json::String(buf.clone());
                             set(cx, v);
                         }
@@ -1403,9 +1419,11 @@ fn form(ui: &mut Ui, id: &str, fields: &[Field], submit: &Submit, cx: &mut Cx<'_
                             .to_owned();
                         let mut pick = None;
                         let w = ui.available_width();
-                        c::select(("form-select", id, &f.key), &cur, w).show_ui(ui, |ui| {
+                        // An option may be the empty text.
+                        let name = |o: &str| if o.is_empty() { "–" } else { o }.to_owned();
+                        c::select(("form-select", id, &f.key), &name(&cur), w).show_ui(ui, |ui| {
                             for o in f.options.iter().flatten() {
-                                if ui.selectable_label(*o == cur, o).clicked() {
+                                if ui.selectable_label(*o == cur, name(o)).clicked() {
                                     pick = Some(o.clone());
                                 }
                             }
@@ -1431,7 +1449,15 @@ fn form(ui: &mut Ui, id: &str, fields: &[Field], submit: &Submit, cx: &mut Cx<'_
                             })
                             .unwrap_or_default();
                         let mut next = None;
-                        ui.horizontal_wrapped(|ui| {
+                        // Words share lines; sentences (review comments) have their own.
+                        let words = |o: &String| o.chars().count() <= SHORT_OPTION;
+                        let layout = if f.options.iter().flatten().all(words) {
+                            Layout::left_to_right(Align::Center).with_main_wrap(true)
+                        } else {
+                            Layout::top_down(Align::Min)
+                        };
+                        let size = Vec2::new(ui.available_width(), 0.0);
+                        ui.allocate_ui_with_layout(size, layout, |ui| {
                             for o in f.options.iter().flatten() {
                                 let mut on = cur.contains(o);
                                 if check_box(ui, &mut on, o).changed() {
@@ -1464,10 +1490,19 @@ fn form(ui: &mut Ui, id: &str, fields: &[Field], submit: &Submit, cx: &mut Cx<'_
         });
         return;
     }
-    if ui
-        .add(Button::primary(&submit.label).icon(Icon::Check))
-        .clicked()
-    {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().rect_filled(r, 0.0, theme::line());
+    ui.add_space(c::space::SM);
+    let clicked = ui
+        .horizontal(|ui| {
+            let button = ui.add(Button::primary(&submit.label).icon(Icon::Check));
+            ui.add(c::Kbd("Ctrl+Enter", false));
+            button.clicked()
+        })
+        .inner;
+    // Not under a question this form's action raised.
+    let asked = cx.frame.confirm.is_some() || cx.frame.overlay.is_some();
+    if clicked || (typing && !asked && sends(ui)) {
         cx.out.push(Command::FormSubmit {
             form: id.to_owned(),
             action: submit.action.clone(),
@@ -1934,6 +1969,75 @@ mod tests {
                 action: "create".into(),
                 args: json!({ "kind": "task" })
             }]
+        );
+    }
+
+    fn ctrl_enter() -> egui::RawInput {
+        let modifiers = egui::Modifiers::CTRL;
+        egui::RawInput {
+            events: vec![
+                egui::Event::ModifiersChanged(modifiers),
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn ctrl_enter_sends_the_form_of_a_dialog() {
+        let mut f = form_frame();
+        let send = [Command::FormSubmit {
+            form: "new".into(),
+            action: "create".into(),
+            args: json!({ "kind": "task" }),
+        }];
+        // In a page it needs a field of the form to have the keys.
+        assert_eq!(draw(&f, ctrl_enter()).1, []);
+        let title = find(&f, "Title *") + Vec2::new(0.0, 26.0);
+        let mut typing = click_at(title, egui::Modifiers::NONE);
+        typing.events.extend(ctrl_enter().events);
+        assert_eq!(draw(&f, typing).1, send);
+
+        let Body::Tree(form) = &f.body else { panic!() };
+        let form = form.clone();
+        f.body = Body::Tree(GuiWidget::Overlay {
+            child: Node(Box::new(GuiWidget::Spacer { size: None })),
+            top: Node(Box::new(form)),
+            width: None,
+            height: None,
+            title: Some("New".into()),
+        });
+        let (texts, out, _) = draw(&f, ctrl_enter());
+        assert_eq!(out, send);
+        assert!(has(&texts, "Ctrl+Enter"), "{texts:?}");
+        // Not again while it runs, nor under a question it raised.
+        f.busy_forms
+            .insert("new".into(), "create: in progress…".into());
+        assert_eq!(draw(&f, ctrl_enter()).1, []);
+        f.busy_forms.clear();
+        f.overlay = Some(crate::scripted::shell::Overlay::Help(Vec::new()));
+        assert_eq!(draw(&f, ctrl_enter()).1, []);
+    }
+
+    /// Review comments are sentences: each has its own line, inside the dialog.
+    #[test]
+    fn long_options_go_below_each_other_and_wrap() {
+        let long = |c: char| format!("src/{c}.rs:3 major: {}", "words ".repeat(60));
+        let options = [long('a'), long('b')];
+        let f = frame_with(&json!({ "type": "form", "id": "f", "fields": [
+            { "key": "include", "label": "Comments", "kind": "multi", "options": options }],
+            "submit": { "label": "Save", "action": "save" } }));
+        let (a, b) = (find(&f, "src/a.rs"), find(&f, "src/b.rs"));
+        assert!(a.y + 20.0 < b.y, "{a:?} {b:?}");
+        assert!(
+            a.x < screen().width() && b.x < screen().width(),
+            "{a:?} {b:?}"
         );
     }
 

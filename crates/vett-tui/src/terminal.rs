@@ -1,7 +1,7 @@
 //! Raw mode + alternate screen + mouse capture, always restored: on drop, on panic, and
 //! around suspended commands (an `$EDITOR` gets the plain terminal, mouse included).
 
-use std::io::{self, Stdout};
+use std::io::{self, Stdout, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once};
 use std::thread::ThreadId;
@@ -9,6 +9,7 @@ use std::thread::ThreadId;
 use crossterm::cursor::{Hide, Show};
 use crossterm::event::{
     DisableFocusChange, DisableMouseCapture, EnableFocusChange, EnableMouseCapture,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use crossterm::execute;
 use crossterm::terminal::{
@@ -37,33 +38,46 @@ fn is_owner_thread() -> bool {
 fn enter() -> io::Result<()> {
     enable_raw_mode()?;
     ACTIVE.store(true, Ordering::SeqCst);
+    enter_codes(&mut io::stdout())
+}
+
+fn enter_codes(out: &mut impl Write) -> io::Result<()> {
     // Focus reports tell when the pointer has likely left the terminal (no mouse event does).
     execute!(
-        io::stdout(),
+        out,
         EnterAlternateScreen,
         EnableMouseCapture,
         EnableFocusChange,
+        // Tells ctrl+enter from enter; terminals that cannot ignore it.
+        PushKeyboardEnhancementFlags(
+            KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS
+        ),
         Hide
+    )
+}
+
+fn leave_codes(out: &mut impl Write) -> io::Result<()> {
+    execute!(
+        out,
+        PopKeyboardEnhancementFlags,
+        DisableFocusChange,
+        DisableMouseCapture,
+        LeaveAlternateScreen,
+        Show
     )
 }
 
 /// Leaves TUI mode if active. Safe to call any number of times, from any thread.
 pub fn restore() {
     if ACTIVE.swap(false, Ordering::SeqCst) {
-        let _ = execute!(
-            io::stdout(),
-            DisableFocusChange,
-            DisableMouseCapture,
-            LeaveAlternateScreen,
-            Show
-        );
+        let _ = leave_codes(&mut io::stdout());
         let _ = disable_raw_mode();
     }
 }
 
 /// Adds a crash to the file at `log`.
 fn note_crash(log: &std::path::Path, what: &str) -> io::Result<()> {
-    use std::io::Write as _;
     if let Some(dir) = log.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -146,6 +160,21 @@ impl Drop for TerminalGuard {
 
 #[cfg(test)]
 mod tests {
+    /// Asked for on the TUI's own screen, given back before leaving it: terminals keep the
+    /// setting per screen.
+    #[test]
+    fn keys_are_told_apart_only_while_the_tui_shows() {
+        let codes = |f: fn(&mut Vec<u8>) -> std::io::Result<()>| {
+            let mut out = Vec::new();
+            f(&mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let (on, off) = (codes(super::enter_codes), codes(super::leave_codes));
+        let at = |s: &str, code: &str| s.find(code).unwrap_or_else(|| panic!("{code} in {s:?}"));
+        assert!(at(&on, "\x1b[?1049h") < at(&on, "\x1b[>5u"));
+        assert!(at(&off, "\x1b[<1u") < at(&off, "\x1b[?1049l"));
+    }
+
     #[test]
     fn crashes_add_up_in_their_log() {
         let home = tempfile::tempdir().unwrap();
