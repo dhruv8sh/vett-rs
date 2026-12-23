@@ -3,6 +3,9 @@
 pub(crate) mod model;
 mod views;
 
+pub(crate) use model::action;
+pub(crate) use views::{assign_fields, comment_fields};
+
 use std::sync::Arc;
 
 use serde_json::{Map, Value};

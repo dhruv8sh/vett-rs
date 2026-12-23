@@ -340,6 +340,21 @@ fn detail(view: &ViewContext) -> Value {
 
 // ---------------------------------------------------------------- wizards
 
+pub(crate) fn assign_fields() -> Vec<Value> {
+    let required = json!({ "required": true });
+    vec![field_spec(
+        "add",
+        "logins (space separated)",
+        "text",
+        required,
+    )]
+}
+
+pub(crate) fn comment_fields() -> Vec<Value> {
+    let required = json!({ "required": true });
+    vec![field_spec("body", "comment (markdown)", "text", required)]
+}
+
 #[allow(clippy::too_many_lines, reason = "one arm per wizard")]
 fn wizard(view: &ViewContext) -> Option<Value> {
     let model = Model::of(view);
@@ -433,13 +448,7 @@ fn wizard(view: &ViewContext) -> Option<Value> {
                 None,
             )
         }
-        "assign" => boxed(
-            many("Assign"),
-            "assign",
-            vec![text_field("add", "logins (space separated)", required())],
-            "Assign",
-            None,
-        ),
+        "assign" => boxed(many("Assign"), "assign", assign_fields(), "Assign", None),
         "status" => boxed(
             format!(
                 "Board status of {} (now: {})",
@@ -458,7 +467,7 @@ fn wizard(view: &ViewContext) -> Option<Value> {
         "comment" => boxed(
             format!("Comment on {}", reference(r)),
             "comment",
-            vec![text_field("body", "comment (markdown)", required())],
+            comment_fields(),
             "Post comment",
             None,
         ),

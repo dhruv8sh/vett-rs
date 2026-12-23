@@ -8,6 +8,10 @@ mod tabs;
 mod tui;
 mod view;
 
+pub(crate) use actions::{draft_or_create, given, item_action};
+pub(crate) use tabs::project_names;
+pub(crate) use view::item_fields;
+
 use serde_json::Value;
 use vett_sdk::protocol::{Declaration, Error, ViewContext};
 use vett_sdk::tui::Cells;

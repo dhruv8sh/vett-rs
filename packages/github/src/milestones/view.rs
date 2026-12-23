@@ -374,51 +374,51 @@ fn item_detail(r: Option<&Value>, surface: Surface) -> Value {
     block(Some(&heading), col(children, sizes), None)
 }
 
-fn item_wizard(model: Model<'_>, mode: &str) -> Option<Value> {
-    let r = model.focused()?;
-    let what = format!("{}#{}", s(&r["repo"]), s(&r["number"]));
+/// The fields and submit label of the form of an item's action `mode`, prefilled from `r`.
+pub(crate) fn item_fields(r: &Value, mode: &str) -> Option<(Vec<Value>, &'static str)> {
     Some(match mode {
-        "milestone" => wizard(
-            &format!("Milestone of {what}"),
-            "milestone",
+        "milestone" => (
             vec![input(
                 "milestone",
                 "milestone (empty: none)",
                 json!({ "value": s(&r["milestone"]) }),
             )],
             "Set milestone",
-            None,
         ),
-        "labels" => wizard(
-            &format!("Labels of {what}: {}", s(&r["labels"])),
-            "labels",
+        "labels" => (
             vec![input("edit", "+add -remove", json!({ "required": true }))],
             "Change labels",
-            None,
         ),
-        "parent" => wizard(
-            &format!("Parent of {what}"),
-            "parent",
+        "parent" => (
             vec![input(
                 "parent",
                 "parent issue #",
                 json!({ "value": s(&r["parent"]), "required": true }),
             )],
             "Set parent",
-            None,
         ),
-        "blocker" => wizard(
-            &format!("Blockers of {what}: {}", s(&r["blocked_by"])),
-            "blocker",
+        "blocker" => (
             vec![
                 input("by", "issue #", json!({ "required": true })),
                 check("blocked", "blocked by it (off: remove)", true),
             ],
             "Save blocker",
-            None,
         ),
         _ => return None,
     })
+}
+
+fn item_wizard(model: Model<'_>, mode: &str) -> Option<Value> {
+    let r = model.focused()?;
+    let what = format!("{}#{}", s(&r["repo"]), s(&r["number"]));
+    let (fields, label) = item_fields(r, mode)?;
+    let heading = match mode {
+        "milestone" => format!("Milestone of {what}"),
+        "labels" => format!("Labels of {what}: {}", s(&r["labels"])),
+        "parent" => format!("Parent of {what}"),
+        _ => format!("Blockers of {what}: {}", s(&r["blocked_by"])),
+    };
+    Some(wizard(&heading, mode, fields, label, None))
 }
 
 fn primary(label: &str, effect: Value) -> Value {
