@@ -60,7 +60,7 @@ fn primitives(name: &str, args: &Value) -> Result<Value, Error> {
 }
 
 fn host() -> FakeHost {
-    FakeHost::start(Prs, primitives)
+    FakeHost::start(Prs::default(), primitives)
 }
 
 const ONE: &str = "o/vett#1";

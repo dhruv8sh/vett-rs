@@ -24,7 +24,7 @@ const RULES: [(&str, &str, &str); 5] = [
 const PAGES: [&str; 3] = ["Overview", "Checks", "Labels"];
 
 /// Key, command, short name, help.
-const ITEM_KEYS: [(&str, &str, &str, &str); 13] = [
+const ITEM_KEYS: [(&str, &str, &str, &str); 14] = [
     ("o", "open", "open", "open the PR in the browser"),
     (
         "f",
@@ -50,6 +50,12 @@ const ITEM_KEYS: [(&str, &str, &str, &str); 13] = [
         "merge",
         "merge",
         "merge the PR (asks first); not for drafts or conflicting PRs",
+    ),
+    (
+        "T",
+        "train",
+        "merge train",
+        "put the selected PRs in the merge train",
     ),
     ("A", "assign", "assign", "add assignees to the selected PRs"),
     (
@@ -165,6 +171,7 @@ fn key_line(r: &Value) -> String {
         ("s", "review", ""),
         ("V", "review runs", ""),
         ("M", "merge", "merge"),
+        ("T", "merge train", ""),
         ("d", "draft/ready", ""),
         ("A", "assign", ""),
         ("B", "board status", "status"),
@@ -508,6 +515,7 @@ fn actions(view: &ViewContext) -> Option<Value> {
     if blocked(r, "merge").is_none() {
         items.push(opens("Merge…", "merge"));
     }
+    items.push(runs("Add to the merge train", "train"));
     let ready = if cell(r, "stage") == "draft" {
         "Mark ready"
     } else {
@@ -615,12 +623,12 @@ pub(crate) fn command(name: &str, view: &ViewContext) -> Result<Value, Error> {
         "board_status" => guarded(view, "status", |r| {
             open(view, "status", json!({ "status": cell(r, "status") }))
         }),
-        "draft" => {
+        "draft" | "train" => {
             let model = Model::of(view);
             if model.focused().is_none() && model.selected().is_empty() {
                 notify("nothing selected")
             } else {
-                json!({ "action": "draft" })
+                json!({ "action": name })
             }
         }
         "milestone" => opener(

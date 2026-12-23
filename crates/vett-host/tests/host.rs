@@ -452,6 +452,27 @@ async fn a_changed_binary_needs_approval_again() {
     host.shutdown().await;
 }
 
+/// A package keeps its data beside its binary (the merge train's order does).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_package_may_write_its_own_files_beside_the_binary() {
+    let h = H::new();
+    let dir = h.package("a", &[]);
+    let host = h.start(timings()).await;
+    let pid = call(&host, "a.pid", Value::Null).await.unwrap();
+    let generation = host.status().generation;
+    for n in 0..3 {
+        fs::write(dir.join("data.json.tmp"), n.to_string()).unwrap();
+        fs::rename(dir.join("data.json.tmp"), dir.join("data.json")).unwrap();
+        // The watcher acts on a change it saw twice.
+        tokio::time::sleep(timings().watch * 3).await;
+    }
+    host.reload().await;
+    assert_eq!(status(&host, "a").state, PackageState::Running);
+    assert_eq!(host.status().generation, generation);
+    assert_eq!(call(&host, "a.pid", Value::Null).await.unwrap(), pid);
+    host.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn calling_a_package_and_adding_to_it_are_declared_and_approved() {
     let h = H::new();

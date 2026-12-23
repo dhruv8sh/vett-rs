@@ -19,15 +19,23 @@ pub use prs::Prs;
 pub use releases::Releases;
 pub use reviews::{DRAFTS, REQUESTS, RUNS, Reviews};
 pub use stacks::Stacks;
-pub use train::Train;
+use std::path::PathBuf;
+use std::sync::Arc;
+
 use vett_sdk::Parts;
 
 /// The package's `package.ron`, as vett installs it.
 pub const MANIFEST: &str = include_str!("../package.ron");
 
 pub fn package() -> Parts {
+    package_in(std::env::var_os("VETT_PACKAGE_DIR").map(PathBuf::from))
+}
+
+/// [`package`] with its directory, where the merge train's order is saved.
+pub fn package_in(dir: Option<PathBuf>) -> Parts {
+    let train = Arc::new(train::Store::new(dir));
     Parts::new()
-        .with(&["prs"], &[], Prs)
+        .with(&["prs"], &[], Prs::new(train.clone()))
         .with(
             &[REQUESTS, RUNS, DRAFTS],
             &["start_reviews", "set_review_guide", "forget_review_guide"],
@@ -39,7 +47,7 @@ pub fn package() -> Parts {
             Milestones,
         )
         .with(&["stacks"], &[], Stacks::default())
-        .with(&["train"], &[], Train)
+        .with(&["train"], &[], train::Train::new(train))
         .with(&["issues"], &[], Issues)
         .with(&["board"], &[], Board)
         .with(&["ci"], &[], Ci)
