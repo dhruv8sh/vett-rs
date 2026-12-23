@@ -1192,7 +1192,7 @@ fn table(
         c::empty_state(ui, Icon::Folder, text, None, data.loading);
         return;
     }
-    if let Some(rows) = wheel(ui) {
+    if let Some(rows) = wheel(ui, cx.frame.active.as_ref()) {
         cx.out.push(Command::Wheel(rows));
     }
     let cols = table_columns(data, keys);
@@ -1329,7 +1329,7 @@ fn table(
 
 /// The rows the wheel turned over the table about to be drawn in `ui`. As in the terminal it
 /// moves the cursor, which the view follows, so the table must not scroll by itself too.
-fn wheel(ui: &Ui) -> Option<isize> {
+fn wheel(ui: &Ui, page: Option<&vett_protocol::TabId>) -> Option<isize> {
     if !ui.rect_contains_pointer(ui.available_rect_before_wrap()) {
         return None;
     }
@@ -1351,11 +1351,13 @@ fn wheel(ui: &Ui) -> Option<isize> {
         };
         i.events.iter().filter_map(rows).sum()
     });
-    // A trackpad sends less than a row at a time.
+    // A trackpad sends less than a row at a time; what is left over is for this page only.
     let id = egui::Id::unique("table-wheel");
-    let sum = turned + ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
+    let left = ui.data(|d| d.get_temp::<(Option<vett_protocol::TabId>, f32)>(id));
+    let left = left.filter(|(of, _)| of.as_ref() == page);
+    let sum = turned + left.map_or(0.0, |(_, rows)| rows);
     let whole = sum.trunc();
-    ui.data_mut(|d| d.insert_temp(id, sum - whole));
+    ui.data_mut(|d| d.insert_temp(id, (page.cloned(), sum - whole)));
     #[allow(clippy::cast_possible_truncation, reason = "a few rows")]
     let rows = whole as isize;
     (rows != 0).then_some(rows)
@@ -2153,6 +2155,107 @@ mod tests {
         }
         let (_, out, _) = draw(&f, wheel_at(egui::pos2(-50.0, -50.0), Line, -1.0));
         assert_eq!(out, [], "elsewhere");
+    }
+
+    /// What `frames` send, drawn one after another in one window.
+    fn draw_each(frames: Vec<(&Frame, egui::RawInput)>) -> Vec<Vec<Command>> {
+        let ctx = egui::Context::default();
+        let mut forms = FormBuffers::default();
+        let quiet = frames.first().map(|(f, _)| (*f, egui::RawInput::default()));
+        let mut sent = Vec::new();
+        for (frame, input) in quiet.into_iter().chain(frames) {
+            forms.sync(frame);
+            let mut out = Vec::new();
+            let input = egui::RawInput {
+                screen_rect: Some(screen()),
+                ..input
+            };
+            let mut o = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    if let Body::Tree(t) = &frame.body {
+                        let mut cx = Cx {
+                            frame,
+                            forms: &mut forms,
+                            out: &mut out,
+                            now: "2026-12-19T12:00:00Z".parse().unwrap(),
+                        };
+                        widget(ui, t, &mut cx);
+                    }
+                });
+            });
+            o.textures_delta.clear();
+            sent.push(out);
+        }
+        sent.split_off(1)
+    }
+
+    #[test]
+    fn a_trackpads_small_steps_add_up_in_both_directions() {
+        use egui::MouseWheelUnit::{Page, Point};
+        let f = table_frame();
+        let on = find(&f, "Name") + egui::vec2(0.0, 40.0);
+        let turn = |steps: &[f32]| -> Vec<isize> {
+            let frames = steps.iter().map(|y| (&f, wheel_at(on, Point, *y)));
+            let sent = draw_each(frames.collect());
+            let rows = sent.iter().map(|out| match out[..] {
+                [] => 0,
+                [Command::Wheel(n)] => n,
+                _ => panic!("{out:?}"),
+            });
+            rows.collect()
+        };
+        assert_eq!(turn(&[-20.0, -20.0, -20.0, -20.0]), [0, 1, 0, 1]);
+        assert_eq!(
+            turn(&[-20.0, 20.0, 20.0, 20.0]),
+            [0, 0, 0, -1],
+            "turned back"
+        );
+        let sent = draw_each(vec![(&f, wheel_at(on, Page, -1.0))]);
+        assert_eq!(sent, [[Command::Wheel(10)]]);
+    }
+
+    #[test]
+    fn what_the_wheel_left_over_stays_with_its_page() {
+        use egui::MouseWheelUnit::Point;
+        let [mut one, mut two] = [table_frame(), table_frame()];
+        one.active = Some("one".into());
+        two.active = Some("two".into());
+        let on = find(&one, "Name") + egui::vec2(0.0, 40.0);
+        let sent = draw_each(vec![
+            (&one, wheel_at(on, Point, -30.0)),
+            (&two, wheel_at(on, Point, -30.0)),
+        ]);
+        assert_eq!(sent, [[], []]);
+    }
+
+    #[test]
+    fn the_wheel_with_a_modifier_is_not_for_the_table() {
+        let f = table_frame();
+        let on = find(&f, "Name") + egui::vec2(0.0, 40.0);
+        for held in [egui::Modifiers::CTRL, egui::Modifiers::SHIFT] {
+            let mut input = wheel_at(on, egui::MouseWheelUnit::Line, -1.0);
+            for e in &mut input.events {
+                if let egui::Event::MouseWheel { modifiers, .. } = e {
+                    *modifiers = held;
+                }
+            }
+            assert_eq!(draw_each(vec![(&f, input)]), [[]], "{held:?}");
+        }
+    }
+
+    #[test]
+    fn the_wheel_turns_the_table_under_it_and_only_there() {
+        let body = json!({ "type": "split", "dir": "h", "ratio": 0.5,
+            "a": { "type": "table" },
+            "b": { "type": "scroll", "child": { "type": "text", "text": "the side" } } });
+        let f = Frame {
+            table: table_frame().table,
+            ..frame_with(&body)
+        };
+        let line = |at| wheel_at(at, egui::MouseWheelUnit::Line, -1.0);
+        let on = find(&f, "Name") + egui::vec2(0.0, 40.0);
+        assert_eq!(draw_each(vec![(&f, line(on))]), [[Command::Wheel(1)]]);
+        assert_eq!(draw_each(vec![(&f, line(find(&f, "the side")))]), [[]]);
     }
 
     #[test]

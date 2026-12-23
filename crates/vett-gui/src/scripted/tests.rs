@@ -1890,3 +1890,134 @@ async fn a_packages_own_command_shows_while_it_runs() {
         assert_eq!(s.frame().await.progress.as_deref(), wanted);
     }
 }
+
+#[tokio::test]
+async fn a_page_that_failed_out_of_sight_says_so_when_opened() {
+    let mut s = shell().await;
+    let mut failed = snap("other", 1, &[]);
+    failed.error = Some(vett_protocol::ModelError {
+        message: "GitHub is down".into(),
+        kind: None,
+    });
+    s.server(ServerMsg::Snapshot(failed)).await;
+    assert_eq!(s.frame().await.table.error, None);
+    s.command(Command::SelectTab("other".into())).await;
+    let shown = s.frame().await.table.error.clone();
+    assert_eq!(shown.as_deref(), Some("GitHub is down"));
+}
+
+#[tokio::test]
+async fn the_wheel_does_nothing_on_an_empty_table_or_behind_a_question() {
+    let views = gui(&[
+        ("items", items_view()),
+        ("other", Fake::new(|_| Ok(json!({ "type": "table" })))),
+    ]);
+    let mut s = shell_with(Arc::new(Mutex::new(views))).await;
+    s.server(ServerMsg::Snapshot(snap("other", 1, &[]))).await;
+    s.command(Command::SelectTab("other".into())).await;
+    s.command(Command::Wheel(1)).await;
+    assert_eq!(s.frame().await.table.cursor, None);
+
+    s.command(Command::SelectTab("items".into())).await;
+    let before = s.frame().await.table.cursor;
+    s.command(Command::Key("P".into())).await;
+    assert!(s.frame().await.overlay.is_some(), "the projects dialog");
+    s.command(Command::Wheel(1)).await;
+    assert_eq!(s.frame().await.table.cursor, before);
+}
+
+#[tokio::test]
+async fn the_same_keys_lead_to_the_same_page_as_in_the_terminal() {
+    use vett_view::testing::{WALKS, walk_tabs, walk_views};
+    // The search field is a text field here, which keeps its keys from the shell.
+    for (keys, page) in WALKS.iter().filter(|(keys, _)| !keys.contains(&"/")) {
+        let views = Arc::new(Mutex::new(walk_views(Surface::Gui)));
+        let mut s = Shell::new(factory(views), FakeLauncher::new());
+        s.connected(walk_tabs(), Vec::new()).await;
+        for k in *keys {
+            s.command(Command::Key((*k).into())).await;
+        }
+        assert_eq!(s.active(), Some(&TabId::from(*page)), "{keys:?}");
+        // The switcher's highlight is that page, and a click there is the same.
+        let pages = s.frame().await.pages.clone();
+        if !pages.pages.is_empty() {
+            assert_eq!(pages.pages[pages.shown].0.0, *page, "{keys:?}");
+            for (i, (id, _)) in pages.pages.iter().enumerate() {
+                s.command(Command::SelectTab(id.clone())).await;
+                assert_eq!(s.frame().await.pages.shown, i, "{keys:?}");
+            }
+        }
+    }
+}
+
+/// A daemon whose packages list pages but never draw one or answer a key.
+async fn stuck_daemon(listener: tokio::net::UnixListener, asked: Arc<Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let pages = ["work", "runs", "drafts", "alone", "panels", "more"];
+    let tabs: Json = pages
+        .map(|p| (p.to_owned(), json!({})))
+        .into_iter()
+        .collect();
+    let packages = json!({ "generation": 1, "packages": [{
+        "name": "p", "version": "1.0.0", "state": "running", "tabs": tabs, "bindings": {} }] });
+    let body = packages.to_string();
+    let mut open = Vec::new();
+    loop {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut head = vec![0; 4096];
+        let n = stream.read(&mut head).await.unwrap();
+        let first = String::from_utf8_lossy(&head[..n]);
+        if first
+            .lines()
+            .next()
+            .is_some_and(|l| l.contains("/packages HTTP"))
+        {
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length:";
+            let answer = format!("{head} {}\r\n\r\n{body}", body.len());
+            stream.write_all(answer.as_bytes()).await.unwrap();
+        } else {
+            asked.lock().unwrap().push(first.into_owned());
+            open.push(stream);
+        }
+    }
+}
+
+#[tokio::test]
+async fn pages_turn_while_a_package_is_stuck() {
+    let private = std::os::unix::fs::PermissionsExt::from_mode(0o700);
+    let home = tempfile::Builder::new().permissions(private).tempdir();
+    let home = home.unwrap();
+    let socket = home.path().join("s");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let asked = Arc::default();
+    tokio::spawn(stuck_daemon(listener, Arc::clone(&asked)));
+    let client = vett_client::Client::new(&socket);
+    let (remote, _events) = vett_view::Remote::new(client, Surface::Gui);
+    let host: HostFactory = Arc::new(move || {
+        let remote = remote.clone();
+        Box::pin(
+            async move { vett_view::ViewHost::with_source(Surface::Gui, remote.source().await) },
+        )
+    });
+    let turning = async {
+        let mut s = Shell::new(host, FakeLauncher::new());
+        s.connected(vett_view::testing::walk_tabs(), Vec::new())
+            .await;
+        for (command, page, shown) in [
+            (Command::Key("]".into()), "runs", 1),
+            (Command::SelectTab("drafts".into()), "drafts", 2),
+            (Command::Key("tab".into()), "alone", 0),
+            (Command::Key("ctrl+1".into()), "work", 0),
+        ] {
+            s.command(command).await;
+            let f = s.frame().await;
+            assert_eq!(f.active, Some(page.into()));
+            assert_eq!(f.pages.shown, shown, "{page}");
+        }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), turning)
+        .await
+        .expect("nothing waits for the package");
+    let asked = asked.lock().unwrap();
+    assert!(asked.iter().any(|a| a.contains("/render")), "{asked:?}");
+}

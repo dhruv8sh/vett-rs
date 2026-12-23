@@ -35,6 +35,7 @@ serde.workspace = true
 tokio.workspace = true
 
 [dev-dependencies]
+tokio = { workspace = true, features = ["io-util", "net"] }
 tempfile.workspace = true
 
 [lints]

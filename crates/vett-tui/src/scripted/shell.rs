@@ -1672,7 +1672,7 @@ impl ScriptedApp {
         .areas(area);
         let mut drawn = Drawn::default();
         frame.render_widget(self.bar_line(bar, &mut drawn), bar);
-        let band = self.page_line(pages, switcher, &mut drawn);
+        let band = self.page_line(&pages, switcher, &mut drawn);
         frame.render_widget(Paragraph::new(band).style(chosen_style()), switcher);
         drawn.body = body;
         self.draw_body(frame, body, &mut drawn);
@@ -1991,58 +1991,36 @@ impl ScriptedApp {
 
     /// The pages of the active tab and the keys that turn them: a band in the colour of the
     /// tab above, the page shown cut out of it.
-    fn page_line(&self, pages: Pages, area: Rect, drawn: &mut Drawn) -> Line<'static> {
-        let n = pages.pages.len();
-        let names: Vec<(TabId, String)> = pages
+    fn page_line(&self, pages: &Pages, area: Rect, drawn: &mut Drawn) -> Line<'static> {
+        let counts: Vec<Option<usize>> = pages
             .pages
-            .into_iter()
-            .enumerate()
-            .map(|(i, (id, name))| {
-                let view = self.tabs.get(&id).map(|t| &t.view);
-                let count = view.filter(|v| !v.loading()).map(|v| v.rows().len());
-                let count = count.map(|c| format!(" ({c})")).unwrap_or_default();
-                (id, format!("{} {name}{count}", i + 1))
+            .iter()
+            .map(|(id, _)| {
+                let view = self.tabs.get(id).map(|t| &t.view);
+                view.filter(|v| !v.loading()).map(|v| v.rows().len())
             })
             .collect();
-        let keys = pages.keys.unwrap_or_default();
-        let hint = match (keys.is_empty(), pages.digits) {
-            (true, _) => String::new(),
-            (_, true) => format!("{keys} or 1-{}  switch page", n.min(9)),
-            (_, false) => format!("{keys}  switch page"),
-        };
-        let width = |s: &str| Span::from(s).width();
-        let room = usize::from(area.width);
-        let of = |pad: usize| {
-            let names = names.iter().map(|(_, s)| width(s) + 2 * pad + 1);
-            pad + names.sum::<usize>()
-        };
-        // The words go first where it is narrow, then the space around the names.
-        let (pad, hint) = if of(PAGE_PAD) + width(&hint) + PAGE_PAD <= room {
-            (PAGE_PAD, hint)
-        } else {
-            (1, keys)
-        };
-        let space = |n: usize| " ".repeat(n);
-        let mut spans = vec![Span::from(space(pad))];
-        let mut x = area.x.saturating_add(u16::try_from(pad).unwrap_or(0));
-        for (i, (id, name)) in names.iter().enumerate() {
-            let s = Span::from(format!("{0}{name}{0}", space(pad)));
-            let w = u16::try_from(s.width()).unwrap_or(u16::MAX);
-            drawn.hit(
-                Rect::new(x, area.y, w, 1).intersection(area),
-                Click::Tab(id.clone()),
-            );
-            x = x.saturating_add(w).saturating_add(1);
+        let look = page_labels(pages, &counts, area.width.into());
+        let space = |n: usize| Span::from(" ".repeat(n));
+        let mut spans = vec![space(look.pad)];
+        let mut used = look.pad;
+        for (i, label) in look.labels.into_iter().enumerate().skip(look.first) {
+            let s = Span::from(label);
+            let at = |cells: usize| u16::try_from(cells).unwrap_or(u16::MAX);
+            let cells = Rect::new(area.x.saturating_add(at(used)), area.y, at(s.width()), 1);
+            let id = pages.pages[i].0.clone();
+            drawn.hit(cells.intersection(area), Click::Tab(id));
+            used += s.width() + 1;
             spans.push(if i == pages.shown {
                 s.not_reversed().bold()
             } else {
                 s
             });
-            spans.push(Span::from(" "));
+            spans.push(space(1));
         }
-        let gap = room.saturating_sub(of(pad) + width(&hint) + pad);
-        spans.push(Span::from(space(gap)));
-        spans.push(Span::from(hint));
+        let hint = Span::from(look.hint);
+        let gap = usize::from(area.width).saturating_sub(used + hint.width() + look.pad);
+        spans.extend([space(gap), hint]);
         Line::from(spans).style(chosen_style())
     }
 
@@ -2210,6 +2188,81 @@ const ROOMY: u16 = 20;
 
 /// A heading of the help screen and its `(key, help)` pairs.
 type HelpSection = (Option<String>, Vec<(String, String)>);
+
+/// How the page switcher shows its pages.
+struct PageLabels {
+    /// Every page's name with the space around it.
+    labels: Vec<String>,
+    /// The first of them on screen.
+    first: usize,
+    /// Cells before the first name and after the hint.
+    pad: usize,
+    /// The keys that turn the pages.
+    hint: String,
+}
+
+/// The switcher's names in `room` cells: roomy with the rows of each page and a word on the
+/// keys, then closer together, then without the rows, then with the other pages' names cut
+/// ever shorter. The page shown keeps its name, and is on screen whatever the room.
+fn page_labels(pages: &Pages, counts: &[Option<usize>], room: usize) -> PageLabels {
+    let width = |s: &str| Span::from(s).width();
+    let names = |pad: usize, rows: bool, keep: Option<usize>| -> Vec<String> {
+        let each = pages.pages.iter().zip(counts).enumerate();
+        each.map(|(i, ((_, name), count))| {
+            // Only where the digit goes there.
+            let number = (pages.digits && i < 9).then(|| (i + 1).to_string());
+            let name = match keep {
+                Some(0) if i != pages.shown && number.is_some() => None,
+                Some(n) if i != pages.shown && name.chars().count() > n => {
+                    let head: String = name.chars().take(n.max(1)).collect();
+                    Some(format!("{}…", head.trim_end()))
+                }
+                _ => Some(name.clone()),
+            };
+            let rows = count.filter(|_| rows).map(|n| format!("({n})"));
+            let label: Vec<String> = [number, name, rows].into_iter().flatten().collect();
+            format!("{0}{1}{0}", " ".repeat(pad), label.join(" "))
+        })
+        .collect()
+    };
+    let cells = |labels: &[String]| labels.iter().map(|l| width(l) + 1).sum::<usize>();
+    let keys = pages.keys.clone().unwrap_or_default();
+    let words = match (keys.is_empty(), pages.digits) {
+        (true, _) => String::new(),
+        (_, true) => format!("{keys} or 1-{}  switch page", pages.pages.len().min(9)),
+        (_, false) => format!("{keys}  switch page"),
+    };
+    let longest = pages.pages.iter().map(|(_, n)| n.chars().count()).max();
+    let mut looks = vec![(PAGE_PAD, true, None, &words), (1, true, None, &keys)];
+    let cut = (0..longest.unwrap_or(0)).rev().map(Some);
+    looks.extend(
+        [None]
+            .into_iter()
+            .chain(cut)
+            .map(|keep| (1, false, keep, &keys)),
+    );
+    for (pad, rows, keep, hint) in looks {
+        let labels = names(pad, rows, keep);
+        if pad + cells(&labels) + width(hint) + pad <= room {
+            return PageLabels {
+                labels,
+                first: 0,
+                pad,
+                hint: hint.clone(),
+            };
+        }
+    }
+    // Not even so: from the first page that leaves room for the one shown.
+    let labels = names(1, false, Some(0));
+    let upto = |first: usize| 1 + cells(&labels[first..=pages.shown]);
+    let first = (0..pages.shown).find(|f| upto(*f) <= room);
+    PageLabels {
+        first: first.unwrap_or(pages.shown),
+        labels,
+        pad: 1,
+        hint: String::new(),
+    }
+}
 
 /// The bar's labels in `room` cells, so that every tab stays on screen: in full, then
 /// without the shortcuts, then with the inactive titles cut ever shorter, down to their

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use serde_json::Value as Json;
 use vett_engine::PrimError;
-use vett_protocol::{Surface, TabId, TabInfo};
+use vett_protocol::{Catalogue, Schema, Surface, TabId, TabInfo};
 
 use crate::{KeyText, Scope, View, ViewFuture, ViewHost, ViewInput, ViewSource};
 
@@ -117,4 +117,81 @@ impl ViewSource for Views {
             .filter(|_| *surface == self.surface)?;
         Some(view.clone())
     }
+}
+
+/// Keys pressed one after another from the page `work`, and the page they end on. Every
+/// surface's shell must agree, over [`walk_tabs`] drawn by [`walk_views`].
+pub const WALKS: &[(&[&str], &str)] = &[
+    (&[], "work"),
+    (&["]"], "runs"),
+    (&["]", "]"], "drafts"),
+    (&["]", "]", "]"], "work"),
+    (&["["], "drafts"),
+    (&["}", "{"], "work"),
+    (&["2"], "runs"),
+    (&["3", "1"], "work"),
+    // No such page.
+    (&["2", "9"], "runs"),
+    (&["0"], "work"),
+    // Between tabs; the order goes round.
+    (&["tab"], "alone"),
+    (&["tab", "]", "2"], "alone"),
+    (&["tab", "tab"], "panels"),
+    (&["tab", "tab", "tab"], "work"),
+    (&["shift+tab"], "panels"),
+    // From any page of a tab, `tab` goes to the next tab.
+    (&["]", "tab"], "alone"),
+    (&["ctrl+2"], "alone"),
+    (&["ctrl+l"], "alone"),
+    (&["ctrl+3"], "panels"),
+    (&["ctrl+9"], "work"),
+    // The page `panels` uses `]` itself: the other pair turns, and digits do not.
+    (&["ctrl+3", "]"], "panels"),
+    (&["ctrl+3", "}"], "more"),
+    (&["ctrl+3", "2"], "panels"),
+    (&["ctrl+3", "}", "]"], "panels"),
+    // Typed into the search field, they are text.
+    (&["/", "]", "2", "tab"], "work"),
+];
+
+/// The tabs of [`WALKS`]: `work` of three pages, `alone` (`ctrl+l`), and `panels` of two.
+pub fn walk_tabs() -> Catalogue {
+    let tab = |(position, (id, parent)): (i32, (&str, Option<&str>))| TabInfo {
+        id: id.into(),
+        title: id.into(),
+        package: "p".into(),
+        surfaces: vec![Surface::Tui, Surface::Gui],
+        icon: None,
+        shortcut: (id == "alone").then(|| "l".into()),
+        position,
+        parent: parent.map(Into::into),
+        tab_title: None,
+        page_title: None,
+        schema: Schema::new(Vec::new()),
+        initial_query: String::new(),
+    };
+    let pages = [
+        ("work", None),
+        ("runs", Some("work")),
+        ("drafts", Some("work")),
+        ("alone", None),
+        ("panels", None),
+        ("more", Some("panels")),
+    ];
+    Catalogue {
+        tabs: (0..).zip(pages).map(tab).collect(),
+        rev: 1,
+    }
+}
+
+/// The views of [`walk_tabs`].
+pub fn walk_views(surface: Surface) -> Views {
+    let plain = Fake::new(|_| Ok(serde_json::json!({ "type": "table" })));
+    let panels = plain
+        .clone()
+        .keys(&[("]", "next panel")], |_, _| Ok(Json::Null));
+    let views = Views::new(surface).with("panels", panels);
+    ["work", "runs", "drafts", "alone", "more"]
+        .into_iter()
+        .fold(views, |all, id| all.with(id, plain.clone()))
 }

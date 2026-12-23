@@ -3176,3 +3176,172 @@ async fn a_pane_that_fits_does_not_pass_the_wheel_to_the_table() {
     assert_eq!(cursor(&h.app), Some(0));
     assert!(screen(&app_screen(&h.app, 100, 80).0).contains("a point 1 "));
 }
+
+// ------------------------------------------------------------------ the page switcher's room
+
+/// One tab of pages `p0`, `p1`, … called `names`, showing `shown`.
+async fn switcher(names: &[&str], shown: usize, view: impl Fn() -> Fake) -> Harness {
+    let ids: Vec<String> = (0..names.len()).map(|i| format!("p{i}")).collect();
+    let views: Vec<(&str, Fake)> = ids.iter().map(|id| (id.as_str(), view())).collect();
+    let mut h = app_over(tui(&views)).await;
+    let tabs = ids
+        .iter()
+        .zip(names)
+        .zip(0..)
+        .map(|((id, name), i)| TabInfo {
+            parent: (i > 0).then(|| "p0".into()),
+            page_title: Some((*name).into()),
+            ..info(id, i)
+        });
+    h.app
+        .connect(catalogue(1, tabs.collect()), Vec::new())
+        .await;
+    h.app.switch(&TabId::from(ids[shown].as_str())).await;
+    h
+}
+
+fn plain() -> Fake {
+    Fake::new(|_| Ok(json!({ "type": "table" })))
+}
+
+/// The page a click at column `x` of the switcher goes to.
+fn page_at(drawn: &Drawn, x: u16) -> Option<&str> {
+    match mouse::at(&drawn.hits, x, 1) {
+        Some(Click::Tab(id)) => Some(id.0.as_str()),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn the_page_shown_is_in_the_switcher_at_every_width() {
+    let names = [
+        "Requests", "Runs", "Findings", "Drafts", "Posted", "Agents", "Costs", "Log",
+    ];
+    for shown in 0..names.len() {
+        let h = switcher(&names, shown, plain).await;
+        for width in (20..=130).chain([160, 200]) {
+            let (buf, drawn) = app_screen(&h.app, width, 24);
+            let line = line_text(&buf, 1);
+            let name = names[shown];
+            assert!(line.contains(name), "{width}: {name} not in {line}");
+            let (x, _) = find_text(&buf, name).unwrap();
+            assert_eq!(
+                page_at(&drawn, x),
+                Some(format!("p{shown}").as_str()),
+                "{width}: {line}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_click_on_the_switcher_goes_to_the_page_under_it() {
+    let h = switcher(&["Work", "界面 设计", "Café"], 0, plain).await;
+    for width in [30, 40, 60, 100, 200] {
+        let (buf, drawn) = app_screen(&h.app, width, 24);
+        // A page's cells are its name and the space around it; between two is a gap.
+        let mut seen: Vec<&str> = (0..width).filter_map(|x| page_at(&drawn, x)).collect();
+        seen.dedup();
+        assert_eq!(seen, ["p0", "p1", "p2"], "{width}");
+        for (text, id) in [("Work", "p0"), ("界", "p1"), ("C", "p2")] {
+            let (x, _) = find_text(&buf, text).unwrap();
+            assert_eq!(page_at(&drawn, x), Some(id), "{width} {text}");
+        }
+        let (x, _) = find_text(&buf, "Work").unwrap();
+        let end = (x..width)
+            .find(|x| page_at(&drawn, *x) != Some("p0"))
+            .unwrap();
+        assert_eq!(page_at(&drawn, end), None, "{width}: the gap");
+        assert_eq!(page_at(&drawn, end + 1), Some("p1"), "{width}");
+        assert_eq!(page_at(&drawn, width - 1), None, "{width}: past the names");
+    }
+}
+
+#[tokio::test]
+async fn pages_are_numbered_only_while_the_numbers_work() {
+    let brackets = || plain().keys(&[("]", "next panel")], |_, _| Ok(json!(null)));
+    let h = switcher(&["Work", "Rest"], 0, brackets).await;
+    let line = line_text(&app_screen(&h.app, 100, 24).0, 1);
+    assert!(line.contains("Work") && line.contains("{ }"), "{line}");
+    assert!(!line.contains('1') && !line.contains('2'), "{line}");
+
+    let names: Vec<String> = (0..11)
+        .map(|i| format!("n{}", char::from(b'a' + i)))
+        .collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let h = switcher(&names, 0, plain).await;
+    let line = line_text(&app_screen(&h.app, 200, 24).0, 1);
+    assert!(line.contains("9 ni") && line.contains(" nj"), "{line}");
+    assert!(!line.contains("10 nj"), "no key picks the tenth: {line}");
+}
+
+#[tokio::test]
+async fn the_switcher_has_a_margin_from_twenty_lines_on() {
+    let h = switcher(&["Work", "Rest"], 0, || {
+        Fake::new(|_| Ok(json!({ "type": "text", "text": "the page" })))
+    })
+    .await;
+    for (height, line) in [(19, 2), (20, 3)] {
+        let (buf, _) = app_screen(&h.app, 100, height);
+        assert_eq!(find_text(&buf, "the page").unwrap().1, line, "{height}");
+    }
+}
+
+#[tokio::test]
+async fn the_switcher_counts_what_the_filter_leaves() {
+    let mut h = switcher(&["Work", "Rest"], 0, plain).await;
+    h.app
+        .server(ServerMsg::Snapshot(snap("p1", 1, vec![])))
+        .await;
+    let rows = vec![row("a", "p"), row("b", "p")];
+    h.app.server(ServerMsg::Snapshot(snap("p0", 1, rows))).await;
+    let line = line_text(&app_screen(&h.app, 100, 24).0, 1);
+    assert!(
+        line.contains("Work (2)") && line.contains("Rest (0)"),
+        "{line}"
+    );
+    for k in "/name:a".chars() {
+        h.app.key(key(k)).await;
+    }
+    let line = line_text(&app_screen(&h.app, 100, 24).0, 1);
+    assert!(line.contains("Work (1)"), "{line}");
+}
+
+#[tokio::test]
+async fn a_page_that_failed_out_of_sight_says_so_when_opened() {
+    let mut h = switcher(&["Work", "Rest"], 0, plain).await;
+    let mut failed = snap("p1", 1, vec![]);
+    failed.error = Some(vett_protocol::ModelError {
+        message: "GitHub is down".into(),
+        kind: None,
+    });
+    h.app.server(ServerMsg::Snapshot(failed)).await;
+    assert!(!text_of(&h).contains("GitHub is down"));
+    h.app.key(key(']')).await;
+    assert!(text_of(&h).contains("GitHub is down"), "{}", text_of(&h));
+}
+
+/// The key a frontend calls `name`.
+fn named(name: &str) -> KeyEvent {
+    match name {
+        "tab" => code(KeyCode::Tab),
+        "shift+tab" => KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
+        _ => match name.strip_prefix("ctrl+") {
+            Some(c) => ctrl(c.parse().unwrap()),
+            None => key(name.parse().unwrap()),
+        },
+    }
+}
+
+#[tokio::test]
+async fn the_same_keys_lead_to_the_same_page_as_in_the_desktop_app() {
+    use vett_view::testing::{WALKS, walk_tabs, walk_views};
+    for (keys, page) in WALKS {
+        let mut h = app_over(walk_views(Surface::Tui)).await;
+        h.app.connect(walk_tabs(), Vec::new()).await;
+        for k in *keys {
+            h.app.key(named(k)).await;
+        }
+        assert_eq!(h.app.active(), Some(&TabId::from(*page)), "{keys:?}");
+    }
+}

@@ -114,7 +114,10 @@ pub struct RootConfig {
 
 /// A tab of `vett.ron`: one page, or a named tab of several.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged)]
+#[serde(
+    untagged,
+    expecting = "a tab is \"page:PACKAGE:PAGE\" or (title: \"…\", key: \"…\", pages: [\"page:PACKAGE:PAGE\", …])"
+)]
 pub enum TabEntry {
     /// `page:PACKAGE:PAGE`.
     Page(String),
@@ -550,10 +553,43 @@ pub fn add_package_keys(path: &Path, package: &str, commands: &[Command]) -> Res
     write_atomic(path, edited.as_bytes())
 }
 
+/// Whether `text` is a `keymaps.ron` from before keys were bound to actions.
+fn is_earlier_keymap(text: &str) -> bool {
+    #[derive(Deserialize)]
+    #[serde(default, deny_unknown_fields)]
+    struct Earlier {
+        builtins: Value,
+        global: Value,
+        packages: Value,
+    }
+    impl Default for Earlier {
+        fn default() -> Self {
+            Self {
+                builtins: Value::Null,
+                global: Value::Null,
+                packages: Value::Null,
+            }
+        }
+    }
+    ron_options().from_str::<Earlier>(text).is_ok_and(|e| {
+        [e.builtins, e.global, e.packages]
+            .iter()
+            .any(Value::is_object)
+    })
+}
+
 /// What `keymaps.ron` says; empty without one.
 pub fn keymaps(path: &Path) -> Result<KeyFile, FileError> {
     match read_optional(path)? {
-        Some(text) => KeyFile::parse(&text).map_err(|e| FileError::new(path, e)),
+        Some(text) => KeyFile::parse(&text).map_err(|e| {
+            if is_earlier_keymap(&text) {
+                let e = "this is vett's earlier format, which bound keys by name; the default \
+                         keys are used. To start from today's, move it away and restart the \
+                         daemon: vett writes a new one";
+                return FileError::new(path, e);
+            }
+            FileError::new(path, e)
+        }),
         None => Ok(KeyFile::default()),
     }
 }
@@ -807,5 +843,59 @@ mod tests {
             package_config(d.path()).unwrap(),
             serde_json::json!({"a": 1, "b": [true, "x"], "c": 2, "d": {"k": null}})
         );
+    }
+
+    #[test]
+    fn mistakes_in_vett_ron_say_what_and_where() {
+        let (_d, paths) = home();
+        for (text, wanted) in [
+            ("(tabs: [", "Unexpected end"),
+            ("(tab: [])", "tab"),
+            (r#"(tabs: "page:a:b")"#, "1:7-1:8: Expected opening `[`"),
+            (
+                r#"(tabs: [(title: "T")])"#,
+                "\"page:PACKAGE:PAGE\" or (title:",
+            ),
+            (
+                r#"(tabs: [(title: "T", pages: [], color: 1)])"#,
+                "\"page:PACKAGE:PAGE\" or (title:",
+            ),
+            ("(tabs: [3])", "\"page:PACKAGE:PAGE\" or (title:"),
+            (
+                r#"(packages: [(name: "a"), (name: "a")])"#,
+                "`a` is listed twice",
+            ),
+        ] {
+            write_atomic(&paths.root_config_file(), text.as_bytes()).unwrap();
+            let e = RootConfig::load(&paths).unwrap_err().to_string();
+            assert!(e.contains("vett.ron") && e.contains(wanted), "{text}: {e}");
+        }
+        for (text, tabs) in [("()", None), ("(tabs: [])", Some(0))] {
+            write_atomic(&paths.root_config_file(), text.as_bytes()).unwrap();
+            let root = RootConfig::load(&paths).unwrap();
+            assert_eq!(root.tabs.map(|t| t.len()), tabs, "{text}");
+        }
+    }
+
+    #[test]
+    fn a_keymap_that_cannot_be_read_says_how_it_should_look() {
+        let (_d, paths) = home();
+        let path = RootConfig::default().keymaps_path(&paths);
+        for text in ["", "[1]", "{ \"global\": ", "{ \"global\": [] }"] {
+            write_atomic(&path, text.as_bytes()).unwrap();
+            let e = keymaps(&path).unwrap_err().to_string();
+            assert!(e.contains("keymaps.ron"), "{text}: {e}");
+            assert!(e.contains("\"action:package:page:action\""), "{text}: {e}");
+        }
+        // What vett itself wrote before keys were bound to actions.
+        for text in [
+            "// mine\n(\n    builtins: { \"down\": [\"j\"] },\n    global: {},\n    packages: {},\n)",
+            "(global: { \"quit\": [\"q\"] })",
+        ] {
+            write_atomic(&path, text.as_bytes()).unwrap();
+            let e = keymaps(&path).unwrap_err().to_string();
+            assert!(e.contains("earlier format"), "{text}: {e}");
+            assert!(e.contains("move it away"), "{text}: {e}");
+        }
     }
 }
