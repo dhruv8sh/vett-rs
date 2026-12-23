@@ -7,6 +7,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 fn write_executable(path: &Path, body: &str) {
     std::fs::write(path, body).unwrap();
@@ -451,15 +452,30 @@ fn doctor_fix(home: &Path) -> (std::process::Output, serde_json::Value) {
     write_executable(&bin.join("vett-gui"), "#!/bin/sh\nexit 0\n");
     // `git` is required: without it the report has an error and doctor exits 1.
     write_executable(&bin.join("git"), "#!/bin/sh\nexit 0\n");
-    let out = Command::new(&vett_copy)
-        .args(["--json", "doctor", "--fix", "--yes"])
-        .env("VETT_HOME", home)
-        .env("VETT_NO_AUTOSTART", "1")
-        .env("PATH", &bin)
-        .env_remove("VETT_RUNTIME_DIR")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let run = || {
+        Command::new(&vett_copy)
+            .args(["--json", "doctor", "--fix", "--yes"])
+            .env("VETT_HOME", home)
+            .env("VETT_NO_AUTOSTART", "1")
+            .env("PATH", &bin)
+            .env_remove("VETT_RUNTIME_DIR")
+            .stdin(Stdio::null())
+            .output()
+    };
+    // A process another test starts during the copy holds the file open for writing until
+    // its own `exec`, and a file open for writing cannot be run.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let out = loop {
+        match run() {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            out => break out.unwrap(),
+        }
+    };
     let v = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
     (out, v)
 }

@@ -1551,17 +1551,24 @@ fn ctrl_c_cancels_the_build() {
     let env = Env::new();
     let marker = env.home.path().join("started");
     let cmd = format!("touch {}; sleep 300", marker.display());
+    let said = env.home.path().join("said");
     let mut child = ChildGuard(
         env.std_trd()
             .args(["build", "run", "--", &cmd])
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(std::fs::File::create(&said).unwrap())
             .spawn()
             .unwrap(),
     );
     let deadline = Instant::now() + Duration::from_secs(20);
     while !marker.exists() {
-        assert!(Instant::now() < deadline, "build never started");
+        assert!(
+            Instant::now() < deadline,
+            "build never started: {:?} {}\n{:?}",
+            child.0.try_wait(),
+            std::fs::read_to_string(&said).unwrap(),
+            env.json(&["build", "list", "--all"]),
+        );
         std::thread::sleep(Duration::from_millis(50));
     }
     let killed = StdCommand::new("kill")

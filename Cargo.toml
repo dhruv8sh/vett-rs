@@ -181,6 +181,11 @@ pedantic = { level = "warn", priority = -1 }
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
+# The daemon checksums every package binary when it starts, and debug binaries are large:
+# unoptimised, a fresh daemon took 9 s of CPU before its first answer.
+[profile.dev.package.sha2]
+opt-level = 3
+
 # The profile that 'dist' will build with
 [profile.dist]
 inherits = "release"

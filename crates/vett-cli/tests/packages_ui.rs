@@ -316,11 +316,21 @@ async fn first_party_packages_work_from_rows_to_a_posted_review() {
         .unwrap();
 
     // Installed, approved and running, with no `vett package` command.
-    let packages = client.packages().await.unwrap();
-    for name in ["reviews", "tasks", "dashboard", "settings"] {
-        let p = packages.packages.iter().find(|p| p.name == name).unwrap();
-        assert_eq!(p.state, vett_api::PackageState::Running, "{p:?}");
-    }
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let packages = loop {
+        let packages = client.packages().await.unwrap();
+        let state = |name: &str| {
+            let p = packages.packages.iter().find(|p| p.name == name);
+            p.unwrap_or_else(|| panic!("no {name}")).state
+        };
+        let names = ["reviews", "tasks", "dashboard", "settings"];
+        // A busy machine may still be starting them.
+        if names.map(state) == [vett_api::PackageState::Running; 4] {
+            break packages;
+        }
+        assert!(Instant::now() < deadline, "{:?}", packages.packages);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     // The mistake, and that the file is in the earlier spelling.
     assert_eq!(packages.diagnostics.len(), 2, "{:?}", packages.diagnostics);
     assert!(
