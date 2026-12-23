@@ -49,7 +49,7 @@ pub fn package_in(dir: Option<PathBuf>) -> Parts {
         .with(&["stacks"], &[], Stacks::default())
         .with(&["train"], &[], train::Train::new(train))
         .with(&["issues"], &[], Issues::default())
-        .with(&["board"], &[], Board)
+        .with(&["board"], &[], Board::default())
         .with(&["ci"], &[], Ci)
         .with(&["releases"], &[], Releases)
 }

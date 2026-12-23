@@ -34,6 +34,8 @@ fn rich() -> Fake {
             ("j", "custom down"),
             ("e", ""),
             ("z", ""),
+            ("h", ""),
+            ("i", ""),
         ],
         |key, i| {
             Ok(match key {
@@ -52,6 +54,8 @@ fn rich() -> Fake {
                 "u" => json!({ "open_url": "https://example.com" }),
                 "x" => json!({ "acton": "delete" }),
                 "j" => json!({ "notify": "custom j" }),
+                "h" => json!({ "highlight": "c" }),
+                "i" => json!({ "highlight": "gone" }),
                 "e" => return Err(PrimError::internal("boom")),
                 _ => serde_json::Value::Null,
             })
@@ -204,6 +208,17 @@ async fn every_effect_kind_reaches_the_frontend() {
     );
     assert_eq!(v.query(), "state:closed");
     assert_eq!(v.rows().len(), 1);
+}
+
+#[tokio::test]
+async fn a_view_moves_the_highlight_to_a_row_that_shows() {
+    let mut v = open(rich(), &["a", "b", "c"]).await;
+    let focused = |v: &TabView<Toy>| v.focused().map(|r| r.id.0.clone());
+    assert_eq!(v.key("h").await.unwrap().unwrap(), []);
+    assert_eq!(focused(&v).as_deref(), Some("c"));
+    // A row that went leaves it where it was.
+    assert_eq!(v.key("i").await.unwrap().unwrap(), []);
+    assert_eq!(focused(&v).as_deref(), Some("c"));
 }
 
 #[tokio::test]

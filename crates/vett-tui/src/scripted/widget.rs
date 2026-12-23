@@ -377,6 +377,13 @@ impl TuiWidget {
         found
     }
 
+    /// Whether the tree has a `component`.
+    pub fn has_component(&self) -> bool {
+        let mut found = false;
+        self.walk(&mut |w| found |= matches!(w, TuiWidget::Component { .. }));
+        found
+    }
+
     /// Whether the tree has a `table`.
     pub fn has_table(&self) -> bool {
         let mut found = false;

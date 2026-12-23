@@ -220,6 +220,9 @@ impl Screen {
             state.as_object_mut().expect("object").remove("forms");
             self.state = state;
         }
+        if let Some(id) = effects["highlight"].as_str() {
+            self.focus(id);
+        }
         if let Some(form) = effects.get("form") {
             let id = form["id"].as_str().expect("form id").to_owned();
             let values = form["values"].as_object().cloned().unwrap_or_default();

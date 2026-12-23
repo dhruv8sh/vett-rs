@@ -48,6 +48,11 @@ pub fn open_url(url: &str) -> Value {
     json!({ "open_url": url })
 }
 
+/// Highlights the row `id`, as clicking on it in a table does.
+pub fn highlight(id: &str) -> Value {
+    json!({ "highlight": id })
+}
+
 pub fn copy(text: &str) -> Value {
     json!({ "copy": text })
 }
