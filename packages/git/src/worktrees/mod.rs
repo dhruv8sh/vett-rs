@@ -9,7 +9,10 @@ use vett_sdk::{Host, Package};
 
 const TAB: &str = "worktrees";
 
-pub struct Worktrees;
+#[derive(Default)]
+pub struct Worktrees {
+    sizes: model::Sizes,
+}
 
 fn known(tab: &str) -> Result<(), Error> {
     if tab == TAB {
@@ -32,7 +35,7 @@ impl Package for Worktrees {
 
     fn source(&self, host: &Host, tab: &str) -> Result<Vec<Value>, Error> {
         known(tab)?;
-        model::source(host)
+        model::source(host, &self.sizes)
     }
 
     fn action(
@@ -45,7 +48,7 @@ impl Package for Worktrees {
         _dry_run: bool,
     ) -> Result<Value, Error> {
         known(tab)?;
-        model::action(host, action, &rows, &args)
+        model::action(host, &self.sizes, action, &rows, &args)
     }
 
     fn render(&self, _host: &Host, view: ViewContext) -> Result<Value, Error> {
@@ -62,5 +65,15 @@ impl Package for Worktrees {
     ) -> Result<Value, Error> {
         known(&view.tab)?;
         view::run_command(command, &view)
+    }
+
+    fn action_result(
+        &self,
+        _host: &Host,
+        view: ViewContext,
+        result: Value,
+    ) -> Result<Value, Error> {
+        known(&view.tab)?;
+        Ok(model::said(&result))
     }
 }

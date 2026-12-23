@@ -2,7 +2,6 @@
 //! surfaces' trees through the real renderers, and every key.
 
 use serde_json::{Value, json};
-use vett_pkg_git::Worktrees;
 use vett_pkg_testkit::{FakeHost, Screen, check_every_state};
 use vett_sdk::protocol::{Error, Surface};
 
@@ -39,7 +38,7 @@ fn answer(name: &str, _args: &Value) -> Result<Value, Error> {
 }
 
 fn host() -> FakeHost {
-    FakeHost::start(Worktrees, answer)
+    FakeHost::start(vett_pkg_git::package(), answer)
 }
 
 fn has(text: &str, wanted: &[&str]) {
@@ -70,10 +69,15 @@ fn rows() {
     assert_eq!(
         host.take_calls(),
         [
-            ("worktree.disk_usage".to_owned(), json!({})),
             ("worktree.map".to_owned(), json!({})),
+            ("worktree.disk_usage".to_owned(), json!({})),
         ]
     );
+}
+
+#[test]
+fn rows_without_sizes_when_they_cannot_be_read() {
+    let mut host = host();
 
     host.set_primitives(|name, args| match name {
         "worktree.disk_usage" => Err(Error::failed("unreadable")),
@@ -275,4 +279,112 @@ fn v_goes_to_the_task_of_a_worktree() {
 #[test]
 fn every_state_draws_on_both_surfaces() {
     check_every_state(&mut host(), "worktrees");
+}
+
+/// A `worktree.prune` report.
+fn report(removed: &[&str], skipped: &[(&str, &str)], failed: &[(&str, &str)]) -> Value {
+    let skipped: Vec<_> = skipped
+        .iter()
+        .map(|(path, why)| json!({ "path": path, "reason": why }))
+        .collect();
+    let failed: Vec<_> = failed
+        .iter()
+        .map(|(path, why)| json!({ "path": path, "message": why }))
+        .collect();
+    json!({ "removed": removed, "skipped": skipped, "failed": failed })
+}
+
+#[test]
+fn removing_nothing_is_an_error_that_says_why() {
+    let kept = report(&[], &[(FIX, "active task fix-login")], &[]);
+    // Live, and as the dry run answers, which comes before the question.
+    for answered in [
+        kept.clone(),
+        json!({ "dry_run": true, "preview": kept.clone() }),
+    ] {
+        let mut host = host();
+        host.set_primitives(move |name, args| match name {
+            "worktree.prune" => Ok(answered.clone()),
+            _ => answer(name, args),
+        });
+        let rows = Screen::open(&mut host, "worktrees", Surface::Tui).action_input(&[FIX.into()]);
+        let e = host
+            .action("worktrees", "remove", rows, json!({}))
+            .unwrap_err();
+        for wanted in ["nothing was removed", "fix-login", "active task", "Tasks"] {
+            assert!(e.message.contains(wanted), "`{wanted}`: {}", e.message);
+        }
+        for bulk in ["prune", "prune_suggested"] {
+            let e = host
+                .action("worktrees", bulk, Vec::new(), json!({}))
+                .unwrap_err();
+            assert!(e.message.contains("no worktree to remove"), "{}", e.message);
+        }
+    }
+}
+
+#[test]
+fn a_removal_says_what_went_and_what_stayed() {
+    let mut host = host();
+    let screen = Screen::open(&mut host, "worktrees", Surface::Gui);
+    let mut said = |action: &str, value: Value| {
+        let result = json!({ "action": action, "ok": true, "value": value });
+        host.action_result(screen.view(), result)["notify"].clone()
+    };
+    let some = report(&["/w/old"], &[(FIX, "local changes")], &[]);
+    assert_eq!(
+        said("remove", some.clone()),
+        "removed 1 worktree, kept 1: fix-login: local changes"
+    );
+    // Those a clean-up leaves alone are no news, but one it could not remove is.
+    assert_eq!(said("prune", some), "removed 1 worktree");
+    let failed = report(&["/w/old", "/w/gone"], &[], &[(FIX, "in use")]);
+    assert_eq!(
+        said("prune", failed),
+        "removed 2 worktrees, kept 1: fix-login: in use"
+    );
+}
+
+#[test]
+fn clean_ups_stay_within_the_focused_projects() {
+    let mut host = host();
+    let mut screen = Screen::open(&mut host, "worktrees", Surface::Tui);
+    for (key, form) in [("X", "prune"), ("S", "prune_suggested")] {
+        screen.press(&mut host, key);
+        let mut view = screen.view();
+        view.model["focus"] = json!(["vett", "web"]);
+        let tree = host.render(view).to_string();
+        assert!(
+            tree.contains(r#""projects":["vett","web"]"#),
+            "{form}: {tree}"
+        );
+        assert!(tree.contains("in vett, web"), "{form}: {tree}");
+        screen.press(&mut host, "esc");
+        host.take_calls();
+        let args = json!({ "projects": ["vett", "web"], "delete_branch": false });
+        host.action("worktrees", form, Vec::new(), args).unwrap();
+        let calls = host.take_calls();
+        assert_eq!(
+            calls[0],
+            (
+                "worktree.map".to_owned(),
+                json!({ "projects": "vett,web", "quick": true })
+            )
+        );
+        assert_eq!(calls[1].1["only"], json!([FIX, "/w/old", "/w/gone"]));
+    }
+}
+
+#[test]
+fn a_refresh_does_not_measure_the_sizes_again() {
+    let mut host = host();
+    host.source("worktrees");
+    host.take_calls();
+    let rows = host.source("worktrees");
+    assert_eq!(rows[0]["size"], 2_097_152);
+    assert_eq!(
+        host.take_calls(),
+        [("worktree.map".to_owned(), json!({}))],
+        "a removed worktree must not stay on screen while sizes are read"
+    );
 }

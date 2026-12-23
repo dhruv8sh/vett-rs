@@ -217,11 +217,26 @@ fn remove_label(model: Model<'_>, r: &Value) -> String {
     }
 }
 
-fn wizard(model: Model<'_>, state: &ViewState) -> Option<Value> {
+fn wizard(view: &ViewContext, model: Model<'_>, state: &ViewState) -> Option<Value> {
+    // A clean-up stays within the focused projects; removing chosen rows needs no limit.
+    let focus = ui::v(&view.model["focus"]);
+    let focus: Vec<String> = focus
+        .as_array()
+        .map(|a| a.iter().map(s).collect())
+        .unwrap_or_default();
+    let (within, limit) = if focus.is_empty() {
+        (String::new(), None)
+    } else {
+        (
+            format!(" in {}", focus.join(", ")),
+            Some(json!({ "projects": focus })),
+        )
+    };
     let confirm = |title: String, id: &str, label: &str, fields, tone| {
+        let args = if id == "remove" { None } else { limit.clone() };
         block(
             Some(&title),
-            ui::form(id, fields, label, id, None),
+            ui::form(id, fields, label, id, args),
             Some(tone),
         )
     };
@@ -248,7 +263,7 @@ fn wizard(model: Model<'_>, state: &ViewState) -> Option<Value> {
             ))
         }
         "prune" => Some(confirm(
-            "Remove idle non-task and finished-task worktrees?".to_owned(),
+            format!("Remove idle non-task and finished-task worktrees{within}?"),
             "prune",
             "Remove worktrees",
             vec![check("delete_branch", "delete their branches too")],
@@ -256,7 +271,7 @@ fn wizard(model: Model<'_>, state: &ViewState) -> Option<Value> {
         )),
         "prune_suggested" => Some(confirm(
             format!(
-                "Remove the {} suggested worktrees (clean, pushed, merged, idle)?",
+                "Remove the {} suggested worktrees{within} (clean, pushed, merged, idle)?",
                 model.rule_count("removable")
             ),
             "prune_suggested",
@@ -299,7 +314,7 @@ pub(crate) fn render(view: &ViewContext) -> Value {
         main: block(Some(&ui::title(model, &extra.join(" · "))), table, None),
         actions: if gui { actions(view) } else { None },
         detail: detail_open(view).then(|| detail(view.surface, model.focused())),
-        wizard: wizard(model, &state),
+        wizard: wizard(view, model, &state),
         ..ui::Page::default()
     });
     ui::prune(ui::with_toolbar(

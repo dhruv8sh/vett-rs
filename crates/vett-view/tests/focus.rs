@@ -95,3 +95,31 @@ async fn select_all_respects_focus() {
     assert_eq!(v.selected().len(), 3);
     assert!(!v.selected().contains(&"a1".into()));
 }
+
+#[tokio::test]
+async fn rule_counts_are_of_the_focused_projects() {
+    let tag = |rule: &str| {
+        serde_json::from_value(serde_json::json!({ "rule": rule, "label": rule, "tone": "info" }))
+            .unwrap()
+    };
+    let mut s = projects();
+    for row in &mut s.rows {
+        row.tag = match row.id.0.as_str() {
+            "a1" | "b1" => Some(tag("stale")),
+            "a2" => Some(tag("failed")),
+            _ => None,
+        };
+    }
+    s.rule_counts = [("stale".to_owned(), 2), ("failed".to_owned(), 1)].into();
+    let mut v = opened(true).await;
+    v.apply_snapshot(s);
+    let counts = |v: &TabView<Toy>| v.model().rule_counts.clone();
+    assert_eq!(counts(&v)["stale"], 2);
+    v.set_focus(vec!["beta".into()]);
+    assert_eq!(counts(&v), [("stale".to_owned(), 1)].into());
+    // As without a focus, a query does not change them.
+    v.set_query("state:closed");
+    assert_eq!(counts(&v)["stale"], 1);
+    v.set_focus(vec![]);
+    assert_eq!((counts(&v)["stale"], counts(&v)["failed"]), (2, 1));
+}

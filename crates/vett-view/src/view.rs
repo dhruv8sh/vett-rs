@@ -1,7 +1,7 @@
 //! One tab instance on a frontend: its model copy, query, focus, cursor, selection and view
 //! state, and the view that renders it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -119,6 +119,8 @@ pub struct TabView<W> {
     snapshot: ModelSnapshot,
     /// Indices into `snapshot.rows` passing query and focus, in display order.
     order: Vec<usize>,
+    /// Rows per rule: the model's counts, or with a focus those of the rows passing it.
+    rule_counts: BTreeMap<String, u64>,
     cursor: Option<usize>,
     cursor_id: Option<RowId>,
     selected: BTreeSet<RowId>,
@@ -147,6 +149,7 @@ where
             keymap: KeyMap::default(),
             snapshot,
             order: Vec::new(),
+            rule_counts: BTreeMap::new(),
             cursor: None,
             cursor_id: None,
             selected: BTreeSet::new(),
@@ -318,6 +321,16 @@ where
         let mut order = plan.apply(&self.snapshot.rows);
         if !self.focus.is_empty() && self.info.schema.field(PROJECT_FIELD).is_some() {
             order.retain(|&i| self.focus_passes(&self.snapshot.rows[i]));
+            let mut counts = BTreeMap::new();
+            // A row carries the tag of the one rule that counts it.
+            for row in self.snapshot.rows.iter().filter(|r| self.focus_passes(r)) {
+                if let Some(tag) = &row.tag {
+                    *counts.entry(tag.rule.clone()).or_default() += 1;
+                }
+            }
+            self.rule_counts = counts;
+        } else {
+            self.rule_counts.clone_from(&self.snapshot.rule_counts);
         }
         self.order = order;
         let ids: BTreeSet<&RowId> = self.snapshot.rows.iter().map(|r| &r.id).collect();
@@ -444,7 +457,7 @@ where
             window,
             total: self.snapshot.total,
             shown: self.order.len(),
-            rule_counts: &self.snapshot.rule_counts,
+            rule_counts: &self.rule_counts,
             extras: &self.snapshot.extras,
             error: self.snapshot.error.as_ref(),
             query: &self.query,

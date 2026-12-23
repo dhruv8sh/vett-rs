@@ -8,5 +8,5 @@ pub use worktrees::Worktrees;
 pub const MANIFEST: &str = include_str!("../package.ron");
 
 pub fn package() -> Worktrees {
-    Worktrees
+    Worktrees::default()
 }
