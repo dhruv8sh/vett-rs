@@ -13,14 +13,12 @@ pub fn shipped() -> Option<FirstParty> {
     Some(FirstParty {
         bin_dir: exe.parent()?.to_path_buf(),
         manifests: vec![
-            vett_pkg_builds::MANIFEST,
             vett_pkg_dashboard::MANIFEST,
-            vett_pkg_milestones::MANIFEST,
-            vett_pkg_prs::MANIFEST,
-            vett_pkg_reviews::MANIFEST,
+            vett_pkg_git::MANIFEST,
+            vett_pkg_github::MANIFEST,
+            vett_pkg_rust::MANIFEST,
             vett_pkg_settings::MANIFEST,
             vett_pkg_tasks::MANIFEST,
-            vett_pkg_worktrees::MANIFEST,
         ],
     })
 }

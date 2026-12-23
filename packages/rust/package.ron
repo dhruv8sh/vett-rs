@@ -1,0 +1,28 @@
+(
+    name: "rust",
+    version: "1.0.0",
+    binary: "vett-pkg-rust",
+    permissions: ["store_read", "build", "fs_write", "fs_read"],
+    exports: ["submit_build"],
+    // What `tabs` in vett.ron places, as "page:rust:id".
+    pages: [
+        (id: "builds", title: "Builds", tab: "Builds"),
+        (id: "crates", title: "Crates", tab: "Crates"),
+    ],
+    // What keys (keymaps.ron) and other packages may use, as "action:rust:page:name".
+    actions: [
+        (id: "builds:inspect"),
+        (id: "builds:close"),
+        (id: "builds:cancel"),
+        (id: "builds:rerun"),
+        (id: "builds:fetch"),
+        (id: "builds:terminal"),
+        (id: "builds:copy"),
+        (id: "builds:go_to_task"),
+        (id: "crates:inspect"),
+        (id: "crates:close"),
+        (id: "crates:editor"),
+        (id: "crates:terminal"),
+        (id: "crates:copy_path"),
+    ],
+)

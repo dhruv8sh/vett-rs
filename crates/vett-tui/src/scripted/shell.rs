@@ -443,6 +443,9 @@ impl ScriptedApp {
 
     /// Makes `id` the active tab: opens it if needed, moves the subscription.
     pub async fn switch(&mut self, id: &TabId) -> Vec<Out> {
+        let there = |id: &str| self.all_tabs().into_iter().any(|t| t.id.0 == id);
+        let moved = vett_api::moved::page(&id.0).filter(|now| !there(&id.0) && there(now));
+        let id = &moved.map_or_else(|| id.clone(), TabId::from);
         let Some(info) = self.all_tabs().into_iter().find(|t| &t.id == id).cloned() else {
             self.say(NoticeKind::Error, vett_view::page_not_shown(&id.0));
             return Vec::new();

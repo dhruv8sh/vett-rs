@@ -267,6 +267,10 @@ pub struct PageEntry {
     pub id: String,
     /// Its name among the pages of a tab.
     pub title: String,
+    /// Which of the package's pages it shares a tab with where `vett.ron` does not say:
+    /// those with the same word here.
+    #[serde(default)]
+    pub tab: Option<String>,
 }
 
 /// An exported action in `package.ron`.

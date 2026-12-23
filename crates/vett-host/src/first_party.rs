@@ -86,25 +86,164 @@ pub fn sync(paths: &Paths, shipped: &FirstParty) -> Vec<String> {
                 continue;
             }
         };
-        if let Err(e) = one(paths, &shipped.bin_dir, &manifest, text, &mut record) {
-            problems.push(format!("{}: {e}", manifest.name));
+        let mut say = |e: String| problems.push(format!("{}: {e}", manifest.name));
+        let before = match before_merge(paths, &manifest.name, &record) {
+            Ok(before) => before,
+            Err(e) => {
+                say(e.to_string());
+                continue;
+            }
+        };
+        if let Some(why) = before.as_ref().and_then(|b| b.ask.as_ref()) {
+            say(format!(
+                "{why}: it waits for `vett package trust {}`",
+                manifest.name
+            ));
+        }
+        let dir = &shipped.bin_dir;
+        match one(paths, dir, &manifest, text, before.as_ref(), &mut record) {
+            Ok(true) => problems.extend(retire(paths, &manifest.name, &mut record)),
+            Ok(false) => {}
+            Err(e) => say(e.to_string()),
         }
     }
     problems
 }
 
+/// What the packages a new one is made of come to.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Before {
+    /// Every one of them was removed from `vett.ron`.
+    removed: bool,
+    enabled: bool,
+    projects: Vec<String>,
+    /// Why the person has to approve the new one themselves.
+    ask: Option<String>,
+}
+
+fn on_disk(paths: &Paths, name: &str, binary: &str) -> Installed {
+    let dir = paths.packages_dir().join(name);
+    Installed {
+        binary: hash_file(&dir.join(binary)).unwrap_or_default(),
+        manifest: fs::read_to_string(dir.join(MANIFEST_FILE))
+            .map(|t| text_hash(&t))
+            .unwrap_or_default(),
+    }
+}
+
+/// Whether what vett installed as `name` is as vett left it.
+fn untouched(paths: &Paths, name: &str, installed: &Installed) -> bool {
+    on_disk(paths, name, &format!("vett-pkg-{name}")) == *installed
+}
+
+/// How the packages that are part of `name` now were set up; `None` when it is not new or
+/// vett had installed none of them.
+fn before_merge(paths: &Paths, name: &str, record: &Record) -> Result<Option<Before>, FileError> {
+    if record.contains_key(name) {
+        return Ok(None);
+    }
+    let root = RootConfig::load(paths)?;
+    let trust = TrustStore::load(paths.package_trust_file())?;
+    let mut any = false;
+    let mut all: Vec<&PackageEntry> = Vec::new();
+    let mut ask = None;
+    for part in crate::reference::parts(name) {
+        let Some(installed) = record.get(part) else {
+            continue;
+        };
+        any = true;
+        let Some(entry) = root.packages.iter().find(|p| p.name == part) else {
+            continue;
+        };
+        all.push(entry);
+        if !untouched(paths, part, installed) {
+            ask = Some(format!("you changed `{part}`, which is part of it now"));
+        } else if trust.get(part).is_none_or(|a| a.hash != installed.binary) {
+            ask = Some(format!(
+                "`{part}`, which is part of it now, was not approved"
+            ));
+        }
+    }
+    if !any {
+        return Ok(None);
+    }
+    let mut projects = all.first().map(|e| e.projects.clone()).unwrap_or_default();
+    if all.iter().any(|e| e.projects != projects) {
+        ask = Some("its parts were limited to different projects, and it is to none".into());
+        projects = Vec::new();
+    }
+    Ok(Some(Before {
+        removed: all.is_empty(),
+        enabled: all.iter().any(|e| e.enabled),
+        projects,
+        ask,
+    }))
+}
+
+/// Removes the packages that are part of `name` now, as far as they are vett's: what the
+/// person changed or added stays. Returns what stayed.
+fn retire(paths: &Paths, name: &str, record: &mut Record) -> Vec<String> {
+    let mut stayed = Vec::new();
+    for part in crate::reference::parts(name) {
+        let Some(installed) = record.get(part) else {
+            continue;
+        };
+        let dir = paths.packages_dir().join(part);
+        if dir.exists() && !untouched(paths, part, installed) {
+            stayed.push(format!(
+                "`{part}` is part of `{name}` now, but you changed it, so it stays; \
+                 `vett package remove {part}` removes it"
+            ));
+            continue;
+        }
+        let gone = || -> Result<(), FileError> {
+            files::remove_entry(paths, part)?;
+            for file in [format!("vett-pkg-{part}"), MANIFEST_FILE.to_owned()] {
+                let file = dir.join(file);
+                match fs::remove_file(&file) {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => {
+                        return Err(FileError::new(&file, e));
+                    }
+                    _ => {}
+                }
+            }
+            TrustStore::load(paths.package_trust_file())?.forget(part)?;
+            Ok(())
+        };
+        if let Err(e) = gone() {
+            stayed.push(format!("{part}: {e}"));
+            continue;
+        }
+        // Only when empty: a `config.ron` in it is the person's.
+        if fs::remove_dir(&dir).is_err() && dir.exists() {
+            stayed.push(format!(
+                "`{part}` is part of `{name}` now; what else you had in {} stays",
+                dir.display()
+            ));
+        }
+        record.remove(part);
+        if let Err(e) = save_record(paths, record) {
+            stayed.push(e.to_string());
+        }
+    }
+    stayed
+}
+
+/// Installs or updates one package. `before`: it is new and made of these. Returns whether
+/// this vett ships it.
 fn one(
     paths: &Paths,
     bin_dir: &Path,
     manifest: &Manifest,
     text: &str,
+    from: Option<&Before>,
     record: &mut Record,
-) -> Result<(), FileError> {
+) -> Result<bool, FileError> {
     let name = &manifest.name;
     let source = bin_dir.join(&manifest.binary);
     // A build without the package binaries ships nothing.
     if !source.is_file() {
-        return Ok(());
+        return Ok(false);
     }
     let shipped = Installed {
         binary: hash_file(&source).map_err(|e| FileError::new(&source, e))?,
@@ -117,27 +256,27 @@ fn one(
         .packages
         .iter()
         .any(|p| &p.name == name);
-    let on_disk = Installed {
-        binary: hash_file(&binary).unwrap_or_default(),
-        manifest: fs::read_to_string(&manifest_file)
-            .map(|t| text_hash(&t))
-            .unwrap_or_default(),
-    };
+    let on_disk = on_disk(paths, name, &manifest.binary);
     let before = record.get(name).cloned();
     match &before {
         // Removed from `vett.ron`: stays removed.
-        Some(_) if !listed => return Ok(()),
+        Some(_) if !listed => return Ok(true),
         // Theirs, not ours: a package of this name we did not install.
-        None if (listed || dir.exists()) && on_disk != shipped => return Ok(()),
+        None if (listed || dir.exists()) && on_disk != shipped => return Ok(true),
         // Changed since we put it there: theirs now.
-        Some(old) if on_disk != *old && on_disk != shipped => return Ok(()),
+        Some(old) if on_disk != *old && on_disk != shipped => return Ok(true),
         _ => {}
+    }
+    if from.is_some_and(|b| b.removed) {
+        record.insert(name.clone(), shipped);
+        save_record(paths, record)?;
+        return Ok(true);
     }
     let mut trust = TrustStore::load(paths.package_trust_file())?;
     // Approve a new install, or move an approval we gave along with the update. One the
     // person revoked, or gave to something else, is left as it is.
     let approve = match (&before, trust.get(name)) {
-        (None, _) => true,
+        (None, _) => from.is_none_or(|b| b.ask.is_none()),
         (Some(old), Some(a)) => a.hash == old.binary,
         (Some(_), None) => false,
     };
@@ -155,8 +294,8 @@ fn one(
             paths,
             &PackageEntry {
                 name: name.clone(),
-                enabled: true,
-                projects: Vec::new(),
+                enabled: from.is_none_or(|b| b.enabled),
+                projects: from.map(|b| b.projects.clone()).unwrap_or_default(),
             },
         )?;
     }
@@ -170,7 +309,7 @@ fn one(
             }
         }
     }
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -285,5 +424,155 @@ mod tests {
             "theirs"
         );
         assert_eq!(s.state(), None);
+    }
+
+    /// A home where an earlier vett installed `prs`, `reviews` and `milestones`.
+    struct Merge(Setup);
+
+    const PARTS: [&str; 3] = ["prs", "reviews", "milestones"];
+
+    fn manifest(name: &str) -> String {
+        format!(
+            r#"(name: "{name}", version: "1.0.0", binary: "vett-pkg-{name}", permissions: ["ui"])"#
+        )
+    }
+
+    impl Merge {
+        fn new() -> Self {
+            let s = Self(Setup::new());
+            assert_eq!(s.ship(&PARTS), Vec::<String>::new());
+            s
+        }
+
+        fn ship(&self, names: &[&str]) -> Vec<String> {
+            let bin_dir = self.0.dir.path().join("bin");
+            for name in names {
+                fs::write(bin_dir.join(format!("vett-pkg-{name}")), *name).unwrap();
+            }
+            let manifests = names.iter().map(|n| &*manifest(n).leak()).collect();
+            sync(&self.0.paths, &FirstParty { bin_dir, manifests })
+        }
+
+        fn merge(&self) -> Vec<String> {
+            self.ship(&["github"])
+        }
+
+        fn edit(&self, from: &str, to: &str) {
+            let root = self.0.paths.root_config_file();
+            let text = fs::read_to_string(&root).unwrap();
+            assert!(text.contains(from), "{text}");
+            fs::write(&root, text.replace(from, to)).unwrap();
+        }
+
+        fn states(&self) -> Vec<(String, vett_api::PackageState)> {
+            let all = crate::install::list(&self.0.paths).unwrap().packages;
+            all.into_iter().map(|p| (p.name, p.state)).collect()
+        }
+
+        fn dir(&self, name: &str) -> PathBuf {
+            self.0.paths.packages_dir().join(name)
+        }
+    }
+
+    #[test]
+    fn a_package_takes_the_place_of_its_parts() {
+        let s = Merge::new();
+        assert_eq!(s.merge(), Vec::<String>::new());
+        assert_eq!(s.states(), [("github".to_owned(), Ready)]);
+        for part in PARTS {
+            assert!(!s.dir(part).exists(), "{part}");
+        }
+        // Again, and after an update, there is nothing more to do.
+        assert_eq!(s.merge(), Vec::<String>::new());
+        assert_eq!(s.states(), [("github".to_owned(), Ready)]);
+    }
+
+    #[test]
+    fn what_the_person_changed_stays_and_is_asked_about() {
+        let s = Merge::new();
+        fs::write(s.dir("prs").join("vett-pkg-prs"), "mine").unwrap();
+        fs::write(s.dir("reviews").join("config.ron"), "(a: 1)").unwrap();
+        let said = s.merge().join("\n");
+        assert!(said.contains("you changed `prs`"), "{said}");
+        assert!(said.contains("vett package remove prs"), "{said}");
+        let kept = fs::read_to_string(s.dir("prs").join("vett-pkg-prs")).unwrap();
+        assert_eq!(kept, "mine");
+        assert!(s.dir("reviews").join("config.ron").exists());
+        assert!(!s.dir("reviews").join("package.ron").exists());
+        let mut states = s.states();
+        states.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            states,
+            [
+                ("github".to_owned(), NeedsApproval),
+                ("prs".to_owned(), NeedsApproval)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_revoked_part_leaves_the_whole_to_be_approved() {
+        let s = Merge::new();
+        let mut trust = TrustStore::load(s.0.paths.package_trust_file()).unwrap();
+        trust.forget("milestones").unwrap();
+        assert!(s.merge().join("\n").contains("`milestones`"));
+        assert_eq!(s.states(), [("github".to_owned(), NeedsApproval)]);
+        // Not approved behind the person's back later either.
+        s.merge();
+        assert_eq!(s.states(), [("github".to_owned(), NeedsApproval)]);
+    }
+
+    #[test]
+    fn disabled_removed_and_limited_parts_carry_over() {
+        let s = Merge::new();
+        s.edit("enabled: true", "enabled: false");
+        s.merge();
+        assert_eq!(s.states(), [("github".to_owned(), Disabled)]);
+
+        // One of them on: the whole is.
+        let s = Merge::new();
+        s.edit("\"prs\", enabled: true", "\"prs\", enabled: false");
+        s.merge();
+        assert_eq!(s.states(), [("github".to_owned(), Ready)]);
+
+        let s = Merge::new();
+        for part in PARTS {
+            crate::install::remove(&s.0.paths, part, false).unwrap();
+        }
+        s.merge();
+        assert_eq!(s.states(), []);
+        assert!(!s.dir("github").exists());
+        s.merge();
+        assert_eq!(s.states(), [], "stays removed");
+
+        let limits = |s: &Merge| {
+            let root = RootConfig::load(&s.0.paths).unwrap();
+            root.packages[0].projects.clone()
+        };
+        let s = Merge::new();
+        s.edit("enabled: true", "enabled: true, projects: [\"o/a\"]");
+        s.merge();
+        assert_eq!(limits(&s), ["o/a"]);
+        assert_eq!(s.states(), [("github".to_owned(), Ready)]);
+
+        let s = Merge::new();
+        s.edit(
+            "\"prs\", enabled: true",
+            "\"prs\", enabled: true, projects: [\"o/a\"]",
+        );
+        assert!(s.merge().join("\n").contains("different projects"));
+        assert_eq!(limits(&s), Vec::<String>::new());
+        assert_eq!(s.states(), [("github".to_owned(), NeedsApproval)]);
+    }
+
+    #[test]
+    fn a_persons_own_package_of_a_parts_name_is_left_alone() {
+        let s = Merge(Setup::new());
+        fs::create_dir_all(s.dir("prs")).unwrap();
+        fs::write(s.dir("prs").join("package.ron"), manifest("prs")).unwrap();
+        fs::write(s.dir("prs").join("vett-pkg-prs"), "theirs").unwrap();
+        assert_eq!(s.merge(), Vec::<String>::new());
+        assert_eq!(s.states(), [("github".to_owned(), Ready)]);
+        assert!(s.dir("prs").join("vett-pkg-prs").exists());
     }
 }

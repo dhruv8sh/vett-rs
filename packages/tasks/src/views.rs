@@ -110,7 +110,7 @@ fn from_pr() -> Command {
     )
     .with_param(Param::new("title", ParamType::String).required())
     .with_param(Param::new("project", ParamType::String))
-    .accepting(&["reviews:row", "prs:row"]);
+    .accepting(&["page:github:requests", "page:github:prs"]);
     out.keys.clear();
     out
 }
@@ -479,7 +479,7 @@ fn pull_request(r: &Value) -> Value {
         ));
     }
     let query = format!("repo:{} number:{}", cell(r, "repo"), cell(r, "pr"));
-    open_tab_at("page:prs:prs", &query)
+    open_tab_at("page:github:prs", &query)
 }
 
 /// `then(path)` if the highlighted task has a worktree.

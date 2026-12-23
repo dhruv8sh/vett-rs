@@ -5891,17 +5891,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "vett-pkg-builds"
-version = "0.4.1"
-dependencies = [
- "jiff",
- "serde_json",
- "vett-pkg-testkit",
- "vett-sdk",
- "vett-ui",
-]
-
-[[package]]
 name = "vett-pkg-dashboard"
 version = "0.4.1"
 dependencies = [
@@ -5913,7 +5902,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "vett-pkg-milestones"
+name = "vett-pkg-git"
 version = "0.4.1"
 dependencies = [
  "serde_json",
@@ -5923,7 +5912,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "vett-pkg-prs"
+name = "vett-pkg-github"
 version = "0.4.1"
 dependencies = [
  "serde_json",
@@ -5933,10 +5922,12 @@ dependencies = [
 ]
 
 [[package]]
-name = "vett-pkg-reviews"
+name = "vett-pkg-rust"
 version = "0.4.1"
 dependencies = [
+ "jiff",
  "serde_json",
+ "toml 0.9.12+spec-1.1.0",
  "vett-pkg-testkit",
  "vett-sdk",
  "vett-ui",
@@ -5975,28 +5966,16 @@ dependencies = [
  "vett-gui",
  "vett-host",
  "vett-model",
- "vett-pkg-builds",
  "vett-pkg-dashboard",
- "vett-pkg-milestones",
- "vett-pkg-prs",
- "vett-pkg-reviews",
+ "vett-pkg-git",
+ "vett-pkg-github",
+ "vett-pkg-rust",
  "vett-pkg-settings",
  "vett-pkg-tasks",
- "vett-pkg-worktrees",
  "vett-protocol",
  "vett-sdk",
  "vett-tui",
  "vett-view",
-]
-
-[[package]]
-name = "vett-pkg-worktrees"
-version = "0.4.1"
-dependencies = [
- "serde_json",
- "vett-pkg-testkit",
- "vett-sdk",
- "vett-ui",
 ]
 
 [[package]]
@@ -6089,14 +6068,12 @@ dependencies = [
  "vett-host",
  "vett-launch",
  "vett-paths",
- "vett-pkg-builds",
  "vett-pkg-dashboard",
- "vett-pkg-milestones",
- "vett-pkg-prs",
- "vett-pkg-reviews",
+ "vett-pkg-git",
+ "vett-pkg-github",
+ "vett-pkg-rust",
  "vett-pkg-settings",
  "vett-pkg-tasks",
- "vett-pkg-worktrees",
  "vett-protocol",
  "vett-sdk",
  "vett-testkit",

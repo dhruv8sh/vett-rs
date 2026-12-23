@@ -83,8 +83,8 @@ A package has one or more *pages*. `tabs` in `vett.ron` says which tab each show
 ```ron
 tabs: [
     "page:dashboard:projects",
-    (title: "Reviews", key: "r", pages: ["page:reviews:requests", "page:reviews:runs"]),
-    (title: "Work", key: "w", pages: ["page:tasks:tasks", "page:worktrees:worktrees"]),
+    (title: "Reviews", key: "r", pages: ["page:github:requests", "page:github:runs"]),
+    (title: "Work", key: "w", pages: ["page:tasks:tasks", "page:git:worktrees"]),
 ],
 ```
 
@@ -99,8 +99,10 @@ while the action goes on. A package's command that does not answer at once shows
 in the status line (TUI) or a corner of the window. In the TUI, text too long for its pane
 scrolls with the wheel; the pane beside a table never moves the table's highlight.
 
-Without `tabs`, each package has one tab with all its pages; so has a package the list does
-not mention, at the end. A page the list leaves out of a package it does mention is hidden.
+Without `tabs`, each package has one tab with all its pages, or the tabs its `package.ron`
+names: pages with the same `tab` share one, as in `(id: "runs", title: "Runs", tab: "Reviews")`.
+A tab the list has no page of comes at the end. When the list has only some of a tab's pages,
+the others are hidden.
 That, an unknown page, a page placed twice and a `key` used twice are reported in the
 diagnostics.
 
@@ -113,7 +115,7 @@ A package lists its pages in `package.ron`, in the order its own tab shows them:
 `tabs`; one that only one side knows is reported and not shown (when none match, the binary is of
 another version: its own pages are shown, and the diagnostics say to rebuild it). Without `pages`, every
 declared one is offered. Views go to a page with
-`{"open_tab": "page:reviews:runs"}` or `{"open_tab": {"tab": "page:…", "query": "…"}}`.
+`{"open_tab": "page:github:runs"}` or `{"open_tab": {"tab": "page:…", "query": "…"}}`.
 
 ### keymaps.ron
 
@@ -126,12 +128,12 @@ One map, from where a key is pressed to the keys there:
         "ctrl-t": "action:tasks:tasks:new",
         "q": "shell:app:quit",
     },
-    "page:reviews:requests": {
-        "enter": "action:reviews:requests:inspect",
+    "page:github:requests": {
+        "enter": "action:github:requests:inspect",
         // Another package's action, with parameters from the highlighted row.
         "T": (action: "action:tasks:tasks:new_from_pr", params: {"title": "Follow up {row.pr}"}),
         // Goes to another page, with a query if you like.
-        "V": (go: "page:reviews:runs", query: "repo:{row.repo} number:{row.number}"),
+        "V": (go: "page:github:runs", query: "repo:{row.repo} number:{row.number}"),
         "x": "none",                      // unbinds `x` here
     },
 }
@@ -152,11 +154,11 @@ References start with the kind of thing they name, and groups with the kind of p
 ```ron
 {
     "global": { "n": "shell:list:down" },
-    "page:prs:prs": {
-        "M": "action:prs:prs:merge",
+    "page:github:prs": {
+        "M": "action:github:prs:merge",
         "T": (action: "action:tasks:tasks:new_from_pr", params: {"title": "{row.title}"}),
     },
-    "pane:prs:prs:detail": { "f": "action:prs:prs:failing_check" },
+    "pane:github:prs:detail": { "f": "action:github:prs:failing_check" },
 }
 ```
 
@@ -175,7 +177,7 @@ A `page:` group holds the keys of the page and of its rows, and wins over the
 open. The earlier spelling (`package:context`, `package:context:action`, `vett:list:…`,
 `vett:shell:…`) still works, in one file with the new one; diagnostics and `vett doctor` list
 what it is called now. `"]": "vett:shell:next_tab"` and `"[": "vett:shell:prev_tab"`, which
-vett used to write into every file, are ignored: those keys turn pages now. `accepts` takes `"page:prs:prs"` and `"page:prs:*"`
+vett used to write into every file, are ignored: those keys turn pages now. `accepts` takes `"page:github:prs"` and `"page:github:*"`
 too. `page`, `pane`, `action`, `shell`, `global` and `vett` cannot be package names.
 
 The file is created with vett's own keys, and each package's groups are added the first time
@@ -235,7 +237,7 @@ TUI uses your terminal's palette.
     binary: "vett-reviews",       // relative to this directory
     permissions: ["forge_read", "forge_write", "ui"],
     exports: ["open_review"],     // callable as reviews.open_review
-    actions: [(id: "row:approve"), (id: "page:refresh")],   // see Actions
+    actions: [(id: "queue:approve"), (id: "queue:refresh")],   // `page:name`, see Actions
     exec: ["git"],                // programs vett may run for it (needs "exec")
     plugins: [(name: "jira", command: ["bin/jira-plugin"], env: ["JIRA_TOKEN"])],
     timeout_secs: 120,            // optional
@@ -258,11 +260,16 @@ TUI uses your terminal's palette.
 
 ## Actions
 
-Everything a key can run has a name, `package:context:action`. The context says what the
-action applies to: `row` (the highlighted or selected rows) or `page` (the tab) by default,
-or a name the package chose (the reviews runs tab uses `run` and `runs`, the milestones
-items tab `item` and `items`). The package's commands and its tab's model actions are all
-actions.
+Everything a key can run has a name, `action:package:page:name`. Two pages may each have an
+action of the same name, with keys of its own. The package's commands and its pages' model
+actions are all actions.
+
+Before, the middle was a context: `row` (the highlighted or selected rows), `page`, or a name
+the package chose. `package:context:name` still works everywhere.
+
+`prs`, `reviews` and `milestones` are pages of `github` now, `worktrees` of `git` and `builds`
+of `rust`. Their earlier names still work in `vett.ron`, `keymaps.ron`, `accepts`, `open_tab`
+and calls; diagnostics list each with today's.
 
 `package.ron` lists them, so they are known without running the program. vett compares the
 list with what the binary declares and reports any difference. Only listed actions are
@@ -270,18 +277,18 @@ list with what the binary declares and reports any difference. Only listed actio
 
 ```ron
 actions: [
-    (id: "row:inspect"),
-    (id: "row:new_from_pr", params: [
+    (id: "tasks:inspect"),
+    (id: "tasks:new_from_pr", params: [
         (name: "title", type: string, required: true),
         (name: "project", type: string),
-    ], accepts: ["reviews:row", "prs:row"]),
+    ], accepts: ["page:github:requests", "page:github:prs"]),
 ],
 ```
 
 `params` are passed to the command as its arguments. A parameter has a `name`, a `type`
 (`string`, `number`, `integer`, `boolean`, `strings`), `required` and optionally `default`.
-`accepts` says which other places a row action understands: `"prs:row"`, `"*:row"`,
-`"prs:*"` or `"*"`.
+`accepts` says which other places a row action understands: `"page:github:prs"`,
+`"page:github:*"` or `"*"`.
 
 A binding's parameters are literals or text with placeholders:
 
@@ -328,8 +335,8 @@ binaries by itself.
 
 ## vett's own packages
 
-The tabs vett ships (`dashboard`, `prs`, `reviews`, `builds`, `tasks`, `milestones`,
-`worktrees`, `settings`) are packages like any other, built as `vett-pkg-<name>` beside
+What vett ships (`dashboard`, `github`, `tasks`, `git`, `rust`, `settings`) are packages like
+any other, built as `vett-pkg-<name>` beside
 `vett`. The daemon installs them into `packages/` when it starts, lists them in `vett.ron`
 and approves them, only while the binary and `package.ron` are exactly what it shipped.
 `vett update` carries them along.
@@ -337,7 +344,10 @@ and approves them, only while the binary and `package.ron` are exactly what it s
 What you change stays yours: a package you removed or disabled is not brought back, a
 revoked approval stays revoked, a binary or manifest you replaced is left alone (and needs
 your approval), a package of yours with the same name is never overwritten, and `config.ron`
-is never written. Set `VETT_NO_FIRST_PARTY=1` to have none of this.
+is never written. When a package takes over others, as `github` did `prs`, `reviews` and
+`milestones`, it is enabled, limited to projects and approved as they were; if they differ in
+that, or you changed one, it waits for your approval. The ones you did not change are removed.
+Set `VETT_NO_FIRST_PARTY=1` to have none of this.
 
 ## Writing a package
 

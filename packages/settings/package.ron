@@ -9,15 +9,15 @@
     pages: [
         (id: "settings", title: "Settings"),
     ],
-    // What keys (keymaps.ron) and other packages may use, as "settings:context:name".
+    // What keys (keymaps.ron) and other packages may use, as "action:settings:page:name".
     actions: [
-        (id: "page:prev"),
-        (id: "page:next"),
-        (id: "row:edit"),
-        (id: "row:about"),
-        (id: "row:reset"),
-        (id: "page:scope"),
-        (id: "page:close"),
-        (id: "row:set"),
+        (id: "settings:prev"),
+        (id: "settings:next"),
+        (id: "settings:edit"),
+        (id: "settings:about"),
+        (id: "settings:reset"),
+        (id: "settings:scope"),
+        (id: "settings:close"),
+        (id: "settings:set"),
     ],
 )

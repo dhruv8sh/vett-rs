@@ -211,18 +211,16 @@ fn draft() -> ReviewDraft {
 
 /// The package binaries cargo built beside `vett`.
 fn shipped() -> FirstParty {
-    let reviews = Path::new(env!("CARGO_BIN_EXE_vett-pkg-reviews"));
+    let github = Path::new(env!("CARGO_BIN_EXE_vett-pkg-github"));
     FirstParty {
-        bin_dir: reviews.parent().unwrap().to_path_buf(),
+        bin_dir: github.parent().unwrap().to_path_buf(),
         manifests: vec![
-            vett_pkg_builds::MANIFEST,
             vett_pkg_dashboard::MANIFEST,
-            vett_pkg_milestones::MANIFEST,
-            vett_pkg_prs::MANIFEST,
-            vett_pkg_reviews::MANIFEST,
+            vett_pkg_git::MANIFEST,
+            vett_pkg_github::MANIFEST,
+            vett_pkg_rust::MANIFEST,
             vett_pkg_settings::MANIFEST,
             vett_pkg_tasks::MANIFEST,
-            vett_pkg_worktrees::MANIFEST,
         ],
     }
 }
@@ -271,16 +269,17 @@ fn fakes(repo: &str) -> Fakes {
     }
 }
 
-const EVERY_PAGE: [&str; 10] = [
+const EVERY_PAGE: [&str; 11] = [
     "dashboard:projects",
     "tasks:tasks",
-    "prs:prs",
-    "worktrees:worktrees",
-    "builds:builds",
-    "milestones:milestones",
-    "milestones:items",
-    "reviews:requests",
-    "reviews:runs",
+    "github:prs",
+    "git:worktrees",
+    "rust:builds",
+    "rust:crates",
+    "github:milestones",
+    "github:items",
+    "github:requests",
+    "github:runs",
     "settings:settings",
 ];
 
@@ -289,13 +288,11 @@ const EVERY_PAGE: [&str; 10] = [
 async fn first_party_packages_work_from_rows_to_a_posted_review() {
     // Built by cargo for this test, so `shipped` finds all of them.
     let _ = [
-        env!("CARGO_BIN_EXE_vett-pkg-builds"),
+        env!("CARGO_BIN_EXE_vett-pkg-rust"),
+        env!("CARGO_BIN_EXE_vett-pkg-git"),
         env!("CARGO_BIN_EXE_vett-pkg-dashboard"),
-        env!("CARGO_BIN_EXE_vett-pkg-milestones"),
-        env!("CARGO_BIN_EXE_vett-pkg-prs"),
         env!("CARGO_BIN_EXE_vett-pkg-settings"),
         env!("CARGO_BIN_EXE_vett-pkg-tasks"),
-        env!("CARGO_BIN_EXE_vett-pkg-worktrees"),
     ];
     let home = tempfile::Builder::new()
         .prefix("vett")
@@ -345,7 +342,7 @@ async fn first_party_packages_work_from_rows_to_a_posted_review() {
             let p = packages.packages.iter().find(|p| p.name == name);
             p.unwrap_or_else(|| panic!("no {name}")).state
         };
-        let names = ["reviews", "tasks", "dashboard", "settings"];
+        let names = ["github", "tasks", "dashboard", "settings"];
         // A busy machine may still be starting them.
         if names.map(state) == [vett_api::PackageState::Running; 4] {
             break packages;
@@ -364,7 +361,7 @@ async fn first_party_packages_work_from_rows_to_a_posted_review() {
     let deadline = Instant::now() + Duration::from_secs(20);
     let keymaps = loop {
         let text = std::fs::read_to_string(paths.config_dir.join("keymaps.ron")).unwrap();
-        if text.contains("\"page:prs:prs\"") {
+        if text.contains("\"page:git:worktrees\"") {
             break text;
         }
         assert!(Instant::now() < deadline, "no defaults added: {text}");
@@ -381,9 +378,9 @@ async fn first_party_packages_work_from_rows_to_a_posted_review() {
             assert!(Instant::now() < deadline, "`{page}` did not load");
             ui.pump().await;
         }
-        assert_ne!(ui.app.active(), Some(&TabId::from("reviews:requests")));
+        assert_ne!(ui.app.active(), Some(&TabId::from("github:requests")));
     }
-    let out = ui.app.switch(&TabId::from("reviews:requests")).await;
+    let out = ui.app.switch(&TabId::from("github:requests")).await;
     ui.send(out).await;
 
     // Rows from the package, drawn by the package.
@@ -428,7 +425,7 @@ async fn first_party_packages_work_from_rows_to_a_posted_review() {
     ui.until(&["Follow up", "#7"]).await;
     assert_eq!(ui.app.active(), Some(&TabId::from("tasks:tasks")));
     ui.press(KeyCode::Esc).await;
-    let out = ui.app.switch(&TabId::from("reviews:requests")).await;
+    let out = ui.app.switch(&TabId::from("github:requests")).await;
     ui.send(out).await;
     ui.until(&["drafted"]).await;
 
@@ -571,7 +568,7 @@ async fn an_open_ui_follows_vett_ron() {
         "stays on its page"
     );
     ui.type_key('[').await;
-    assert_eq!(ui.app.active(), Some(&TabId::from("builds:builds")));
+    assert_eq!(ui.app.active(), Some(&TabId::from("rust:builds")));
 
     // Half an edit saved: the tabs go on as they were.
     std::fs::write(paths.config_dir.join("vett.ron"), "(tabs: [").unwrap();
@@ -581,10 +578,7 @@ async fn an_open_ui_follows_vett_ron() {
         let now = client.packages().await.unwrap();
         if now.diagnostics.iter().any(|d| d.contains("vett.ron")) {
             let settings = now.packages.iter().find(|p| p.name == "settings").unwrap();
-            assert_eq!(
-                settings.tabs["settings:settings"]["parent"],
-                "builds:builds"
-            );
+            assert_eq!(settings.tabs["settings:settings"]["parent"], "rust:builds");
             break;
         }
         assert!(Instant::now() < deadline, "{:?}", now.diagnostics);

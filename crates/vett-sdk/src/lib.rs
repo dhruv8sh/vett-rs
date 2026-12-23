@@ -5,6 +5,7 @@
 //! be re-entered while it waits for the host. Never write to stdout yourself; log to
 //! stderr.
 
+mod parts;
 pub mod protocol;
 mod runtime;
 #[cfg(feature = "ratatui")]
@@ -13,4 +14,5 @@ pub mod tui;
 #[cfg(feature = "ratatui")]
 pub use ratatui;
 
+pub use parts::Parts;
 pub use runtime::{Host, Package, run, serve};

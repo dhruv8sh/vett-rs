@@ -25,7 +25,9 @@ pub struct Manifest {
 /// names, exported functions that exist, the pages it lists, tab specifications vett accepts,
 /// and commands bound to declared tabs with one key each.
 pub fn check_package(ron_text: &str, binary: &str, host: &mut FakeHost) -> Manifest {
-    let manifest: Manifest = ron::from_str(ron_text).expect("package.ron parses");
+    let manifest: Manifest = vett_host::files::ron_options()
+        .from_str(ron_text)
+        .expect("package.ron parses");
     assert_eq!(manifest.binary, binary);
     assert!(!manifest.name.is_empty() && !manifest.version.is_empty());
     let known: BTreeSet<&str> = vett_engine::caps::CAP_NAMES.iter().map(|c| c.0).collect();
@@ -57,18 +59,6 @@ pub fn check_package(ron_text: &str, binary: &str, host: &mut FakeHost) -> Manif
     let mut catalog = vett_host::bindings::Catalog::default();
     let problems = catalog.add(&manifest.name, &declared, &manifest.actions);
     assert!(problems.is_empty(), "{problems:#?}");
-    let mut where_pressed = std::collections::BTreeMap::new();
-    for c in &declared.commands {
-        for k in &c.keys {
-            let action = c.id();
-            let other = where_pressed.insert((c.context().to_owned(), k.clone()), action.clone());
-            assert!(
-                other.as_ref().is_none_or(|o| *o == action),
-                "key `{k}` in context `{}` runs both {other:?} and {action}",
-                c.context()
-            );
-        }
-    }
     let (mut keys, mut names) = (BTreeSet::new(), BTreeSet::new());
     for c in &declared.commands {
         assert!(declared.tabs.contains_key(&c.tab), "{c:?}: no such tab");

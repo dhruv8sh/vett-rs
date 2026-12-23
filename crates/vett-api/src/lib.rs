@@ -5,6 +5,7 @@ mod dto;
 mod error;
 mod issue_graph;
 mod milestones;
+pub mod moved;
 mod packages;
 pub mod posting;
 pub mod routes;

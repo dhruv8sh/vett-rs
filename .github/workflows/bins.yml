@@ -86,7 +86,7 @@ jobs:
           name=vett-${GITHUB_SHA::7}-${{ matrix.target }}
           mkdir "$name"
           cp target/${{ matrix.target }}/dist/vett README.md LICENSE "$name"/
-          for p in builds dashboard milestones prs reviews settings tasks worktrees; do
+          for p in dashboard git github rust settings tasks; do
             cp target/${{ matrix.target }}/dist/vett-pkg-$p "$name"/
           done
           tar -czf "$name.tar.gz" "$name"

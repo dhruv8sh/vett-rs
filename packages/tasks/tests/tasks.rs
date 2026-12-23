@@ -397,7 +397,7 @@ fn v_goes_to_the_pull_request_of_a_task() {
         assert!(none.get("open_tab").is_none(), "{none}");
         assert!(none["notify"].as_str().unwrap().contains("no pull request"));
         s.focus("t2");
-        let jump = json!({ "tab": "page:prs:prs", "query": "repo:o/vett number:12" });
+        let jump = json!({ "tab": "page:github:prs", "query": "repo:o/vett number:12" });
         assert_eq!(s.press(&mut h, "V")["open_tab"], jump);
         let tree = s.render(&mut h).to_string();
         assert_eq!(tree.contains("Pull request\""), surface == Surface::Gui);

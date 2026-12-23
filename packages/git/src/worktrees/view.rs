@@ -1,0 +1,412 @@
+//! Both surfaces' views and keys: the worktree table, a detail pane and the removal forms.
+
+use serde_json::{Value, json};
+use vett_sdk::protocol::{Command, Error, Surface, ViewContext};
+use vett_ui::{
+    self as ui, Model, TableOpts, ViewState, block, button, col, command, detail_open, empty, fill,
+    len, nothing, on_row, pair, s, text, truthy,
+};
+
+use super::TAB;
+
+const RULES: [(&str, &str, &str); 4] = [
+    ("missing", "Gone", "danger"),
+    ("removable", "Removable", "success"),
+    ("dirty", "Dirty", "warning"),
+    ("unpushed", "Unpushed", "warning"),
+];
+
+const IDLE: &str = "is:idle";
+
+pub(crate) fn commands() -> Vec<Command> {
+    [
+        (
+            "inspect",
+            "enter",
+            "inspect",
+            "show or hide the worktree's details",
+            true,
+        ),
+        (
+            "close",
+            "esc",
+            "close",
+            "close the open form or detail pane",
+            false,
+        ),
+        (
+            "terminal",
+            "t",
+            "terminal",
+            "open a terminal in the worktree",
+            true,
+        ),
+        (
+            "editor",
+            "e",
+            "edit",
+            "open the worktree in the editor",
+            true,
+        ),
+        (
+            "agent",
+            "l",
+            "agent",
+            "launch an agent in the worktree (asks if one already runs)",
+            true,
+        ),
+        (
+            "remove",
+            "x",
+            "remove",
+            "remove the worktree (asks first; branches kept)",
+            true,
+        ),
+        (
+            "prune",
+            "X",
+            "prune",
+            "remove idle non-task and finished-task worktrees (asks first)",
+            false,
+        ),
+        (
+            "clean_up",
+            "S",
+            "clean up",
+            "remove the suggested worktrees (asks first)",
+            false,
+        ),
+        (
+            "idle",
+            "i",
+            "idle",
+            "show only the worktrees without an agent",
+            false,
+        ),
+        (
+            "copy_path",
+            "y",
+            "copy path",
+            "copy the worktree's path",
+            true,
+        ),
+        (
+            "go_to_task",
+            "V",
+            "go to task",
+            "show the worktree's task on the Tasks tab",
+            true,
+        ),
+    ]
+    .into_iter()
+    .map(|(name, key, short, help, on_item)| {
+        let mut command = command(TAB, name, key, short, help, on_item);
+        // The editor's earlier key.
+        if name == "editor" {
+            command.keys.push("c".into());
+        }
+        command
+    })
+    .collect()
+}
+
+fn bytes(n: &Value) -> String {
+    let Some(mut v) = ui::num(n) else {
+        return String::new();
+    };
+    let units = ["B", "K", "M", "G", "T"];
+    let mut i = 0;
+    while v >= 1024.0 && i < units.len() - 1 {
+        v /= 1024.0;
+        i += 1;
+    }
+    if i == 0 {
+        format!("{v}{}", units[i])
+    } else {
+        format!("{v:.1}{}", units[i])
+    }
+}
+
+fn state_text(r: &Value) -> (&'static str, &'static str) {
+    if truthy(&r["missing"]) {
+        return ("gone", "danger");
+    }
+    match ui::v(&r["dirty"]).as_bool() {
+        Some(true) => ("dirty", "warning"),
+        Some(false) => ("clean", "success"),
+        None => ("changes unknown", "muted"),
+    }
+}
+
+fn detail(surface: Surface, r: Option<&Value>) -> Value {
+    let Some(r) = r else {
+        return block(Some("Worktree"), nothing("no worktree selected"), None);
+    };
+    let (state, tone) = state_text(r);
+    let mut kind = s(&r["kind"]);
+    if !empty(&r["task"]) {
+        kind = format!("{kind} (task {})", s(&r["task"]));
+    }
+    let agents = ui::num(&r["agents"]).unwrap_or(0.0);
+    let pr = if empty(&r["pr"]) {
+        String::new()
+    } else {
+        format!("PR #{} {}", s(&r["pr"]), s(&r["pr_state"]))
+    };
+    let unpushed = if ui::num(&r["unpushed"]).unwrap_or(0.0) > 0.0 {
+        format!("{} commits", s(&r["unpushed"]))
+    } else {
+        String::new()
+    };
+    let pairs = vec![
+        pair("project", s(&r["project"]), None),
+        pair("path", s(&r["path"]), None),
+        pair("branch", s(&r["branch"]), None),
+        pair("kind", kind, None),
+        pair("state", state, Some(tone)),
+        pair(
+            "agents",
+            if agents > 0.0 {
+                s(&r["agents"])
+            } else {
+                "none".to_owned()
+            },
+            (agents > 0.0).then_some("info"),
+        ),
+        pair("unpushed", unpushed, Some("warning")),
+        pair("pr", pr, None),
+        pair("size", bytes(&r["size"]), None),
+        pair("build", bytes(&r["build_size"]), None),
+        pair("status", s(&r["status"]), None),
+    ];
+    let mut children = vec![ui::kv(pairs)];
+    let mut sizes = vec![fill(1)];
+    if truthy(&r["removable"]) {
+        children.push(text(
+            format!("✓ Suggested for removal: {}", s(&r["reason"])),
+            Some("success"),
+        ));
+        sizes.push(len(1));
+    }
+    if surface == Surface::Tui {
+        let help = if truthy(&r["missing"]) {
+            "x clean up"
+        } else {
+            "t terminal · l launch · e editor · x remove · y copy path · V task"
+        };
+        children.push(text(help, Some("muted")));
+        sizes.push(len(1));
+    }
+    block(
+        Some(&format!("Worktree: {}", s(&r["project"]))),
+        col(children, sizes),
+        None,
+    )
+}
+
+fn check(key: &str, label: &str) -> Value {
+    ui::field_spec(key, label, "check", json!({ "value": false }))
+}
+
+fn wizard(model: Model<'_>, state: &ViewState) -> Option<Value> {
+    let confirm = |title: String, id: &str, fields, tone| {
+        block(
+            Some(&title),
+            ui::form(id, fields, "Remove", id, None),
+            Some(tone),
+        )
+    };
+    match state.mode()? {
+        "remove" => {
+            let r = model.focused()?;
+            let n = model.selected().len();
+            let title = if n > 1 {
+                format!("Remove {n} worktrees?")
+            } else if truthy(&r["missing"]) {
+                format!("Clean up {}?", s(&r["path"]))
+            } else {
+                format!("Remove {}?", s(&r["path"]))
+            };
+            Some(confirm(
+                title,
+                "remove",
+                vec![
+                    check("delete_branch", "delete the branch too"),
+                    check("force", "force (discard local changes)"),
+                ],
+                "danger",
+            ))
+        }
+        "prune" => Some(confirm(
+            "Remove idle non-task and finished-task worktrees?".to_owned(),
+            "prune",
+            vec![check("delete_branch", "delete their branches too")],
+            "warning",
+        )),
+        "prune_suggested" => Some(confirm(
+            format!(
+                "Remove the {} suggested worktrees (clean, pushed, merged, idle)?",
+                model.rule_count("removable")
+            ),
+            "prune_suggested",
+            vec![check("delete_branch", "delete their branches too")],
+            "warning",
+        )),
+        _ => None,
+    }
+}
+
+pub(crate) fn render(view: &ViewContext) -> Value {
+    let state = ViewState::of(view);
+    let model = Model::of(view);
+    let gui = view.surface == Surface::Gui;
+    let mut extra = Vec::new();
+    match model.query() {
+        "" => {}
+        IDLE => extra.push("idle only".to_owned()),
+        q => extra.push(q.to_owned()),
+    }
+    let removable = model.rule_count("removable");
+    if removable > 0 {
+        extra.push(format!("{removable} removable"));
+    }
+    let table = ui::table(
+        &vett_ui::empty_text(
+            model,
+            "no worktrees: register a project on the Project List tab",
+        ),
+        TableOpts {
+            align: gui.then_some("left"),
+            columns: vett_ui::beside_detail(view, detail_open(view), &["project", "branch"]),
+            ..TableOpts::default()
+        },
+    );
+    let page = ui::page(ui::Page {
+        item_hints: (!gui).then(|| model.focused().is_some()),
+        header: Some(ui::counts(model, &RULES)),
+        main: block(Some(&ui::title(model, &extra.join(" · "))), table, None),
+        actions: if gui { actions(view) } else { None },
+        detail: detail_open(view).then(|| detail(view.surface, model.focused())),
+        wizard: wizard(model, &state),
+        ..ui::Page::default()
+    });
+    ui::prune(ui::with_toolbar(
+        if gui { toolbar(view) } else { None },
+        page,
+    ))
+}
+
+fn remove_form(view: &ViewContext) -> Value {
+    ui::open(
+        view,
+        "remove",
+        json!({ "delete_branch": false, "force": false }),
+    )
+}
+
+fn prune_form(view: &ViewContext, id: &str) -> Value {
+    ui::open(view, id, json!({ "delete_branch": false }))
+}
+
+fn idle_query(model: Model<'_>) -> &'static str {
+    if model.query() == IDLE { "" } else { IDLE }
+}
+
+/// The tab's own actions, above the page (desktop).
+fn toolbar(view: &ViewContext) -> Option<Value> {
+    let model = Model::of(view);
+    let label = if model.query() == IDLE {
+        "Show all"
+    } else {
+        "Idle only"
+    };
+    ui::toolbar(vec![
+        button(label, json!({ "query": idle_query(model) })),
+        button("Prune idle…", prune_form(view, "prune")),
+        button("Remove suggested…", prune_form(view, "prune_suggested")),
+    ])
+}
+
+/// The Tasks tab, showing the worktree's task.
+fn task_of(r: &Value) -> Value {
+    if empty(&r["task"]) {
+        return ui::notify(format!("no task uses {}", s(&r["path"])));
+    }
+    ui::open_tab_at("page:tasks:tasks", &format!("slug:{}", s(&r["task"])))
+}
+
+/// What the highlighted worktree can do (desktop).
+fn actions(view: &ViewContext) -> Option<Value> {
+    let r = Model::of(view).focused()?;
+    let mut buttons = Vec::new();
+    if !truthy(&r["missing"]) {
+        let path = s(&r["path"]);
+        for (label, kind) in [
+            ("Launch agent", "agent"),
+            ("Terminal", "terminal"),
+            ("Editor", "editor"),
+        ] {
+            buttons.push(button(
+                label,
+                json!({ "launch": { "kind": kind, "path": path } }),
+            ));
+        }
+        buttons[0]["variant"] = json!("primary");
+    }
+    if !empty(&r["task"]) {
+        buttons.push(button("Task", task_of(r)));
+    }
+    buttons.push(button("Remove…", remove_form(view)));
+    ui::toolbar(buttons)
+}
+
+/// `f(row)` for a highlighted worktree that is still on disk.
+fn present(view: &ViewContext, f: impl FnOnce(&Value) -> Value) -> Value {
+    on_row(view, "worktree", |r| {
+        if truthy(&r["missing"]) {
+            return ui::notify(format!("the worktree is missing: {}", s(&r["path"])));
+        }
+        f(r)
+    })
+}
+
+fn launch_agent(view: &ViewContext, r: &Value) -> Value {
+    let state = ViewState::of(view);
+    let path = s(&r["path"]);
+    if ui::num(&r["agents"]).unwrap_or(0.0) > 0.0 && state.str("confirm_launch") != Some(&path) {
+        return json!({
+            "state": state.with(json!({ "confirm_launch": path }), &[]),
+            "notify": format!("an agent already runs in {path}: l again launches another"),
+        });
+    }
+    let mut launch = json!({ "kind": "agent", "path": path });
+    if !empty(&r["task"]) {
+        launch["task"] = json!(s(&r["task"]));
+    }
+    json!({ "launch": launch, "state": state.with(json!({}), &["confirm_launch"]) })
+}
+
+pub(crate) fn run_command(name: &str, view: &ViewContext) -> Result<Value, Error> {
+    let effects = match name {
+        "inspect" => ViewState::of(view).set(json!({ "detail": !detail_open(view) })),
+        "close" => ui::dismiss(view, detail_open(view)),
+        "terminal" | "editor" => present(
+            view,
+            |r| json!({ "launch": { "kind": name, "path": s(&r["path"]) } }),
+        ),
+        "agent" => present(view, |r| launch_agent(view, r)),
+        "remove" => on_row(view, "worktree", |_| remove_form(view)),
+        "prune" => prune_form(view, "prune"),
+        "clean_up" => prune_form(view, "prune_suggested"),
+        "idle" => json!({ "query": idle_query(Model::of(view)) }),
+        "copy_path" => on_row(view, "worktree", |r| ui::copy(&s(&r["path"]))),
+        "go_to_task" => on_row(view, "worktree", task_of),
+        other => {
+            return Err(Error::new(
+                "unknown_method",
+                format!("no command `{other}`"),
+            ));
+        }
+    };
+    Ok(ui::prune(effects))
+}

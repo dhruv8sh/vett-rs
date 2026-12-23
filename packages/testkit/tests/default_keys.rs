@@ -16,14 +16,12 @@ fn declare(package: impl vett_sdk::Package + 'static) -> Declaration {
 
 fn packages() -> Vec<(&'static str, Declaration)> {
     vec![
-        ("builds", declare(vett_pkg_builds::Builds)),
         ("dashboard", declare(vett_pkg_dashboard::Dashboard)),
-        ("milestones", declare(vett_pkg_milestones::Milestones)),
-        ("prs", declare(vett_pkg_prs::Prs)),
-        ("reviews", declare(vett_pkg_reviews::Reviews)),
+        ("git", declare(vett_pkg_git::package())),
+        ("github", declare(vett_pkg_github::package())),
+        ("rust", declare(vett_pkg_rust::package())),
         ("settings", declare(vett_pkg_settings::Settings)),
         ("tasks", declare(vett_pkg_tasks::Tasks)),
-        ("worktrees", declare(vett_pkg_worktrees::Worktrees)),
     ]
 }
 
@@ -133,7 +131,7 @@ fn no_default_binding_conflicts() {
 #[test]
 fn a_conflicting_default_is_found() {
     let mut all = packages();
-    let dashboard = &mut all[1].1;
+    let dashboard = &mut all[0].1;
     for c in &mut dashboard.commands {
         match c.name.as_str() {
             "remove" => c.keys = vec!["D".into()],
@@ -173,7 +171,7 @@ fn an_earlier_keymaps_file_keeps_its_keys() {
     };
     assert_eq!(keys("dashboard:projects", "dashboard:row:remove"), ["D"]);
     assert_eq!(keys("dashboard:projects", "dashboard:row:editor"), ["c"]);
-    assert_eq!(keys("worktrees:worktrees", "worktrees:page:prune"), ["P"]);
+    assert_eq!(keys("git:worktrees", "worktrees:page:prune"), ["P"]);
     assert_eq!(r.global["focus_projects"], ["P"]);
     assert_eq!(r.global["quit"], ["q"]);
     // Actions the file never mentioned have the new defaults.

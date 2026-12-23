@@ -1078,8 +1078,10 @@ impl Shell {
 
     /// Selecting needs the async host: the switch waits for [`Shell::settle`].
     fn queue_tab(&mut self, t: &str, query: Option<String>) {
-        let tab = TabId::from(t);
-        if self.tabs().iter().any(|i| i.id == tab) {
+        let there = |id: &str| self.tabs().iter().any(|i| i.id.0 == id);
+        let moved = vett_api::moved::page(t).filter(|now| !there(t) && there(now));
+        let tab = TabId::from(moved.as_deref().unwrap_or(t));
+        if there(&tab.0) {
             self.open_tab = Some((tab, query));
         } else {
             self.toast(Level::Error, vett_view::page_not_shown(t));

@@ -13,9 +13,16 @@ pub struct Offered {
     /// Where its package would like its tab (see [`arrange`]).
     pub position: i64,
     pub shortcut: Option<String>,
+    /// The tab its package puts it in: with its other pages of the same.
+    pub tab: Option<String>,
 }
 
 impl Offered {
+    /// The tab it has when `vett.ron` does not say.
+    fn own_tab(&self) -> (&str, Option<&str>) {
+        (&self.package, self.tab.as_deref())
+    }
+
     /// `package:page`, its name outside the package.
     pub fn id(&self) -> String {
         format!("{}:{}", self.package, self.page)
@@ -33,13 +40,13 @@ pub struct Placed {
 }
 
 /// The tabs of the bar in order, and what in `tabs` could not be done. `offered` has each
-/// package's pages together, in the package's order. A package `tabs` does not mention gets
-/// one tab with all its pages after the others, by the position of its first page.
+/// package's pages together, in the package's order. What a package puts in one tab, and
+/// `tabs` has no page of, gets that tab after the others, by the position of its first page.
 pub fn arrange(tabs: &[TabEntry], offered: &[Offered]) -> (Vec<Placed>, Vec<String>) {
     let mut problems = Vec::new();
     let mut placed: Vec<Placed> = Vec::new();
     let mut used: BTreeSet<String> = BTreeSet::new();
-    let mut mentioned: BTreeSet<&str> = BTreeSet::new();
+    let mut mentioned: BTreeSet<(&str, Option<&str>)> = BTreeSet::new();
     for entry in tabs {
         let (title, shortcut, pages) = match entry {
             TabEntry::Page(page) => (None, None, std::slice::from_ref(page)),
@@ -56,14 +63,16 @@ pub fn arrange(tabs: &[TabEntry], offered: &[Offered]) -> (Vec<Placed>, Vec<Stri
                 continue;
             };
             let package = reference::current(package, |p| offered.iter().any(|o| o.package == p));
-            mentioned.insert(package);
             let id = format!("{package}:{page}");
-            if !offered
+            let Some(o) = offered
                 .iter()
-                .any(|o| o.package == package && o.page == page)
-            {
+                .find(|o| o.package == package && o.page == page)
+            else {
                 problems.push(format!("tabs: no running package has `{written}`"));
-            } else if used.insert(id.clone()) {
+                continue;
+            };
+            mentioned.insert(o.own_tab());
+            if used.insert(id.clone()) {
                 tab.pages.push(id);
             } else {
                 problems.push(format!(
@@ -76,17 +85,17 @@ pub fn arrange(tabs: &[TabEntry], offered: &[Offered]) -> (Vec<Placed>, Vec<Stri
         }
     }
     for o in offered {
-        if mentioned.contains(o.package.as_str()) && !used.contains(&o.id()) {
+        if mentioned.contains(&o.own_tab()) && !used.contains(&o.id()) {
             problems.push(format!("tabs: `page:{}` is in no tab", o.id()));
         }
     }
     let mut rest: Vec<(i64, Placed)> = Vec::new();
-    let mut of_package: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut of_package: BTreeMap<(&str, Option<&str>), usize> = BTreeMap::new();
     for o in offered {
-        if mentioned.contains(o.package.as_str()) {
+        if mentioned.contains(&o.own_tab()) {
             continue;
         }
-        let at = *of_package.entry(&o.package).or_insert_with(|| {
+        let at = *of_package.entry(o.own_tab()).or_insert_with(|| {
             rest.push((o.position, Placed::default()));
             rest.len() - 1
         });
@@ -146,6 +155,7 @@ mod tests {
             page: page.into(),
             position,
             shortcut: shortcut.map(str::to_owned),
+            tab: None,
         })
         .to_vec()
     }
@@ -295,6 +305,7 @@ mod tests {
     #[test]
     fn equal_positions_go_by_name_whatever_the_order_offered() {
         let page = |package: &str| Offered {
+            tab: None,
             package: package.into(),
             page: "main".into(),
             position: 5,
@@ -326,5 +337,57 @@ mod tests {
         assert!(problems[0].contains("no running package has `page:tasks:tasks`"));
         assert_eq!(arrange(&tabs, &all), before);
         assert_eq!(arrange(&tabs, &[]).0, []);
+    }
+
+    #[test]
+    fn a_package_fills_the_tabs_it_names() {
+        let page = |page: &str, position, tab: &str| Offered {
+            package: "github".into(),
+            page: page.into(),
+            position,
+            shortcut: None,
+            tab: Some(tab.into()),
+        };
+        let mut all = vec![
+            page("prs", 20, "Pull requests"),
+            page("requests", 30, "Reviews"),
+            page("runs", 31, "Reviews"),
+            page("milestones", 60, "Milestones"),
+        ];
+        all.push(Offered {
+            package: "tasks".into(),
+            page: "tasks".into(),
+            position: 50,
+            shortcut: None,
+            tab: None,
+        });
+        let pages = |tabs: &[TabEntry]| {
+            let (placed, problems) = arrange(tabs, &all);
+            let pages: Vec<String> = placed.iter().map(|t| t.pages.join(",")).collect();
+            (pages, problems)
+        };
+        let (tabs, problems) = pages(&[]);
+        assert_eq!(
+            tabs,
+            [
+                "github:prs",
+                "github:requests,github:runs",
+                "tasks:tasks",
+                "github:milestones"
+            ]
+        );
+        assert_eq!(problems, [""; 0]);
+        // Placing one page moves its tab only; written before the packages merged.
+        let (tabs, problems) = pages(&[TabEntry::Page("page:reviews:runs".into())]);
+        assert_eq!(
+            tabs,
+            [
+                "github:runs",
+                "github:prs",
+                "tasks:tasks",
+                "github:milestones"
+            ]
+        );
+        assert_eq!(problems, ["tabs: `page:github:requests` is in no tab"]);
     }
 }

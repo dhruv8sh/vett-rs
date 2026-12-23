@@ -123,8 +123,11 @@ impl Loaded {
         self.pages.iter().any(|p| declared.contains_key(&p.id))
     }
 
-    /// Its pages in order, each with its specification and its name in a tab.
-    fn offers(&self, problems: &mut Vec<String>) -> Vec<(String, Value, Option<String>)> {
+    /// Its pages in order, each with its specification and what `package.ron` says of it.
+    fn offers(
+        &self,
+        problems: &mut Vec<String>,
+    ) -> Vec<(String, Value, Option<&files::PageEntry>)> {
         let Some(d) = self.declaration() else {
             return Vec::new();
         };
@@ -153,7 +156,7 @@ impl Loaded {
         let mut out = Vec::new();
         for p in &self.pages {
             match d.tabs.get(&p.id) {
-                Some(spec) => out.push((p.id.clone(), spec.clone(), Some(p.title.clone()))),
+                Some(spec) => out.push((p.id.clone(), spec.clone(), Some(p))),
                 None => problems.push(format!(
                     "`{}`: package.ron lists the page `{}`, which the binary does not declare",
                     self.name, p.id
@@ -425,15 +428,16 @@ impl Host {
         let mut specs = BTreeMap::new();
         let mut offered = Vec::new();
         for p in self.0.all() {
-            for (page, mut spec, title) in p.offers(problems) {
+            for (page, mut spec, entry) in p.offers(problems) {
                 let o = Offered {
                     package: p.name.clone(),
                     page,
                     position: spec["position"].as_i64().unwrap_or(0),
                     shortcut: spec["shortcut"].as_str().map(str::to_owned),
+                    tab: entry.and_then(|e| e.tab.clone()),
                 };
-                if let (Some(spec), Some(title)) = (spec.as_object_mut(), title) {
-                    spec.insert("page_title".into(), title.into());
+                if let (Some(spec), Some(entry)) = (spec.as_object_mut(), entry) {
+                    spec.insert("page_title".into(), entry.title.clone().into());
                 }
                 specs.insert(o.id(), spec);
                 offered.push(o);
