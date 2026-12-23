@@ -11,13 +11,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use serde_json::{Map, Value as Json};
+use vett_api::FocusGroupDto;
 use vett_protocol::{
     ActionOutcome, Catalogue, ClientMsg, Column, Confirm, ConfirmToken, Diagnostic, RequestId, Row,
     RowId, ServerMsg, Severity, Surface, TabId, TabInfo,
 };
 use vett_view::{
-    Effect, Input, KeyHelp, Launch, Move, Progress, Remote, TabView, Theme, UiConfig, ViewEvent,
-    ViewHost,
+    Effect, Focus, FocusDialog, FocusStep, Input, KeyHelp, Launch, Move, Progress, Remote, TabView,
+    Theme, UiConfig, ViewEvent, ViewHost,
 };
 
 use super::launch::Launcher;
@@ -36,6 +37,12 @@ pub enum Command {
     SetQuery(String),
     /// Focus these projects (empty: all).
     SetFocus(Vec<String>),
+    /// Focus the group with this id.
+    FocusGroup(String),
+    /// Open the dialog of projects and groups.
+    OpenFocus,
+    /// The name typed in it.
+    GroupName(String),
     /// A table row was clicked (0-based into the shown rows).
     Click {
         row: usize,
@@ -72,8 +79,8 @@ pub enum Command {
         height: f32,
     },
     DismissToast(u64),
-    /// A project of the focus dialog was clicked.
-    ToggleProject(usize),
+    /// An item of the open focus dialog was clicked.
+    PickFocus(usize),
 }
 
 /// The shell's own dialog, opened by its help or focus-projects key.
@@ -81,11 +88,8 @@ pub enum Command {
 pub enum Overlay {
     /// `(keys, what they do)`: the shell's, then the active view's.
     Help(Vec<(String, String)>),
-    /// Every project and whether it is ticked.
-    Projects {
-        items: Vec<(String, bool)>,
-        cursor: usize,
-    },
+    /// The projects and groups to focus.
+    Focus(FocusDialog),
 }
 
 /// Effects only the window can run.
@@ -184,6 +188,9 @@ pub struct Frame {
     pub problems: Vec<String>,
     pub projects: Vec<String>,
     pub focus: Vec<String>,
+    /// The name of the group they are.
+    pub focus_group: Option<String>,
+    pub groups: Vec<FocusGroupDto>,
     pub toasts: Vec<Toast>,
     pub confirm: Option<Confirmation>,
     pub overlay: Option<Overlay>,
@@ -212,6 +219,8 @@ impl Default for Frame {
             problems: Vec::new(),
             projects: Vec::new(),
             focus: Vec::new(),
+            focus_group: None,
+            groups: Vec::new(),
             toasts: Vec::new(),
             confirm: None,
             overlay: None,
@@ -248,7 +257,8 @@ pub struct Shell {
     next_toast: u64,
     diagnostics: Vec<Diagnostic>,
     projects: Vec<String>,
-    focus: Vec<String>,
+    focus: Focus,
+    groups: Vec<FocusGroupDto>,
     form_errors: BTreeMap<String, String>,
     outbox: Vec<ClientMsg>,
     effects: Vec<UiEffect>,
@@ -297,7 +307,8 @@ impl Shell {
             next_toast: 1,
             diagnostics: Vec::new(),
             projects: Vec::new(),
-            focus: Vec::new(),
+            focus: Focus::default(),
+            groups: Vec::new(),
             form_errors: BTreeMap::new(),
             outbox: Vec::new(),
             effects: Vec::new(),
@@ -383,6 +394,17 @@ impl Shell {
                 });
                 self.view_confirm = Some(c);
             }
+            ViewEvent::Projects { projects, groups } => {
+                if let Some(Overlay::Focus(dialog)) = &mut self.overlay {
+                    dialog.update(&groups, &projects);
+                }
+                self.projects = projects;
+                if self.focus.follow(&groups) {
+                    self.focus_on(self.focus.clone());
+                }
+                self.groups = groups;
+            }
+            ViewEvent::GroupFailed(why) => self.toast(Level::Error, why),
             ViewEvent::Running { title, on } => self.running.set(&title, on),
             ViewEvent::Failed { message, .. } => self.toast(Level::Error, message),
             ViewEvent::Open { tab, command, args } => {
@@ -586,7 +608,7 @@ impl Shell {
         };
         let mut v: TabView<GuiWidget> = host.open(info).await;
         v.set_keymap(self.ui.keymap.clone());
-        v.set_focus(self.focus.clone());
+        v.set_focus(self.focus.projects.clone());
         self.views.insert(tab.clone(), v);
     }
 
@@ -713,13 +735,23 @@ impl Shell {
                     v.set_query(q);
                 }
             }
-            Command::SetFocus(f) => self.set_focus(&f),
-            Command::ToggleProject(i) => {
-                if let Some(Overlay::Projects { items, cursor }) = &mut self.overlay
-                    && let Some(item) = items.get_mut(i)
-                {
-                    item.1 = !item.1;
-                    *cursor = i;
+            Command::SetFocus(f) => self.focus_on(Focus::on(f)),
+            Command::FocusGroup(id) => {
+                let group = self.groups.iter().find(|g| g.id == id);
+                if let Some(focus) = group.and_then(Focus::group) {
+                    self.focus_on(focus);
+                }
+            }
+            Command::OpenFocus => self.open_focus(),
+            Command::GroupName(name) => {
+                if let Some(Overlay::Focus(dialog)) = &mut self.overlay {
+                    dialog.set_name(&name);
+                }
+            }
+            Command::PickFocus(i) => {
+                if let Some(Overlay::Focus(mut dialog)) = self.overlay.take() {
+                    let step = dialog.pick(i);
+                    self.focus_step(dialog, step);
                 }
             }
             Command::Click { row, ctrl, shift } => self.click(row, ctrl, shift),
@@ -789,41 +821,39 @@ impl Shell {
         }
     }
 
-    fn set_focus(&mut self, focus: &[String]) {
-        self.focus = focus.to_vec();
+    fn focus_on(&mut self, focus: Focus) {
+        self.focus = focus;
         for v in self.views.values_mut() {
-            v.set_focus(focus.to_vec());
+            v.set_focus(self.focus.projects.clone());
         }
+    }
+
+    fn open_focus(&mut self) {
+        let dialog = FocusDialog::new(&self.groups, &self.projects, &self.focus);
+        self.overlay = Some(Overlay::Focus(dialog));
+    }
+
+    /// Goes on from a key or click in the focus dialog.
+    fn focus_step(&mut self, dialog: FocusDialog, step: Option<FocusStep>) {
+        match step {
+            Some(FocusStep::Close) => return,
+            Some(FocusStep::Focus(focus)) => return self.focus_on(focus),
+            Some(FocusStep::Change(change)) => match &self.remote {
+                Some(r) => r.change_group(change),
+                None => self.toast(Level::Error, "not connected to the daemon"),
+            },
+            None => {}
+        }
+        self.overlay = Some(Overlay::Focus(dialog));
     }
 
     /// Keys of the open dialog, as in the terminal.
     fn overlay_key(&mut self, key: &str, overlay: Overlay) {
-        let Overlay::Projects {
-            mut items,
-            mut cursor,
-        } = overlay
-        else {
-            // Any key closes the help.
-            return;
-        };
-        match key {
-            "esc" | "q" => return,
-            "up" | "k" => cursor = cursor.saturating_sub(1),
-            "down" | "j" => cursor = (cursor + 1).min(items.len().saturating_sub(1)),
-            "space" => {
-                if let Some(i) = items.get_mut(cursor) {
-                    i.1 = !i.1;
-                }
-            }
-            "a" => items.iter_mut().for_each(|i| i.1 = false),
-            "enter" => {
-                let ticked = items.into_iter().filter(|i| i.1).map(|i| i.0);
-                self.set_focus(&ticked.collect::<Vec<_>>());
-                return;
-            }
-            _ => {}
+        // Any key closes the help.
+        if let Overlay::Focus(mut dialog) = overlay {
+            let step = dialog.key(key);
+            self.focus_step(dialog, step);
         }
-        self.overlay = Some(Overlay::Projects { items, cursor });
     }
 
     fn help_rows(&self) -> Vec<(String, String)> {
@@ -959,15 +989,7 @@ impl Shell {
             return;
         }
         if is(&global.focus_projects) {
-            let items = self
-                .projects
-                .iter()
-                .map(|p| {
-                    let on = self.focus.iter().any(|f| f.eq_ignore_ascii_case(p));
-                    (p.clone(), on)
-                })
-                .collect();
-            self.overlay = Some(Overlay::Projects { items, cursor: 0 });
+            self.open_focus();
             return;
         }
         if is(&global.refresh) {
@@ -1149,7 +1171,9 @@ impl Shell {
             slot: self.active_slot(),
             pages: self.pages(),
             projects: self.projects.clone(),
-            focus: self.focus.clone(),
+            focus: self.focus.projects.clone(),
+            focus_group: self.focus.group.as_ref().map(|g| g.name.clone()),
+            groups: self.groups.clone(),
             toasts: self.toasts.clone(),
             confirm: self.confirm.clone(),
             overlay: self.overlay.clone(),

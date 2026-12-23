@@ -17,14 +17,15 @@ use futures::StreamExt;
 use serde_json::{Map, Value as Json, json};
 use tokio::sync::{mpsc, oneshot};
 use vett_api::{
-    BindingDto, Input, PackageActReq, PackageActionResultReq, PackageCommandReq, PackageDto,
-    PackageEffectDto, PackageInputReq, PackageNotice, PackageOutcomeDto, PackageState, PackagesDto,
-    Size, ViewContext,
+    BindingDto, FocusGroupDto, Input, PackageActReq, PackageActionResultReq, PackageCommandReq,
+    PackageDto, PackageEffectDto, PackageInputReq, PackageNotice, PackageOutcomeDto, PackageState,
+    PackagesDto, ProjectDto, PutFocusGroupReq, Size, ViewContext, routes,
 };
 use vett_client::Client;
 use vett_engine::{ErrKind, PrimError};
 use vett_protocol::{Surface, TabId};
 
+use crate::focus::GroupChange;
 use crate::host::{View, ViewFuture, ViewInput, ViewSource};
 use crate::view::{KeyText, Scope};
 
@@ -62,6 +63,13 @@ pub enum ViewEvent {
     },
     /// Packages started, stopped or changed.
     Changed,
+    /// The registered projects and the focus groups, as they are now.
+    Projects {
+        projects: Vec<String>,
+        groups: Vec<FocusGroupDto>,
+    },
+    /// A focus group could not be changed, and why.
+    GroupFailed(String),
     /// A command that did not answer at once is running, or (`on: false`) ended.
     Running { title: String, on: bool },
 }
@@ -208,6 +216,52 @@ impl Remote {
         }
     }
 
+    /// Reads the projects and focus groups, as an event. Says nothing when the daemon does
+    /// not answer: what is known stays.
+    async fn read_projects(&self) {
+        let client = &self.0.client;
+        let projects = client.get::<Vec<ProjectDto>>(routes::PROJECTS);
+        let (projects, groups) = tokio::join!(projects, client.focus_groups());
+        if let (Ok(projects), Ok(groups)) = (projects, groups) {
+            let _ = self.0.events.send(ViewEvent::Projects {
+                projects: projects.into_iter().map(|p| p.name).collect(),
+                groups,
+            });
+        }
+    }
+
+    /// Asks the daemon to change a focus group, without waiting: the groups as they are then
+    /// arrive as an event, or why it failed.
+    pub fn change_group(&self, change: GroupChange) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            let client = &me.0.client;
+            let done = match change {
+                GroupChange::Save { name, projects } => {
+                    let req = PutFocusGroupReq {
+                        projects: Some(projects),
+                        rename_to: None,
+                    };
+                    client.put_focus_group(&name, &req).await
+                }
+                GroupChange::Rename { name, to } => {
+                    let req = PutFocusGroupReq {
+                        projects: None,
+                        rename_to: Some(to),
+                    };
+                    client.put_focus_group(&name, &req).await
+                }
+                GroupChange::Delete { name } => client.delete_focus_group(&name).await,
+            };
+            match done {
+                Ok(_) => me.read_projects().await,
+                Err(e) => {
+                    let _ = me.0.events.send(ViewEvent::GroupFailed(e.body().message));
+                }
+            }
+        });
+    }
+
     /// Passes the daemon's notices on as events until the daemon stops or the frontend is
     /// gone. Run it once per daemon connection.
     pub async fn follow(self) {
@@ -218,6 +272,7 @@ impl Remote {
         if self.0.events.send(ViewEvent::Changed).is_err() {
             return;
         }
+        self.read_projects().await;
         while let Some(Ok(notice)) = notices.next().await {
             let event = match notice {
                 PackageNotice::Invalidate { tab } => ViewEvent::Invalidate(TabId::from(tab)),
@@ -229,6 +284,11 @@ impl Remote {
                     args,
                 },
                 PackageNotice::Changed { .. } => ViewEvent::Changed,
+                PackageNotice::Projects => {
+                    self.read_projects().await;
+                    continue;
+                }
+                PackageNotice::Other => continue,
             };
             if self.0.events.send(event).is_err() {
                 return;

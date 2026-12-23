@@ -370,3 +370,50 @@ async fn an_action_naming_no_rows_gets_those_it_takes() {
         assert_eq!(json!(req.unwrap().rows), wanted, "{action}");
     }
 }
+
+#[tokio::test]
+async fn focus_groups_are_changed_without_waiting() {
+    use vett_view::GroupChange;
+    let mut f = frontend(Surface::Tui).await;
+    let shop = json!({ "id": "1", "name": "Shop", "projects": ["api"] });
+    let project = json!({ "id": "p", "name": "api", "root": "/api", "repo": "acme/api",
+        "default_branch": "main", "registered_at": "2026-01-01T00:00:00Z" });
+    f.daemon.say("projects", [ok(json!([project]))]);
+    f.daemon.say("focus-groups", [ok(json!([shop]))]);
+    f.daemon.say("Shop", [ok(shop)]);
+    let changes = [
+        GroupChange::Save {
+            name: "Shop".into(),
+            projects: vec!["api".into()],
+        },
+        GroupChange::Rename {
+            name: "Shop".into(),
+            to: "Store".into(),
+        },
+        GroupChange::Delete {
+            name: "Shop".into(),
+        },
+    ];
+    for change in changes {
+        f.remote.change_group(change);
+        // The groups as they are now follow.
+        let ViewEvent::Projects { projects, groups } = f.event().await else {
+            panic!("no projects");
+        };
+        assert_eq!((projects.len(), groups[0].name.as_str()), (1, "Shop"));
+    }
+    assert_eq!(
+        f.daemon.asked("Shop"),
+        [
+            json!({ "projects": ["api"] }),
+            json!({ "rename_to": "Store" }),
+            Json::Null,
+        ]
+    );
+    f.daemon.say("Shop", [failed(409, "conflict")]);
+    f.remote.change_group(GroupChange::Delete {
+        name: "Shop".into(),
+    });
+    assert!(matches!(f.event().await, ViewEvent::GroupFailed(m) if m == "it is conflict"));
+    f.quiet();
+}

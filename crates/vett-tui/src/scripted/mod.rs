@@ -347,6 +347,7 @@ async fn event_loop(
                         retry_at = tokio::time::Instant::now() + backoff;
                     }
                 }
+                Out::Group(change) => remote.change_group(change),
                 Out::Copy(text) => copy_osc52(&text),
                 Out::OpenUrl(url) => {
                     let client = client.clone();

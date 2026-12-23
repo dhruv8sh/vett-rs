@@ -431,3 +431,37 @@ async fn plugins_programs_and_a_changed_binary() {
     assert_eq!(s, StatusCode::OK, "{b}");
     runtime.stop().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apps_hear_when_projects_or_groups_change() {
+    let h = harness();
+    let _runtime = h.start().await;
+    let req = Request::get("/v1/packages/events").body(Body::empty());
+    let resp = h.app.clone().oneshot(req.unwrap()).await.unwrap();
+    let mut notices = resp.into_body();
+    let mut heard = async || {
+        let wait = Duration::from_secs(5);
+        loop {
+            let frame = tokio::time::timeout(wait, notices.frame()).await;
+            let data = frame.expect("a notice").unwrap().unwrap().into_data();
+            let text = String::from_utf8_lossy(&data.unwrap()).into_owned();
+            if text.contains(r#"{"type":"projects"}"#) {
+                return;
+            }
+        }
+    };
+    let root = "/src/widget";
+    h.vcs.add_repo(root, repo_info(root, Some("acme/widget")));
+    let (s, b) = h
+        .call("POST", "/v1/projects", json!({ "path": root }))
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    heard().await;
+    let group = json!({ "projects": ["widget"] });
+    let (s, b) = h.call("PUT", "/v1/focus-groups/Shop", group).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    heard().await;
+    let (s, _) = h.call("DELETE", "/v1/projects/widget", Value::Null).await;
+    assert_eq!(s, StatusCode::OK);
+    heard().await;
+}

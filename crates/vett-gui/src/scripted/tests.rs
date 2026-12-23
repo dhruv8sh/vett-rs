@@ -2057,3 +2057,91 @@ async fn pages_turn_while_a_package_is_stuck() {
     let asked = asked.lock().unwrap();
     assert!(asked.iter().any(|a| a.contains("/render")), "{asked:?}");
 }
+
+fn group(id: &str, name: &str, projects: &[&str]) -> vett_api::FocusGroupDto {
+    vett_api::FocusGroupDto {
+        id: id.into(),
+        name: name.into(),
+        projects: projects.iter().map(|p| (*p).to_owned()).collect(),
+    }
+}
+
+fn know(groups: Vec<vett_api::FocusGroupDto>) -> ViewEvent {
+    ViewEvent::Projects {
+        projects: vec!["vett".into(), "web".into()],
+        groups,
+    }
+}
+
+#[tokio::test]
+async fn a_group_is_focused_and_followed() {
+    let mut s = shell().await;
+    s.view_event(know(vec![group("1", "Work", &["vett"])]))
+        .await;
+    s.command(Command::OpenFocus).await;
+    s.command(Command::Key("enter".into())).await;
+    let f = s.frame().await;
+    assert_eq!((f.overlay, f.focus), (None, vec!["vett".to_owned()]));
+    assert_eq!(f.focus_group.as_deref(), Some("Work"));
+    // Another window renames it and gives it another project.
+    s.view_event(know(vec![group("1", "Job", &["vett", "web"])]))
+        .await;
+    let f = s.frame().await;
+    assert_eq!(f.focus, ["vett", "web"]);
+    assert_eq!(f.focus_group.as_deref(), Some("Job"));
+    assert_eq!(s.view("items").unwrap().focus(), ["vett", "web"]);
+    // Deleted: its projects stay.
+    s.view_event(know(Vec::new())).await;
+    let f = s.frame().await;
+    assert_eq!((f.focus.len(), f.focus_group), (2, None));
+}
+
+#[tokio::test]
+async fn the_header_and_a_click_choose_a_group_too() {
+    let mut s = shell().await;
+    s.view_event(know(vec![
+        group("1", "Work", &["vett"]),
+        group("2", "Empty", &[]),
+    ]))
+    .await;
+    s.command(Command::FocusGroup("1".into())).await;
+    assert_eq!(s.frame().await.focus, ["vett"]);
+    s.command(Command::FocusGroup("2".into())).await;
+    assert_eq!(s.frame().await.focus, ["vett"], "it would mean everything");
+    s.command(Command::SetFocus(vec!["web".into()])).await;
+    assert_eq!(s.frame().await.focus_group, None);
+    s.command(Command::Key("F".into())).await;
+    s.command(Command::PickFocus(2)).await;
+    let Some(Overlay::Focus(d)) = s.frame().await.overlay else {
+        panic!("still open")
+    };
+    assert_eq!(d.cursor(), 2);
+    s.command(Command::PickFocus(0)).await;
+    let f = s.frame().await;
+    assert_eq!((f.overlay, f.focus_group), (None, Some("Work".into())));
+}
+
+#[tokio::test]
+async fn changing_a_group_keeps_the_dialog_and_shows_why_it_failed() {
+    let mut s = shell().await;
+    s.view_event(know(vec![group("1", "Work", &["vett"])]))
+        .await;
+    for k in ["F", "r"] {
+        s.command(Command::Key(k.into())).await;
+    }
+    s.command(Command::GroupName("Job".into())).await;
+    s.command(Command::Key("enter".into())).await;
+    let f = s.frame().await;
+    assert!(matches!(f.overlay, Some(Overlay::Focus(_))));
+    let shows = |s: &Shell, t: &str| s.toasts().iter().any(|x| x.text.contains(t));
+    assert!(shows(&s, "not connected"), "this shell has no daemon");
+    s.view_event(ViewEvent::GroupFailed("the name is taken".into()))
+        .await;
+    assert!(shows(&s, "the name is taken"));
+    // The open dialog follows the daemon.
+    s.view_event(know(vec![group("1", "Job", &["vett"])])).await;
+    let Some(Overlay::Focus(d)) = s.frame().await.overlay else {
+        panic!("still open")
+    };
+    assert_eq!(d.on_group().unwrap().name, "Job");
+}

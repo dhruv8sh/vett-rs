@@ -2,6 +2,7 @@ pub(crate) mod authoring;
 pub(crate) mod builds;
 pub(crate) mod costs;
 pub(crate) mod events;
+pub(crate) mod focus_groups;
 pub(crate) mod forge;
 pub(crate) mod issue_graph;
 pub(crate) mod milestones;
@@ -33,6 +34,7 @@ pub fn app(state: AppState) -> Router {
         .route(routes::HEALTH, get(system::health))
         .merge(scripts::routes())
         .merge(packages::routes())
+        .merge(focus_groups::routes())
         .route(routes::STATUS, get(system::status))
         .route(routes::GITHUB_LIMITS, get(system::github_limits))
         .route(routes::SHUTDOWN, post(system::shutdown))

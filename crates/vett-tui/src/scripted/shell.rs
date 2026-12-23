@@ -20,13 +20,15 @@ use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use serde_json::{Map, Value as Json};
+use vett_api::FocusGroupDto;
 use vett_protocol::{
     ActionOutcome, Catalogue, ClientMsg, Confirm, ConfirmToken, Diagnostic, RequestId, Row, RowId,
     ServerMsg, Severity, Surface, TabId, TabInfo, Value,
 };
 use vett_view::{
-    Confirmation, Effect, Feeds, FormField, Input, Move, Pages, Progress, Scope, TabView, UiConfig,
-    ViewError, ViewEvent, ViewHost, in_progress,
+    Confirmation, Effect, Feeds, Focus, FocusAsk, FocusDialog, FocusItem, FocusStep, FormField,
+    GroupChange, Input, Move, Pages, Progress, Scope, TabView, UiConfig, ViewError, ViewEvent,
+    ViewHost, in_progress,
 };
 
 use super::form::{
@@ -52,6 +54,8 @@ pub enum Out {
     /// Open a terminal, the editor or an agent session; report back with
     /// [`ScriptedApp::launched`].
     Launch(vett_view::Launch),
+    /// Change a focus group.
+    Group(GroupChange),
     Quit,
 }
 
@@ -108,10 +112,7 @@ pub enum Mode {
     /// The key help (`?`); any key closes.
     Help,
     /// Choosing the focused projects.
-    Focus {
-        items: Vec<(String, bool)>,
-        cursor: usize,
-    },
+    Focus(FocusDialog),
 }
 
 #[derive(Debug, Clone)]
@@ -153,7 +154,8 @@ pub struct ScriptedApp {
     active: Option<TabId>,
     feeds: Feeds,
     mode: Mode,
-    focus: Vec<String>,
+    focus: Focus,
+    groups: Vec<FocusGroupDto>,
     projects: Vec<String>,
     notice: Option<Notice>,
     pending: BTreeMap<RequestId, Pending>,
@@ -189,7 +191,8 @@ impl ScriptedApp {
             active: None,
             feeds: Feeds::default(),
             mode: Mode::Normal,
-            focus: Vec::new(),
+            focus: Focus::default(),
+            groups: Vec::new(),
             projects: Vec::new(),
             notice: None,
             pending: BTreeMap::new(),
@@ -254,7 +257,7 @@ impl ScriptedApp {
         self.active.as_ref().and_then(|a| self.tabs.get(a))
     }
     pub fn focus(&self) -> &[String] {
-        &self.focus
+        &self.focus.projects
     }
     pub fn connected(&self) -> bool {
         self.connected
@@ -429,7 +432,7 @@ impl ScriptedApp {
     async fn open_view(&self, info: TabInfo) -> Tab {
         let mut view: TabView<TuiWidget> = self.host.open(info).await;
         view.set_keymap(self.ui.keymap.clone());
-        view.set_focus(self.focus.clone());
+        view.set_focus(self.focus.projects.clone());
         view.set_window_height(self.height);
         Tab {
             view,
@@ -627,6 +630,22 @@ impl ScriptedApp {
                     out.extend(self.run_pending_command().await);
                 }
                 out
+            }
+            ViewEvent::Projects { projects, groups } => {
+                if let Mode::Focus(dialog) = &mut self.mode {
+                    dialog.update(&groups, &projects);
+                }
+                self.projects = projects;
+                let changed = self.focus.follow(&groups);
+                self.groups = groups;
+                if changed {
+                    self.apply_focus().await;
+                }
+                Vec::new()
+            }
+            ViewEvent::GroupFailed(why) => {
+                self.say(NoticeKind::Error, why);
+                Vec::new()
             }
             ViewEvent::Running { title, on } => {
                 self.running.set(&title, on);
@@ -865,9 +884,9 @@ impl ScriptedApp {
                 self.mode = Mode::Normal;
                 return Vec::new();
             }
-            Mode::Focus { items, cursor } => {
-                self.focus_key(&name, items, cursor).await;
-                return Vec::new();
+            Mode::Focus(mut dialog) => {
+                let step = dialog.key(&name);
+                return self.focus_step(dialog, step).await;
             }
         }
         // Tab chords (ctrl+2, ctrl+p, or alt+…) come before forms and views.
@@ -972,17 +991,8 @@ impl ScriptedApp {
             return self.switch(&page).await;
         }
         if is(&global.focus_projects) {
-            let items = self
-                .projects
-                .iter()
-                .map(|p| {
-                    (
-                        p.clone(),
-                        self.focus.iter().any(|f| f.eq_ignore_ascii_case(p)),
-                    )
-                })
-                .collect();
-            self.mode = Mode::Focus { items, cursor: 0 };
+            let dialog = FocusDialog::new(&self.groups, &self.projects, &self.focus);
+            self.mode = Mode::Focus(dialog);
         } else if is(&global.help) {
             self.mode = Mode::Help;
         } else if is(&global.diagnostics) {
@@ -1140,11 +1150,10 @@ impl ScriptedApp {
                 return self.key(KeyEvent::new(code, KeyModifiers::NONE)).await;
             }
             Click::Project(i) => {
-                if let Mode::Focus { items, cursor } = &mut self.mode
-                    && let Some(item) = items.get_mut(i)
-                {
-                    item.1 = !item.1;
-                    *cursor = i;
+                if let Mode::Focus(dialog) = &self.mode {
+                    let mut dialog = dialog.clone();
+                    let step = dialog.pick(i);
+                    return self.focus_step(dialog, step).await;
                 }
             }
             Click::Query => {
@@ -1402,48 +1411,41 @@ impl ScriptedApp {
         self.refresh().await;
     }
 
-    async fn focus_key(&mut self, name: &str, mut items: Vec<(String, bool)>, mut cursor: usize) {
-        match name {
-            "esc" | "q" => {
+    /// Goes on from a key or click in the focus dialog.
+    async fn focus_step(&mut self, dialog: FocusDialog, step: Option<FocusStep>) -> Vec<Out> {
+        self.mode = Mode::Focus(dialog);
+        match step {
+            None => {}
+            Some(FocusStep::Close) => self.mode = Mode::Normal,
+            Some(FocusStep::Focus(focus)) => {
                 self.mode = Mode::Normal;
-                return;
+                self.focus_on(focus).await;
             }
-            "up" | "k" => cursor = cursor.saturating_sub(1),
-            "down" | "j" => cursor = (cursor + 1).min(items.len().saturating_sub(1)),
-            "space" => {
-                if let Some(i) = items.get_mut(cursor) {
-                    i.1 = !i.1;
-                }
-            }
-            "a" => {
-                for i in &mut items {
-                    i.1 = false;
-                }
-            }
-            "enter" => {
-                let focus: Vec<String> =
-                    items.iter().filter(|i| i.1).map(|i| i.0.clone()).collect();
-                self.set_focus(focus).await;
-                self.mode = Mode::Normal;
-                return;
-            }
-            _ => {}
+            Some(FocusStep::Change(change)) => return vec![Out::Group(change)],
         }
-        self.mode = Mode::Focus { items, cursor };
+        Vec::new()
     }
 
     /// Sets the focused projects (empty: all) on every view.
     pub async fn set_focus(&mut self, focus: Vec<String>) {
+        self.focus_on(Focus::on(focus)).await;
+    }
+
+    async fn focus_on(&mut self, focus: Focus) {
         self.focus = focus;
-        for t in self.tabs.values_mut() {
-            t.view.set_focus(self.focus.clone());
-        }
-        let text = if self.focus.is_empty() {
+        let text = if self.focus.projects.is_empty() {
             "focus: all projects".to_owned()
         } else {
-            format!("focus: {}", self.focus.join(", "))
+            format!("focus: {}", self.focus.name())
         };
         self.say(NoticeKind::Info, text);
+        self.apply_focus().await;
+    }
+
+    async fn apply_focus(&mut self) {
+        for t in self.tabs.values_mut() {
+            t.view.set_focus(self.focus.projects.clone());
+        }
         self.refresh().await;
     }
 
@@ -1792,41 +1794,7 @@ impl ScriptedApp {
                 );
                 drawn.hit(area, Click::Dialog("esc".into()));
             }
-            Mode::Focus { items, cursor } => {
-                let mut lines: Vec<Line> = items
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (name, on))| {
-                        let l = Line::from(format!("{} {name}", if *on { "[x]" } else { "[ ]" }));
-                        if i == *cursor { l.reversed() } else { l }
-                    })
-                    .collect();
-                if lines.is_empty() {
-                    lines.push(Line::from("no registered projects".dim()));
-                }
-                let n = items.len();
-                drawn.hit(area, Click::Dialog("esc".into()));
-                let body = dialog(
-                    frame,
-                    " Focus projects ",
-                    lines,
-                    Line::from(vec![
-                        Span::styled("space", key_style()),
-                        Span::from(" toggle  "),
-                        Span::styled("a", key_style()),
-                        Span::from(" all  "),
-                        Span::styled("enter", key_style()),
-                        Span::from(" apply  "),
-                        Span::styled("esc", key_style()),
-                        Span::from(" cancel"),
-                    ]),
-                    Style::new().cyan(),
-                    &mut drawn,
-                );
-                for i in 0..n {
-                    drawn.hit(mouse::line(body, i), Click::Project(i));
-                }
-            }
+            Mode::Focus(focus) => draw_focus(frame, focus, &mut drawn),
             Mode::Help => {
                 let lines = self.help_lines(dialog_width(frame.area()).saturating_sub(2));
                 // The border, a blank line and the footer take four rows.
@@ -1981,8 +1949,8 @@ impl ScriptedApp {
             x = x.saturating_add(w).saturating_add(1);
         };
         let mut after: usize = 0;
-        if !self.focus.is_empty() {
-            after += Span::from(format!(" focus: {}", self.focus.join(", "))).width();
+        if !self.focus.projects.is_empty() {
+            after += Span::from(format!(" focus: {}", self.focus.name())).width();
         }
         if !self.connected {
             after += Span::from(" ● offline").width();
@@ -2009,8 +1977,8 @@ impl ScriptedApp {
             });
             spans.push(Span::from(" "));
         }
-        if !self.focus.is_empty() {
-            let s = Span::from(format!(" focus: {}", self.focus.join(", "))).cyan();
+        if !self.focus.projects.is_empty() {
+            let s = Span::from(format!(" focus: {}", self.focus.name())).cyan();
             let key = self.ui.global.focus_projects.first().cloned();
             hit(&s, Click::Shell(key.unwrap_or_default()));
             spans.push(s);
@@ -2505,6 +2473,133 @@ fn subject(rows: &[&Row], ids: &[RowId]) -> String {
 /// How wide a dialog over `a` is.
 fn dialog_width(a: Rect) -> u16 {
     a.width.saturating_sub(4).clamp(20, 72).min(a.width)
+}
+
+/// The groups above the projects, and the line each item is on.
+fn focus_items(dialog: &FocusDialog) -> (Vec<Line<'static>>, Vec<usize>) {
+    let (mut lines, mut at) = (Vec::new(), Vec::new());
+    let (mut groups, mut projects) = (false, false);
+    for (i, item) in dialog.items().enumerate() {
+        let line = match item {
+            FocusItem::Group { group, shown } => {
+                if !groups {
+                    lines.push(Line::from("Groups".bold()));
+                    groups = true;
+                }
+                let mark = if shown { "›" } else { " " };
+                let of = if group.projects.is_empty() {
+                    "no projects".to_owned()
+                } else {
+                    group.projects.join(", ")
+                };
+                Line::from(vec![
+                    Span::from(format!("{mark} {:<14} ", group.name)),
+                    Span::from(of).dim(),
+                ])
+            }
+            FocusItem::Project { name, ticked } => {
+                if groups && !projects {
+                    lines.push(Line::from("Projects".bold()));
+                }
+                projects = true;
+                Line::from(format!("{} {name}", if ticked { "[x]" } else { "[ ]" }))
+            }
+        };
+        at.push(lines.len());
+        lines.push(if i == dialog.cursor() {
+            line.reversed()
+        } else {
+            line
+        });
+    }
+    (lines, at)
+}
+
+/// The groups above the projects, or what the dialog asks.
+fn draw_focus(frame: &mut Frame<'_>, dialog: &FocusDialog, drawn: &mut Drawn) {
+    let area = frame.area();
+    drawn.hit(area, Click::Dialog("esc".into()));
+    let keys = |keys: &[(&'static str, &'static str)]| {
+        let mut spans = Vec::new();
+        for (key, what) in keys {
+            spans.push(Span::styled(*key, key_style()));
+            spans.push(Span::from(format!(" {what}  ")));
+        }
+        Line::from(spans)
+    };
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut at = Vec::new();
+    let footer = match dialog.ask() {
+        Some(FocusAsk::Save { name } | FocusAsk::Rename { name, .. }) => {
+            let what = match dialog.ask() {
+                Some(FocusAsk::Rename { from, .. }) => format!("New name of {from}: "),
+                _ => "Save the ticked projects as: ".to_owned(),
+            };
+            lines.push(Line::from(vec![
+                Span::from(what).dim(),
+                Span::from(name.clone()),
+                Span::from("▏"),
+            ]));
+            keys(&[("enter", "save"), ("esc", "cancel")])
+        }
+        Some(FocusAsk::Replace { name }) => {
+            lines.push(Line::from(format!(
+                "There is a group {name}. Replace its projects with the ticked ones?"
+            )));
+            keys(&[("y", "replace"), ("N", "cancel")])
+        }
+        Some(FocusAsk::Delete { name }) => {
+            lines.push(Line::from(format!(
+                "Delete the group {name}? Its projects stay."
+            )));
+            keys(&[("y", "delete"), ("N", "cancel")])
+        }
+        None => {
+            (lines, at) = focus_items(dialog);
+            if at.is_empty() {
+                lines.push(Line::from("no registered projects".dim()));
+            }
+            match dialog.on_group() {
+                Some(_) => keys(&[
+                    ("enter", "focus"),
+                    ("s", "save"),
+                    ("r", "rename"),
+                    ("d", "delete"),
+                    ("esc", "cancel"),
+                ]),
+                None => keys(&[
+                    ("space", "toggle"),
+                    ("a", "all"),
+                    ("s", "save as group"),
+                    ("enter", "apply"),
+                    ("esc", "cancel"),
+                ]),
+            }
+        }
+    };
+    // The border, a blank line and the footer take four rows.
+    let room = usize::from(area.height).saturating_sub(4).max(1);
+    let on = at.get(dialog.cursor()).copied().unwrap_or(0);
+    let first = (on + 1).saturating_sub(room);
+    let mut lines: Vec<Line<'static>> = lines.into_iter().skip(first).take(room).collect();
+    if let Some(note) = dialog.note() {
+        lines.truncate(room.saturating_sub(1));
+        lines.push(Line::from(note.to_owned().yellow()));
+    }
+    let shown = lines.len();
+    let body = self::dialog(
+        frame,
+        " Focus projects ",
+        lines,
+        footer,
+        Style::new().cyan(),
+        drawn,
+    );
+    for (i, line) in at.into_iter().enumerate() {
+        if let Some(line) = line.checked_sub(first).filter(|l| *l < shown) {
+            drawn.hit(mouse::line(body, line), Click::Project(i));
+        }
+    }
 }
 
 fn dialog(

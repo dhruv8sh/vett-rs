@@ -22,7 +22,7 @@ pub enum Click {
     Shell(String),
     /// Presses a key in the open dialog.
     Dialog(String),
-    /// Toggles a project of the focus dialog.
+    /// Chooses a group or toggles a project of the focus dialog.
     Project(usize),
     /// Edits the query.
     Query,

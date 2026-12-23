@@ -286,12 +286,42 @@ impl PackageHost for ExecutableHost {
             Arc::downgrade(runtime),
             notices,
         ));
+        tokio::spawn(announce_projects(
+            Arc::downgrade(&self.daemon),
+            state.bus.subscribe(),
+        ));
     }
 
     async fn stop(&self) {
         if let Some(host) = self.host() {
             host.shutdown().await;
         }
+    }
+}
+
+/// Tells the apps when projects or focus groups changed.
+async fn announce_projects(
+    daemon: Weak<Daemon>,
+    mut events: broadcast::Receiver<vett_core::event::Event>,
+) {
+    use vett_core::event::EventKind as K;
+    loop {
+        match events.recv().await {
+            Ok(e)
+                if !matches!(
+                    e.kind,
+                    K::ProjectRegistered | K::ProjectRemoved | K::FocusGroupsChanged
+                ) =>
+            {
+                continue;
+            }
+            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+        let Some(daemon) = daemon.upgrade() else {
+            return;
+        };
+        let _ = daemon.notices.send(PackageNotice::Projects);
     }
 }
 

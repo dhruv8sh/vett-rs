@@ -582,27 +582,43 @@ impl Store for SqliteStore {
 
     async fn events_since(&self, after_seq: u64, limit: u32) -> Result<Vec<Event>, PortError> {
         self.call(move |c| {
+            // Another version of vett may have written kinds this one does not know.
+            let known: Vec<String> = EventKind::ALL
+                .iter()
+                .map(|k| format!("'{}'", k.as_str()))
+                .collect();
             let mut stmt = c
-                .prepare("SELECT seq, at, kind, project_id, payload FROM events WHERE seq > ?1 ORDER BY seq LIMIT ?2")
+                .prepare(&format!(
+                    "SELECT seq, at, kind, project_id, payload FROM events \
+                     WHERE seq > ?1 AND kind IN ({}) ORDER BY seq LIMIT ?2",
+                    known.join(", ")
+                ))
                 .map_err(|e| sql_err(&e))?;
             let rows = stmt
-                .query_map(params![i64::try_from(after_seq).unwrap_or(i64::MAX), limit], |r| {
-                    Ok((
-                        r.get::<_, i64>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, Option<String>>(3)?,
-                        r.get::<_, String>(4)?,
-                    ))
-                })
+                .query_map(
+                    params![i64::try_from(after_seq).unwrap_or(i64::MAX), limit],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, Option<String>>(3)?,
+                            r.get::<_, String>(4)?,
+                        ))
+                    },
+                )
                 .map_err(|e| sql_err(&e))?;
             rows.map(|row| {
                 let (seq, at, kind, project, payload) = row.map_err(|e| sql_err(&e))?;
                 Ok(Event {
                     seq: u64::try_from(seq).map_err(corrupt)?,
                     at: at.parse().map_err(corrupt)?,
-                    kind: EventKind::parse(&kind).ok_or_else(|| corrupt(format!("unknown event kind `{kind}`")))?,
-                    project: project.map(|p| p.parse::<ProjectId>()).transpose().map_err(corrupt)?,
+                    kind: EventKind::parse(&kind)
+                        .ok_or_else(|| corrupt(format!("unknown event kind `{kind}`")))?,
+                    project: project
+                        .map(|p| p.parse::<ProjectId>())
+                        .transpose()
+                        .map_err(corrupt)?,
                     payload: serde_json::from_str(&payload).map_err(corrupt)?,
                 })
             })

@@ -218,6 +218,26 @@ pub struct ProjectDto {
     pub registered_at: String,
 }
 
+/// Projects the person works on together.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FocusGroupDto {
+    /// Stays the same when it is renamed.
+    pub id: String,
+    pub name: String,
+    pub projects: Vec<String>,
+}
+
+/// `PUT /v1/focus-groups/{name}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PutFocusGroupReq {
+    /// Needed to create one; left out, it keeps its projects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub projects: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rename_to: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RegisterProjectReq {
     /// Absolute path inside the repository.

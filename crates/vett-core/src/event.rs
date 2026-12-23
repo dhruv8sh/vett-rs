@@ -11,6 +11,9 @@ pub enum EventKind {
     ProjectRegistered,
     #[serde(rename = "project.removed")]
     ProjectRemoved,
+    /// A focus group was saved, renamed or deleted.
+    #[serde(rename = "focus_groups.changed")]
+    FocusGroupsChanged,
     #[serde(rename = "task.created")]
     TaskCreated,
     #[serde(rename = "task.updated")]
@@ -84,10 +87,11 @@ pub enum EventKind {
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 32] = [
+    pub const ALL: [EventKind; 33] = [
         Self::DaemonStarted,
         Self::ProjectRegistered,
         Self::ProjectRemoved,
+        Self::FocusGroupsChanged,
         Self::TaskCreated,
         Self::TaskUpdated,
         Self::TaskDeleted,
@@ -124,6 +128,7 @@ impl EventKind {
             Self::DaemonStarted => "daemon.started",
             Self::ProjectRegistered => "project.registered",
             Self::ProjectRemoved => "project.removed",
+            Self::FocusGroupsChanged => "focus_groups.changed",
             Self::TaskCreated => "task.created",
             Self::TaskUpdated => "task.updated",
             Self::TaskDeleted => "task.deleted",

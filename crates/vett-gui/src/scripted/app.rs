@@ -8,6 +8,7 @@ use eframe::egui::{self, RichText, Ui};
 use vett_protocol::TabId;
 use vett_view::Pages;
 
+use super::focus::focus_dialog;
 use super::keys;
 use super::render::{self, Cx, FormBuffers};
 use super::session::{Bridge, ToUi};
@@ -33,6 +34,8 @@ pub struct ScriptedApp {
     body_size: egui::Vec2,
     /// The page clicked, until the session shows it.
     going: Option<Going>,
+    /// The name being typed in the focus dialog.
+    group_name: Option<String>,
 }
 
 struct Going {
@@ -70,6 +73,7 @@ impl ScriptedApp {
             nav_collapsed: false,
             body_size: egui::Vec2::ZERO,
             going: None,
+            group_name: None,
         }
     }
 
@@ -450,10 +454,10 @@ impl ScriptedApp {
 
     fn focus_picker(&self, ui: &mut Ui) {
         let focus = self.frame.focus.clone();
-        let text = if focus.is_empty() {
-            "all projects".to_owned()
-        } else {
-            focus.join(", ")
+        let text = match &self.frame.focus_group {
+            Some(name) => name.clone(),
+            None if focus.is_empty() => "all projects".to_owned(),
+            None => focus.join(", "),
         };
         c::select("scripted-focus", &text, 120.0).show_ui(ui, |ui| {
             if ui
@@ -461,6 +465,17 @@ impl ScriptedApp {
                 .clicked()
             {
                 self.send(Command::SetFocus(Vec::new()));
+            }
+            for g in &self.frame.groups {
+                let on = self.frame.focus_group.as_ref() == Some(&g.name);
+                let item = egui::Button::selectable(on, RichText::new(&g.name).strong());
+                let item = ui.add_enabled(!g.projects.is_empty(), item);
+                if item.on_hover_text(g.projects.join(", ")).clicked() {
+                    self.send(Command::FocusGroup(g.id.clone()));
+                }
+            }
+            if ui.selectable_label(false, "Groups…").clicked() {
+                self.send(Command::OpenFocus);
             }
             for p in &self.frame.projects {
                 let on = focus.contains(p);
@@ -691,10 +706,13 @@ impl ScriptedApp {
     }
 
     /// The keys help, or the projects to focus.
-    fn overlay(&self, ctx: &egui::Context) {
+    fn overlay(&mut self, ctx: &egui::Context) {
         let Some(overlay) = &self.frame.overlay else {
+            self.group_name = None;
             return;
         };
+        let name = &mut self.group_name;
+        let mut sent = Vec::new();
         egui::Modal::new(egui::Id::unique("scripted-overlay"))
             .frame(c::surface(None).inner_margin(egui::Margin::same(22)))
             .show(ctx, |ui| {
@@ -715,30 +733,16 @@ impl ScriptedApp {
                                 });
                             });
                     }
-                    Overlay::Projects { items, cursor } => {
+                    Overlay::Focus(dialog) => {
                         c::section_title(ui, "Focus projects", None);
                         ui.add_space(8.0);
-                        egui::ScrollArea::vertical()
-                            .max_height(420.0)
-                            .show(ui, |ui| {
-                                for (i, (name, on)) in items.iter().enumerate() {
-                                    let mark = if *on { "[x]" } else { "[ ]" };
-                                    let line = format!("{mark} {name}");
-                                    if ui.selectable_label(i == *cursor, line).clicked() {
-                                        self.send(Command::ToggleProject(i));
-                                    }
-                                }
-                            });
-                        ui.add_space(8.0);
-                        ui.label(
-                            RichText::new(
-                                "space ticks, a: all projects, enter applies, esc cancels",
-                            )
-                            .color(theme::text3()),
-                        );
+                        focus_dialog(ui, dialog, name, &mut sent);
                     }
                 }
             });
+        for c in sent {
+            self.send(c);
+        }
     }
 
     fn confirm(&self, ctx: &egui::Context) {
@@ -965,6 +969,9 @@ mod tests {
         sent: tokio::sync::mpsc::UnboundedReceiver<Command>,
         session: std::sync::mpsc::Sender<ToUi>,
         time: f64,
+        events: Vec<egui::Event>,
+        /// The texts last drawn, topmost first.
+        at: Vec<(String, egui::Pos2)>,
     }
 
     /// The bar `one two`; `one` is shown and has the pages `one` and `more`.
@@ -1001,6 +1008,8 @@ mod tests {
                 sent,
                 session,
                 time: 0.0,
+                events: Vec::new(),
+                at: Vec::new(),
             };
             w.session.send(page("one", "first page")).unwrap();
             w.draw(0.0);
@@ -1014,21 +1023,46 @@ mod tests {
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
                 time: Some(self.time),
+                events: std::mem::take(&mut self.events),
                 ..Default::default()
             };
             let app = &mut self.app;
             let mut o = self.ctx.run_ui(input, |ui| app.window(ui));
             o.textures_delta.clear();
             let mut out = Vec::new();
+            self.at.clear();
             let mut left: Vec<_> = o.shapes.into_iter().map(|s| s.shape).collect();
             while let Some(s) = left.pop() {
                 match s {
-                    egui::Shape::Text(t) => out.push(t.galley.text().to_owned()),
+                    egui::Shape::Text(t) => {
+                        let text = t.galley.text().to_owned();
+                        let middle = t.visual_bounding_rect().center();
+                        self.at.push((text.clone(), middle));
+                        out.push(text);
+                    }
                     egui::Shape::Vec(v) => left.extend(v),
                     _ => {}
                 }
             }
             out
+        }
+
+        fn input(&mut self, events: Vec<egui::Event>) {
+            self.events = events;
+            self.draw(0.02);
+        }
+
+        /// The middle of the last drawn text `t`.
+        fn find(&mut self, t: &str) -> Option<egui::Pos2> {
+            self.draw(0.02);
+            self.at.iter().find(|(x, _)| x == t).map(|(_, at)| *at)
+        }
+
+        /// What the session was told since, but for the window's size.
+        fn commands(&mut self) -> Vec<Command> {
+            let all = std::iter::from_fn(|| self.sent.try_recv().ok());
+            all.filter(|c| !matches!(c, Command::Resize { .. }))
+                .collect()
         }
 
         fn shows(&mut self, secs: f64, text: &str) -> bool {
@@ -1078,6 +1112,119 @@ mod tests {
         w.session.send(page("one", "first page")).unwrap();
         assert!(!w.shows(1.0, "first page"));
         assert!(w.shows(GIVE_UP_SECS, "first page"));
+    }
+
+    /// Clicks the text `t` and returns the commands that follow.
+    fn click(w: &mut Window, t: &str) -> Vec<Command> {
+        let at = w.find(t).unwrap_or_else(|| panic!("no `{t}`"));
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        w.input(vec![egui::Event::PointerMoved(at), button(true)]);
+        w.input(vec![button(false)]);
+        w.commands()
+    }
+
+    fn press(w: &mut Window, key: egui::Key, text: &str) -> Vec<Command> {
+        let event = |pressed| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut events = vec![event(true)];
+        if !text.is_empty() {
+            events.push(egui::Event::Text(text.into()));
+        }
+        events.push(event(false));
+        w.input(events);
+        w.commands()
+    }
+
+    #[test]
+    fn the_focus_dialog_is_used_by_mouse_and_keyboard() {
+        use vett_view::Focus;
+        let shop = vett_api::FocusGroupDto {
+            id: "1".into(),
+            name: "Shop".into(),
+            projects: vec!["api".into()],
+        };
+        let all = ["api".to_owned(), "web".to_owned()];
+        let draw = |w: &mut Window, d: &vett_view::FocusDialog| {
+            let ToUi::Frame(mut f) = page("one", "first page") else {
+                panic!()
+            };
+            f.overlay = Some(Overlay::Focus(d.clone()));
+            w.session.send(ToUi::Frame(f)).unwrap();
+            // A modal takes a frame to find its place.
+            w.draw(0.0);
+            w.draw(1.0)
+        };
+        let key = |k: &str| Command::Key(k.into());
+        let mut w = Window::new();
+        let mut d = vett_view::FocusDialog::new(&[shop], &all, &Focus::default());
+        let texts = draw(&mut w, &d);
+        for t in ["Groups", "Projects", "Shop: api", "[ ] web", "Rename"] {
+            assert!(texts.iter().any(|x| x == t), "{t}: {texts:?}");
+        }
+        assert_eq!(click(&mut w, "[ ] web"), [Command::PickFocus(2)]);
+        assert_eq!(click(&mut w, "Delete"), [key("d")]);
+        d.key("d");
+        draw(&mut w, &d);
+        assert_eq!(click(&mut w, "Delete"), [key("y")]);
+        d.key("esc");
+        d.key("r");
+        draw(&mut w, &d);
+        // What is typed goes to the name, not to the shortcuts.
+        assert_eq!(press(&mut w, egui::Key::S, "s"), []);
+        assert_eq!(
+            press(&mut w, egui::Key::Enter, ""),
+            [Command::GroupName("Shops".into()), key("enter")]
+        );
+        // Refused: what was typed stays, and the field still has the keyboard.
+        draw(&mut w, &d);
+        assert_eq!(press(&mut w, egui::Key::X, "x"), []);
+        assert_eq!(
+            click(&mut w, "Save"),
+            [Command::GroupName("Shopsx".into()), key("enter")]
+        );
+        assert_eq!(press(&mut w, egui::Key::Escape, ""), [key("esc")]);
+        // Back in the list, the shortcuts work again.
+        d.key("esc");
+        draw(&mut w, &d);
+        assert_eq!(press(&mut w, egui::Key::J, "j"), [key("j")]);
+    }
+
+    #[test]
+    fn the_header_names_the_group_and_chooses_another() {
+        let mut w = Window::new();
+        let ToUi::Frame(mut f) = page("one", "first page") else {
+            panic!()
+        };
+        f.projects = vec!["api".into(), "web".into()];
+        f.focus = vec!["api".into()];
+        f.focus_group = Some("Shop".into());
+        f.groups = [("1", "Shop", "api"), ("2", "Site", "web")]
+            .map(|(id, name, p)| vett_api::FocusGroupDto {
+                id: id.into(),
+                name: name.into(),
+                projects: vec![p.into()],
+            })
+            .to_vec();
+        w.session.send(ToUi::Frame(f)).unwrap();
+        w.draw(0.0);
+        click(&mut w, "Shop");
+        w.draw(1.0);
+        assert_eq!(click(&mut w, "Site"), [Command::FocusGroup("2".into())]);
+        if w.find("Groups…").is_none() {
+            click(&mut w, "Shop");
+            w.draw(1.0);
+        }
+        assert_eq!(click(&mut w, "Groups…"), [Command::OpenFocus]);
     }
 
     #[test]

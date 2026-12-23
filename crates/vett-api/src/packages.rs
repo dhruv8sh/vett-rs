@@ -230,4 +230,9 @@ pub enum PackageNotice {
     },
     /// Packages changed: fetch `GET /v1/packages` again.
     Changed { generation: u64 },
+    /// Projects or focus groups changed: fetch them again.
+    Projects,
+    /// What a newer daemon says.
+    #[serde(other)]
+    Other,
 }

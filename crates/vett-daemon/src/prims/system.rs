@@ -46,6 +46,18 @@ pub const COVERAGE: &[(&str, Coverage)] = &[
     ),
     ("projects::remove", Coverage::Primitive("project.remove")),
     (
+        "focus_groups::list",
+        Coverage::No("a view is told which projects its window focuses"),
+    ),
+    (
+        "focus_groups::put",
+        Coverage::No("groups are the person's, chosen in the apps"),
+    ),
+    (
+        "focus_groups::remove",
+        Coverage::No("groups are the person's, chosen in the apps"),
+    ),
+    (
         "selection::catalog",
         Coverage::Primitive("selection.catalog"),
     ),

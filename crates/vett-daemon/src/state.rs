@@ -18,6 +18,7 @@ use vett_core::services::boards::BoardPrefs;
 use vett_core::services::builds::{BuildService, Pumped, RemoteHost};
 use vett_core::services::costs::CostService;
 use vett_core::services::events::EventLog;
+use vett_core::services::focus_groups::FocusGroupService;
 use vett_core::services::forge_meta::ForgeMetaService;
 use vett_core::services::forge_query::ForgeQueryService;
 use vett_core::services::milestones::MilestoneService;
@@ -95,6 +96,7 @@ pub type RemoteFactory = Arc<
 
 pub struct Inner {
     pub projects: ProjectService,
+    pub focus_groups: FocusGroupService,
     pub forge_query: ForgeQueryService,
     pub forge_meta: ForgeMetaService,
     pub milestones: MilestoneService,
@@ -447,6 +449,12 @@ impl AppState {
             ports.ids.clone(),
             events.clone(),
         );
+        let focus_groups = FocusGroupService::new(
+            ports.state.clone(),
+            ports.store.clone(),
+            ports.ids.clone(),
+            events.clone(),
+        );
         let boards = config.board_prefs()?;
         let (forge_query, forge_meta, project_views) =
             forge_services(&ports, &events, &boards, &config)?;
@@ -495,6 +503,7 @@ impl AppState {
         let (shutdown, _) = watch::channel(false);
         Ok(Self(Arc::new(Inner {
             projects,
+            focus_groups,
             forge_query,
             forge_meta,
             milestones: milestone_service(&ports, &events, &settings),

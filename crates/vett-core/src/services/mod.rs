@@ -6,6 +6,7 @@ pub mod builds;
 pub mod costs;
 pub mod disk;
 pub mod events;
+pub mod focus_groups;
 pub mod forge_meta;
 pub mod forge_query;
 pub mod milestones;

@@ -118,6 +118,17 @@ pub const EVENTS: &str = "/v1/events";
 pub const SHUTDOWN_EVENT: &str = "shutdown";
 pub const IDENTITY: &str = "/v1/setup/identity";
 
+pub const FOCUS_GROUPS: &str = "/v1/focus-groups";
+/// axum route pattern; build concrete paths with [`focus_group`].
+pub const FOCUS_GROUP: &str = "/v1/focus-groups/{name}";
+
+pub fn focus_group(name: &str) -> String {
+    format!(
+        "{FOCUS_GROUPS}/{}",
+        utf8_percent_encode(name, NON_ALPHANUMERIC)
+    )
+}
+
 pub fn project(selector: &str) -> String {
     format!(
         "/v1/projects/{}",

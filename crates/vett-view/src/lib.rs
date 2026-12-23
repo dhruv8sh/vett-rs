@@ -27,6 +27,7 @@ mod canvas;
 mod effect;
 mod error;
 mod feeds;
+mod focus;
 mod form;
 mod format;
 mod host;
@@ -47,6 +48,7 @@ pub use canvas::{
 pub use effect::{EFFECT_KEYS, Effect, Launch};
 pub use error::ViewError;
 pub use feeds::Feeds;
+pub use focus::{Focus, FocusAsk, FocusDialog, FocusItem, FocusStep, GroupChange};
 pub use form::{FieldKind as FormFieldKind, FormError, FormField};
 pub use format::format_age;
 pub use host::{View, ViewFuture, ViewHost, ViewInput, ViewSource};

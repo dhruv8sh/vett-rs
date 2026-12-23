@@ -241,6 +241,9 @@ and press `?` for every key.
   top bar shows `Focus: …`. The Dashboard's Projects pane does the same (`space` toggles,
   `a` all, `c` clears). Focus lasts for the session; choosing every project is the same as none.
   To start focused, set `vett config set ui.default_projects widget,acme/gadget`.
+- **Focus groups.** Projects you work on together can be saved as a group: tick them in the
+  same dialog, press `s` and type a name. `enter` on a group focuses it, `r` renames and `d`
+  deletes it. Groups are shared by every window; one that shows a group follows its changes.
 - **Pull requests.** The `checks` column shows a red `conflict` badge and the CI rollup
   (`✔ CI`, `● CI` pending, `✘ CI` failing); a pull request with failing CI is shown in red.
   `enter` or `v` opens its details (mergeability, failing checks with their links, who

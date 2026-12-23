@@ -659,3 +659,26 @@ async fn version_15_migrates_with_empty_cached_prs_and_upserts_cleanly() {
     assert_eq!(cached.len(), 1);
     assert_eq!(cached[0].state, ItemState::Merged);
 }
+
+/// Another version of vett wrote an event this one does not know: the others are still read.
+#[tokio::test]
+async fn events_of_unknown_kinds_are_passed_over() {
+    use vett_core::event::{EventKind, NewEvent};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vett.db");
+    let store = SqliteStore::open(&path).unwrap();
+    let event = NewEvent {
+        kind: EventKind::DaemonStarted,
+        project: None,
+        payload: serde_json::json!({}),
+    };
+    let at = "2026-01-01T00:00:00Z".parse().unwrap();
+    for _ in 0..3 {
+        store.append_event(at, &event).await.unwrap();
+    }
+    let conn = rusqlite::Connection::open(&path).unwrap();
+    conn.execute("UPDATE events SET kind = 'moon.rose' WHERE seq = 2", [])
+        .unwrap();
+    let read = store.events_since(0, 2).await.unwrap();
+    assert_eq!(read.iter().map(|e| e.seq).collect::<Vec<_>>(), [1, 3]);
+}

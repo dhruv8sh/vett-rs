@@ -9,6 +9,7 @@
 
 pub mod app;
 pub mod canvas;
+mod focus;
 pub mod format;
 pub mod keys;
 pub mod launch;

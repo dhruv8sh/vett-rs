@@ -5534,3 +5534,85 @@ mod updates {
         assert!(h.state.restarting());
     }
 }
+
+#[tokio::test]
+async fn focus_groups_are_kept_changed_and_announced() {
+    let h = harness();
+    h.register("/src/widget", "acme/widget").await;
+    h.register("/src/gadget", "acme/gadget").await;
+    let mut bus = h.state.bus.subscribe();
+    let put = |name: &'static str, body: Value| {
+        let app = h.app.clone();
+        async move { call(&app, "PUT", &format!("/v1/focus-groups/{name}"), Some(body)).await }
+    };
+    let all = json!({ "projects": ["gadget", "widget", "WIDGET"] });
+    let (s, shop) = put("My%20shop", all).await;
+    assert_eq!(s, StatusCode::OK, "{shop}");
+    assert_eq!(shop["name"], "My shop");
+    assert_eq!(shop["projects"], json!(["gadget", "widget"]));
+    assert_eq!(
+        bus.recv().await.unwrap().kind.as_str(),
+        "focus_groups.changed"
+    );
+
+    // Any letter case is the same group; a rename keeps its id and projects.
+    let (s, b) = put("MY%20SHOP", json!({ "rename_to": " Store " })).await;
+    assert_eq!((s, &b["name"]), (StatusCode::OK, &json!("Store")), "{b}");
+    assert_eq!((&b["id"], &b["projects"]), (&shop["id"], &shop["projects"]));
+    put("Other", json!({ "projects": ["widget"] })).await;
+    let (_, b) = put("other", json!({ "projects": ["gadget"] })).await;
+    assert_eq!(b["name"], "Other", "replaced, not renamed");
+    assert_eq!(b["projects"], json!(["gadget"]));
+
+    let code = StatusCode::as_u16;
+    for (name, body, want) in [
+        (
+            "Other",
+            json!({ "rename_to": "STORE" }),
+            StatusCode::CONFLICT,
+        ),
+        ("None", json!({ "rename_to": "X" }), StatusCode::NOT_FOUND),
+        (
+            "X",
+            json!({ "projects": ["nothing"] }),
+            StatusCode::NOT_FOUND,
+        ),
+        (
+            "X",
+            json!({ "projects": [] }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        ("X", json!({}), StatusCode::UNPROCESSABLE_ENTITY),
+        (
+            "%20",
+            json!({ "projects": ["widget"] }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (
+            "Other",
+            json!({ "rename_to": "x".repeat(41) }),
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ] {
+        let (s, b) = put(name, body.clone()).await;
+        assert_eq!(code(&s), code(&want), "{name} {body}: {b}");
+    }
+
+    // A removed project leaves its groups; the emptied one stays.
+    let (s, b) = call(&h.app, "DELETE", "/v1/projects/gadget", None).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    let (_, b) = call(&h.app, "GET", "/v1/focus-groups", None).await;
+    let short: Vec<_> = b.as_array().unwrap().iter().collect();
+    let short: Vec<_> = short.iter().map(|g| (&g["name"], &g["projects"])).collect();
+    let (none, widget) = (json!([]), json!(["widget"]));
+    assert_eq!(
+        short,
+        [(&json!("Other"), &none), (&json!("Store"), &widget)]
+    );
+    let (s, _) = call(&h.app, "DELETE", "/v1/focus-groups/other", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, _) = call(&h.app, "DELETE", "/v1/focus-groups/other", None).await;
+    assert_eq!(s, StatusCode::NOT_FOUND);
+    let (_, b) = call(&h.app, "GET", "/v1/focus-groups", None).await;
+    assert_eq!(b.as_array().unwrap().len(), 1);
+}

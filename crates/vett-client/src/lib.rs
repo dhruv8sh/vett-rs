@@ -2,6 +2,7 @@
 
 mod authoring;
 mod error;
+mod focus_groups;
 mod forge;
 mod milestones;
 pub mod models;

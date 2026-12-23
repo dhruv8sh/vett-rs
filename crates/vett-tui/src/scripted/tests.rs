@@ -3499,3 +3499,134 @@ async fn several_turns_scroll_a_pane_as_far_as_one_by_one() {
     all.app.turn(ev, 4, &drawn.hits).await;
     assert_eq!(text_of(&one), text_of(&all));
 }
+
+fn group(id: &str, name: &str, projects: &[&str]) -> vett_api::FocusGroupDto {
+    vett_api::FocusGroupDto {
+        id: id.into(),
+        name: name.into(),
+        projects: projects.iter().map(|p| (*p).to_owned()).collect(),
+    }
+}
+
+fn know(groups: Vec<vett_api::FocusGroupDto>) -> ViewEvent {
+    ViewEvent::Projects {
+        projects: vec!["alpha".into(), "beta".into()],
+        groups,
+    }
+}
+
+async fn press(app: &mut ScriptedApp, keys: &str) -> Vec<Out> {
+    let mut out = Vec::new();
+    for c in keys.chars() {
+        out = match c {
+            '\n' => app.key(code(KeyCode::Enter)).await,
+            c => app.key(key(c)).await,
+        };
+    }
+    out
+}
+
+#[tokio::test]
+async fn a_group_is_focused_named_and_followed() {
+    let mut h = connected().await;
+    let work = || group("1", "Work", &["alpha"]);
+    h.app.view_event(know(vec![work()])).await;
+    press(&mut h.app, "F").await;
+    let (buf, _) = app_screen(&h.app, 80, 20);
+    let text = screen(&buf);
+    for t in ["Groups", "Projects", "Work", "[ ] beta", "rename", "delete"] {
+        assert!(text.contains(t), "{t}\n{text}");
+    }
+    press(&mut h.app, "\n").await;
+    assert_eq!(h.app.focus(), ["alpha"]);
+    let (buf, _) = app_screen(&h.app, 80, 20);
+    assert!(line_text(&buf, 0).contains("focus: Work"));
+    // Another window renames it and gives it another project.
+    let more = group("1", "Job", &["alpha", "beta"]);
+    h.app.view_event(know(vec![more])).await;
+    assert_eq!(h.app.tab("items").unwrap().view.focus(), ["alpha", "beta"]);
+    let (buf, _) = app_screen(&h.app, 80, 20);
+    assert!(line_text(&buf, 0).contains("focus: Job"));
+    // Deleted: its projects stay, as an ordinary focus.
+    h.app.view_event(know(Vec::new())).await;
+    let (buf, _) = app_screen(&h.app, 80, 20);
+    assert!(line_text(&buf, 0).contains("focus: alpha, beta"));
+}
+
+#[tokio::test]
+async fn groups_are_saved_replaced_renamed_and_deleted() {
+    use vett_view::GroupChange;
+    let mut h = connected().await;
+    let change = |out: Vec<Out>| match out.as_slice() {
+        [Out::Group(c)] => c.clone(),
+        other => panic!("{other:?}"),
+    };
+    let save = |name: &str, p: &str| GroupChange::Save {
+        name: name.into(),
+        projects: vec![p.into()],
+    };
+    h.app.view_event(know(Vec::new())).await;
+    let out = press(&mut h.app, "P sMy q\n").await;
+    assert_eq!(change(out), save("My q", "alpha"));
+    // The dialog stays, and shows it once the daemon has it.
+    h.app
+        .view_event(know(vec![group("1", "My q", &["alpha"])]))
+        .await;
+    let (buf, _) = app_screen(&h.app, 80, 20);
+    assert!(screen(&buf).contains("My q"), "{}", screen(&buf));
+    // Tick beta instead, and save under the same name.
+    press(&mut h.app, "aj sMY Q\n").await;
+    let (buf, _) = app_screen(&h.app, 80, 20);
+    assert!(screen(&buf).contains("Replace its projects"));
+    let out = click(&mut h.app, "replace").await;
+    assert_eq!(change(out), save("My q", "beta"));
+    press(&mut h.app, "kkkr").await;
+    let (buf, _) = app_screen(&h.app, 80, 20);
+    assert!(screen(&buf).contains("New name of My q: My q"));
+    assert_eq!(
+        change(press(&mut h.app, "2\n").await),
+        GroupChange::Rename {
+            name: "My q".into(),
+            to: "My q2".into()
+        }
+    );
+    press(&mut h.app, "d").await;
+    let (buf, _) = app_screen(&h.app, 80, 20);
+    assert!(screen(&buf).contains("Delete the group My q?"));
+    assert_eq!(
+        change(press(&mut h.app, "y").await),
+        GroupChange::Delete {
+            name: "My q".into()
+        }
+    );
+    let why = ViewEvent::GroupFailed("it is gone".into());
+    h.app.view_event(why).await;
+    let (buf, _) = app_screen(&h.app, 80, 20);
+    assert!(screen(&buf).contains("it is gone"));
+}
+
+#[tokio::test]
+async fn the_focus_dialog_is_clicked_and_scrolls_with_its_highlight() {
+    let mut h = connected().await;
+    h.app
+        .view_event(know(vec![group("1", "Work", &["beta"])]))
+        .await;
+    press(&mut h.app, "F").await;
+    click(&mut h.app, "[ ] alpha").await;
+    click(&mut h.app, "Work").await;
+    assert_eq!(h.app.focus(), ["beta"], "the group, not the ticks");
+    // More than fits: the highlight stays in sight, and clicks land where they show.
+    let projects: Vec<String> = (10..60).map(|i| format!("p{i}")).collect();
+    let groups = vec![group("1", "Work", &["p10"])];
+    h.app
+        .view_event(ViewEvent::Projects { projects, groups })
+        .await;
+    press(&mut h.app, "F").await;
+    press(&mut h.app, &"j".repeat(40)).await;
+    let (buf, _) = app_screen(&h.app, 100, 24);
+    assert!(screen(&buf).contains("p49"), "{}", screen(&buf));
+    assert!(!screen(&buf).contains("p10"));
+    click(&mut h.app, "[ ] p45").await;
+    press(&mut h.app, "\n").await;
+    assert!(h.app.focus().contains(&"p45".to_owned()));
+}
