@@ -166,6 +166,7 @@ async fn run_build(ctx: &Ctx, args: BuildRunArgs) -> CmdResult {
         .map_or_else(|| default_priority(session.as_deref()), |p| p.as_str());
     let req = SubmitBuildReq {
         command: shell_join(&args.command),
+        argv: Vec::new(),
         cwd: cwd()?.display().to_string(),
         priority: Some(priority.to_string()),
         task: None,

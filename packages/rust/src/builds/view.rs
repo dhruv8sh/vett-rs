@@ -94,7 +94,7 @@ fn state_tone(s: &str) -> Option<&'static str> {
     }
 }
 
-fn duration(ms: Option<f64>) -> String {
+pub(crate) fn duration(ms: Option<f64>) -> String {
     let Some(ms) = ms else { return String::new() };
     #[allow(
         clippy::cast_possible_truncation,
@@ -137,7 +137,7 @@ fn task_of(r: &Value) -> Value {
 }
 
 /// An RFC 3339 time to the second: `2026-12-22 19:54:16 UTC`.
-fn clock(at: &str) -> String {
+pub(crate) fn clock(at: &str) -> String {
     match (at.get(..10), at.get(11..19)) {
         (Some(day), Some(time)) if at.ends_with('Z') => format!("{day} {time} UTC"),
         _ => at.to_owned(),

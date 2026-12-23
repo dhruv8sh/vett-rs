@@ -1,7 +1,7 @@
 //! The `builds` package: the build queue (queued and running) and recent finished builds.
 
 mod model;
-mod view;
+pub(crate) mod view;
 
 use serde_json::Value;
 use vett_sdk::protocol::{Declaration, Error, ViewContext};
