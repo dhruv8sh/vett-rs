@@ -1,6 +1,6 @@
 //! The `prs` package: open pull requests across registered projects, yours first.
 
-mod model;
+pub(crate) mod model;
 mod views;
 
 use serde_json::{Map, Value};
