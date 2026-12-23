@@ -596,7 +596,22 @@ fn column(ui: &mut Ui, children: &[Node], sizes: &[Size], gap: f32, cx: &mut Cx<
                 let r = ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing = DEFAULT_SPACING;
                     ui.set_width(avail.x);
-                    widget(ui, &c.0, cx);
+                    match &*c.0 {
+                        // It has no content to be as tall as, and would take all there is.
+                        GuiWidget::Component {
+                            id,
+                            height: None,
+                            keys,
+                        } => {
+                            let component = GuiWidget::Component {
+                                id: id.clone(),
+                                height: Some(min),
+                                keys: keys.clone(),
+                            };
+                            widget(ui, &component, cx);
+                        }
+                        w => widget(ui, w, cx),
+                    }
                 });
                 taken[i] = r.response.rect.height();
                 if taken[i] < min {
@@ -1583,6 +1598,31 @@ mod tests {
 
     fn has(texts: &[String], s: &str) -> bool {
         texts.iter().any(|t| t.contains(s))
+    }
+
+    /// A page of a component over a text, with the rows or points it gives the component.
+    fn below_a_component(len: u16) -> f32 {
+        let mut f = frame_with(
+            &json!({ "type": "col", "sizes": [{ "len": len }, { "fill": 1 }],
+            "children": [{ "type": "component", "id": "cards" }, { "type": "text", "text": "projects" }] }),
+        );
+        let (tx, _events) = tokio::sync::mpsc::unbounded_channel();
+        let never: vett_view::Ask = std::sync::Arc::new(|_| Box::pin(std::future::pending()));
+        f.components = Some(vett_view::Components::new(
+            vett_api::Surface::Gui,
+            tx,
+            never,
+        ));
+        f.active = Some("t".into());
+        find(&f, "projects").y
+    }
+
+    /// It took all there was, and pushed the page below it out of the window.
+    #[test]
+    fn a_component_takes_the_height_its_column_gives_it() {
+        let (small, large) = (below_a_component(60), below_a_component(112));
+        assert!((60.0..100.0).contains(&small), "{small}");
+        assert!((large - small - 52.0).abs() < 1.0, "{small} {large}");
     }
 
     #[test]

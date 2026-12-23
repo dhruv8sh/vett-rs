@@ -460,6 +460,8 @@ fn cells(&self, _: &Host, id: &str, view: &ViewContext, cells: &mut tui::Cells<'
 - Both are called for every frame, pointer moves too, so they must not wait for anything: read
   `view` and leave work to commands. The app never waits for them: it shows the last picture
   meanwhile. Asking for an animation gives at most 60 frames a second.
+- A component is as tall as its `height`, else as the `len` its column gives it, else as all
+  the space there is.
 - egui's own state and `cells.memory` last until the component has not shown for five minutes
   or the package restarts. Keep anything else in the view's state.
 - A frame may take 5 seconds and 8 MiB, and hold 65,536 points. One that fails shows its error

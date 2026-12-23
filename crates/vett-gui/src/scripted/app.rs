@@ -801,7 +801,11 @@ impl ScriptedApp {
                     },
                 );
                 ui.add_space(16.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                // A row of its own height: in all that is left it would stay in the middle of
+                // the room an open preview took, and keep the dialog that tall.
+                let row = egui::vec2(ui.available_width(), 32.0);
+                let layout = egui::Layout::right_to_left(egui::Align::Center);
+                ui.allocate_ui_with_layout(row, layout, |ui| {
                     if ui.add(c::Button::primary("Run").icon(Icon::Play)).clicked() {
                         self.send(Command::Confirm(true));
                     }
@@ -1197,6 +1201,44 @@ mod tests {
         d.key("esc");
         draw(&mut w, &d);
         assert_eq!(press(&mut w, egui::Key::J, "j"), [key("j")]);
+    }
+
+    /// Closing the preview gives the dialog back as it was.
+    #[test]
+    fn the_preview_of_a_question_opens_and_closes() {
+        let mut w = Window::new();
+        let ToUi::Frame(mut f) = page("one", "first page") else {
+            panic!()
+        };
+        f.confirm = Some(crate::scripted::shell::Confirmation {
+            tab: "one".into(),
+            action: "post".into(),
+            effects: vec!["review.post: posts the review".into()],
+            preview: "a line of the draft\n".repeat(30),
+            token: None,
+            form: None,
+        });
+        w.session.send(ToUi::Frame(f)).unwrap();
+        for t in 0..3 {
+            w.draw(f64::from(t));
+        }
+        let places =
+            |w: &mut Window| ["Run `post`?", "Preview", "Run", "Cancel"].map(|t| w.find(t));
+        let before = places(&mut w);
+        assert!(before.iter().all(Option::is_some), "{before:?}");
+        click(&mut w, "Preview");
+        for t in 3..8 {
+            w.draw(f64::from(t));
+        }
+        let open = places(&mut w);
+        assert!(open[2].unwrap().y > before[2].unwrap().y + 50.0, "{open:?}");
+        click(&mut w, "Preview");
+        for t in 8..13 {
+            w.draw(f64::from(t));
+        }
+        assert_eq!(places(&mut w), before);
+        // The keys still answer it.
+        assert_eq!(press(&mut w, egui::Key::Y, "y"), [Command::Key("y".into())]);
     }
 
     #[test]
