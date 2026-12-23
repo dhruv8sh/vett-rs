@@ -10,7 +10,9 @@
 mod host;
 mod manifest;
 mod screen;
+mod states;
 
 pub use host::{FakeHost, Primitives};
 pub use manifest::{Manifest, check_package};
 pub use screen::{Screen, Submitted, effects_are_known};
+pub use states::check_every_state;

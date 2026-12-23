@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use vett_pkg_settings::Settings;
-use vett_pkg_testkit::{FakeHost, Screen, check_package};
+use vett_pkg_testkit::{FakeHost, Screen, check_every_state, check_package};
 use vett_sdk::protocol::Surface;
 
 fn setting(key: &str, section: &str, kind: &str, value: &Value, extra: Value) -> Value {
@@ -218,4 +218,9 @@ fn desktop_view_has_toolbar_buttons_and_an_open_pane() {
     s.press(&mut h, "enter");
     s.press(&mut h, "esc");
     s.render(&mut h);
+}
+
+#[test]
+fn every_state_draws_on_both_surfaces() {
+    check_every_state(&mut host(), "settings");
 }

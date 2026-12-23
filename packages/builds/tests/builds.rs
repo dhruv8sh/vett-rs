@@ -1,6 +1,6 @@
 use serde_json::{Value, json};
 use vett_pkg_builds::Builds;
-use vett_pkg_testkit::{FakeHost, Screen, check_package, effects_are_known};
+use vett_pkg_testkit::{FakeHost, Screen, check_every_state, check_package, effects_are_known};
 use vett_sdk::protocol::Surface;
 
 fn build(id: &str, state: &str, extra: Value) -> Value {
@@ -276,4 +276,9 @@ fn v_goes_to_the_task_of_a_build() {
         let tree = s.render(&mut h).to_string();
         assert_eq!(tree.contains("\"Task\""), surface == Surface::Gui);
     }
+}
+
+#[test]
+fn every_state_draws_on_both_surfaces() {
+    check_every_state(&mut host(), "builds");
 }

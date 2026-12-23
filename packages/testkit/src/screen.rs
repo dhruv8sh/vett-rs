@@ -6,7 +6,7 @@ use ratatui::style::Color;
 use serde_json::{Map, Value, json};
 use vett_gui::scripted::widget::GuiWidget;
 use vett_model::{Tab, TabSpec, rows};
-use vett_protocol::{Row, RowId, RuleTag, TabId};
+use vett_protocol::{ModelError, Row, RowId, RuleTag, TabId};
 use vett_sdk::protocol::{Size, Surface, ViewContext};
 use vett_tui::scripted::form::FormUi;
 use vett_tui::scripted::render::{self, Ctx, Drawn};
@@ -52,6 +52,10 @@ pub struct Screen {
     pub state: Value,
     pub forms: BTreeMap<String, Map<String, Value>>,
     pub loading: bool,
+    /// Why the last refresh failed.
+    pub error: Option<ModelError>,
+    /// The terminal's columns and lines.
+    pub size: (u16, u16),
 }
 
 impl Screen {
@@ -99,6 +103,8 @@ impl Screen {
             state: json!({}),
             forms: BTreeMap::new(),
             loading: false,
+            error: None,
+            size: (WIDTH, HEIGHT),
         }
     }
 
@@ -140,7 +146,7 @@ impl Screen {
             total: self.rows.len() as u64,
             shown: self.rows.len(),
             rule_counts: &self.counts,
-            error: None,
+            error: self.error.as_ref(),
             extras: &self.extras,
             query: "",
             query_problems: &[],
@@ -165,8 +171,8 @@ impl Screen {
             surface: self.surface,
             size: match self.surface {
                 Surface::Tui => Size {
-                    width: f32::from(WIDTH),
-                    height: f32::from(HEIGHT),
+                    width: f32::from(self.size.0),
+                    height: f32::from(self.size.1),
                 },
                 Surface::Gui => Size {
                     width: 1280.0,
@@ -281,7 +287,7 @@ impl Screen {
             busy: &std::collections::BTreeMap::new(),
             now: jiff::Timestamp::now(),
         };
-        let mut buf = Buffer::empty(Rect::new(0, 0, WIDTH, HEIGHT));
+        let mut buf = Buffer::empty(Rect::new(0, 0, self.size.0, self.size.1));
         let mut drawn = Drawn::default();
         render::render(&widget, buf.area, &mut buf, &cx, &mut drawn);
         for y in 0..buf.area.height {

@@ -9,7 +9,7 @@
 
 use serde_json::{Value, json};
 use vett_pkg_prs::Prs;
-use vett_pkg_testkit::{FakeHost, Screen, check_package};
+use vett_pkg_testkit::{FakeHost, Screen, check_every_state, check_package};
 use vett_sdk::protocol::{Error, Surface};
 
 fn pr(n: u64, title: &str, extra: Value) -> Value {
@@ -360,4 +360,9 @@ fn v_goes_to_the_review_runs_of_the_pr() {
         let tree = s.render(&mut h).to_string();
         assert_eq!(tree.contains("Review runs"), surface == Surface::Gui);
     }
+}
+
+#[test]
+fn every_state_draws_on_both_surfaces() {
+    check_every_state(&mut host(), "prs");
 }

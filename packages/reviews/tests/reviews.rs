@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use vett_pkg_reviews::{REQUESTS, RUNS, Reviews};
-use vett_pkg_testkit::{FakeHost, Screen, check_package};
+use vett_pkg_testkit::{FakeHost, Screen, check_every_state, check_package};
 use vett_sdk::protocol::{Error, Surface};
 
 fn comment(path: &str, line: u32, severity: &str, body: &str, included: bool) -> Value {
@@ -566,4 +566,11 @@ fn a_draft_that_was_not_shown_is_not_posted() {
     let e = host.action(RUNS, "post", rows, Value::Null).unwrap_err();
     assert!(e.message.contains("no draft of it was shown"), "{e}");
     assert_eq!(calls(&mut host), []);
+}
+
+#[test]
+fn every_state_draws_on_both_surfaces() {
+    for page in [REQUESTS, RUNS] {
+        check_every_state(&mut FakeHost::start(Reviews, primitives), page);
+    }
 }

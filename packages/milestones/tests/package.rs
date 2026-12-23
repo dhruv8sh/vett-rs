@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use vett_pkg_milestones::Milestones;
-use vett_pkg_testkit::{FakeHost, Screen, check_package};
+use vett_pkg_testkit::{FakeHost, Screen, check_every_state, check_package};
 use vett_sdk::protocol::{Error, Surface};
 
 #[allow(clippy::unnecessary_wraps, reason = "what answers a primitive")]
@@ -530,4 +530,11 @@ fn the_first_milestone_can_be_created_from_an_empty_tab() {
     s.press(&mut host, "n");
     let done = s.submit(&mut host, "new", json!({ "title": "v1.0" }));
     assert_eq!(done.args["repo"], "o/demo");
+}
+
+#[test]
+fn every_state_draws_on_both_surfaces() {
+    for page in ["milestones", "items"] {
+        check_every_state(&mut host(), page);
+    }
 }

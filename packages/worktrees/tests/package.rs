@@ -2,7 +2,7 @@
 //! surfaces' trees through the real renderers, and every key.
 
 use serde_json::{Value, json};
-use vett_pkg_testkit::{FakeHost, Screen, check_package};
+use vett_pkg_testkit::{FakeHost, Screen, check_every_state, check_package};
 use vett_pkg_worktrees::Worktrees;
 use vett_sdk::protocol::{Error, Surface};
 
@@ -281,4 +281,9 @@ fn v_goes_to_the_task_of_a_worktree() {
         let none = screen.press(&mut host, "V");
         assert!(none["notify"].as_str().unwrap().contains("no task"));
     }
+}
+
+#[test]
+fn every_state_draws_on_both_surfaces() {
+    check_every_state(&mut host(), "worktrees");
 }

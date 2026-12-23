@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use vett_pkg_dashboard::Dashboard;
-use vett_pkg_testkit::{FakeHost, Screen, check_package};
+use vett_pkg_testkit::{FakeHost, Screen, check_every_state, check_package};
 use vett_sdk::protocol::{Error, Surface};
 
 fn project(id: &str, name: &str, repo: &str) -> Value {
@@ -413,4 +413,9 @@ fn a_project_whose_last_build_failed_needs_attention() {
         assert_eq!(health, wanted, "{states:?}");
         assert_eq!(builds.as_u64().unwrap_or(0), active, "{states:?}");
     }
+}
+
+#[test]
+fn every_state_draws_on_both_surfaces() {
+    check_every_state(&mut host(), "projects");
 }

@@ -9,7 +9,7 @@
 
 use serde_json::{Value, json};
 use vett_pkg_tasks::Tasks;
-use vett_pkg_testkit::{FakeHost, Screen, check_package};
+use vett_pkg_testkit::{FakeHost, Screen, check_every_state, check_package};
 use vett_sdk::protocol::{Error, Surface};
 
 fn task(id: &str, slug: &str, status: &str, priority: &str, extra: Value) -> Value {
@@ -438,4 +438,9 @@ fn a_new_task_without_any_project_says_how_to_add_one() {
             .contains("vett project add")
     );
     assert!(s.state.get("mode").is_none());
+}
+
+#[test]
+fn every_state_draws_on_both_surfaces() {
+    check_every_state(&mut host(), "tasks");
 }
