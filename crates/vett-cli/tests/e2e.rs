@@ -106,6 +106,13 @@ impl Env {
         )
         .unwrap();
         std::fs::set_permissions(&notify, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Never the developer's clipboard: what is copied goes to the file `clipboard`.
+        for tool in ["wl-copy", "xclip", "xsel", "pbcopy"] {
+            write_executable(
+                &bin.join(tool),
+                "#!/bin/sh\ncat > \"$(dirname \"$0\")/clipboard\"\n",
+            );
+        }
 
         let repo = std::fs::canonicalize(home.path()).unwrap().join("widget");
         make_repo(&repo, Some("acme/widget"));
@@ -2880,6 +2887,8 @@ fn task_launch_via_codex_and_vscode_codex() {
         !url_record.exists(),
         "apps.browser must not receive vscode:// URIs"
     );
+    let copied = std::fs::read_to_string(env.bin.join("clipboard")).unwrap();
+    assert_eq!(copied, "hello vscode codex");
     let warnings = launched["warnings"].to_string();
     assert!(warnings.contains("mode=plan"), "{warnings}");
 }
