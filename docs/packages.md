@@ -240,6 +240,10 @@ TUI uses your terminal's palette.
     actions: [(id: "queue:approve"), (id: "queue:refresh")],   // `page:name`, see Actions
     exec: ["git"],                // programs vett may run for it (needs "exec")
     plugins: [(name: "jira", command: ["bin/jira-plugin"], env: ["JIRA_TOKEN"])],
+    depends: ["github"],          // packages it works with
+    adds: [                       // its actions on their pages
+        (to: "page:github:prs", action: "approve", key: "V", params: {"title": "{row.title}"}),
+    ],
     timeout_secs: 120,            // optional
 )
 ```
@@ -248,8 +252,8 @@ TUI uses your terminal's palette.
 `store_write`, `fs_read`, `fs_write`, `agent`, `build`, `exec`, `plugin`, `ui`, or the groups
 `read`, `write`, `all`. Besides what each primitive needs:
 
-- `plugin` is needed to call another package (`Call`). The called function runs with the
-  **called** package's permissions.
+- `plugin` is needed to call another package (`Call`), which must also be in `depends`. The
+  called function runs with the **called** package's permissions.
 - `ui` is needed to show a tab (`Open`).
 - `exec` allows `exec.run` only for the programs listed in `exec`: a bare name matches by
   name, a path must be written exactly. With none listed, nothing runs.
@@ -257,6 +261,27 @@ TUI uses your terminal's palette.
   `plugin.<name>.<method>` primitives. Plugin names are shared by all packages.
 
 `config.ron` beside it is passed to the package at start, as JSON.
+
+### Working with other packages
+
+`depends` names the packages whose functions it calls and whose pages it adds to. It says
+nothing about the order they start in, and two packages may depend on each other. `adds` puts
+its own actions on those pages: `to` is a page, `action` one of `actions` (`page:name`, or the
+name alone when only one page has it), `params` as in `keymaps.ron`. The action then takes that
+page's rows without `accepts`. Its key comes after the page's own in the hints, `?` lists it
+under the package's name, and the desktop app shows a button for it above the page.
+
+| Case | Result |
+|---|---|
+| the other package is not running, or has no such page | the package runs without it; reported |
+| the page uses the key | the page keeps it; reported |
+| two packages want one key | the first in `vett.ron` has it; reported |
+| `keymaps.ron` uses the key, or binds the action on that page | `keymaps.ron` wins |
+
+Approving a package shows both, and asking for more of either needs a new approval.
+
+The packages vett ships use this: Tasks adds `l` (new task) to pull requests, review requests
+and milestone items, and Rust adds `b` (build) to tasks and worktrees.
 
 ## Actions
 

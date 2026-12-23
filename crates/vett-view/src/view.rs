@@ -53,6 +53,8 @@ pub struct KeyText {
     pub short: Option<String>,
     /// `item` or `package`; never `global`, which is the shell's.
     pub scope: Scope,
+    /// The package whose action it is, when not the tab's own.
+    pub from: Option<String>,
 }
 
 /// A key a view or the built-ins bind, for help screens.
@@ -64,6 +66,8 @@ pub struct KeyHelp {
     /// One or two words for hint bars; `None`: see [`KeyHelp::short_name`].
     pub short: Option<String>,
     pub scope: Scope,
+    /// The package that adds it to the tab, when not the tab's own.
+    pub from: Option<String>,
 }
 
 /// What an action acts on; frontends place it by this.
@@ -82,6 +86,15 @@ pub enum Scope {
 }
 
 impl KeyHelp {
+    /// What the package that adds it is called on screen.
+    pub fn added_by(&self) -> Option<String> {
+        let mut name = self.from.as_ref()?.replace(['_', '-'], " ");
+        if let Some(first) = name.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        Some(name)
+    }
+
     /// Bound by the view (overriding any built-in on the same key).
     pub fn from_view(&self) -> bool {
         self.scope != Scope::Global
@@ -689,7 +702,8 @@ where
         Vec::new()
     }
 
-    /// Every bound key with its help: the view's first, then built-ins it does not shadow.
+    /// Every bound key with its help: the view's first, then what other packages add to it,
+    /// then built-ins it does not shadow.
     pub fn key_help(&self) -> Vec<KeyHelp> {
         let mut out = Vec::new();
         if let Some(view) = &self.view {
@@ -699,9 +713,11 @@ where
                     help: t.help.clone().unwrap_or_default(),
                     short: t.short.clone(),
                     scope: t.scope,
+                    from: t.from.clone(),
                 });
             }
         }
+        out.sort_by_key(|k| k.from.is_some());
         for b in Builtin::ALL {
             for k in self.keymap.keys_for(b) {
                 if !out.iter().any(|h| &h.key == k) {
@@ -710,6 +726,7 @@ where
                         help: b.help().to_owned(),
                         short: Some(b.short().to_owned()),
                         scope: Scope::Global,
+                        from: None,
                     });
                 }
             }

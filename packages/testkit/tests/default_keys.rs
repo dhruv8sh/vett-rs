@@ -30,6 +30,17 @@ fn resolve(packages: &[(&str, Declaration)], file: &KeyFile) -> Resolved {
     for (name, declaration) in packages {
         catalog.add(name, declaration, &[]);
     }
+    for text in [
+        vett_pkg_dashboard::MANIFEST,
+        vett_pkg_git::MANIFEST,
+        vett_pkg_github::MANIFEST,
+        vett_pkg_rust::MANIFEST,
+        vett_pkg_settings::MANIFEST,
+        vett_pkg_tasks::MANIFEST,
+    ] {
+        let m: vett_pkg_testkit::Manifest = vett_host::files::ron_options().from_str(text).unwrap();
+        catalog.add_to_pages(&m.name, &m.adds);
+    }
     catalog.resolve(file)
 }
 
@@ -44,7 +55,9 @@ const VERBS: &[(&str, &str)] = &[
     ("copy_url", "y"),
     ("copy_path", "y"),
     ("copy_branch", "y"),
-    ("task", "l"),
+    ("new_from_pr", "l"),
+    ("new_from_issue", "l"),
+    ("build_here", "b"),
     ("post", "P"),
     ("labels", "L"),
     ("milestone", "m"),
@@ -55,6 +68,7 @@ const VERBS: &[(&str, &str)] = &[
 fn conflicts(packages: &[(&str, Declaration)]) -> Vec<String> {
     let resolved = resolve(packages, &KeyFile::default());
     let mut out = resolved.problems.clone();
+    out.extend(resolved.not_added.iter().cloned());
 
     // vett's own keys, each used once.
     let mut own = BTreeMap::new();
@@ -176,4 +190,21 @@ fn an_earlier_keymaps_file_keeps_its_keys() {
     assert_eq!(r.global["quit"], ["q"]);
     // Actions the file never mentioned have the new defaults.
     assert_eq!(r.global["refresh"], ["r", "f5"]);
+}
+
+#[test]
+fn tasks_and_builds_start_from_the_rows_of_other_packages() {
+    let resolved = resolve(&packages(), &KeyFile::default());
+    for (page, key, action) in [
+        ("github:prs", "l", "action:tasks:tasks:new_from_pr"),
+        ("github:requests", "l", "action:tasks:tasks:new_from_pr"),
+        ("github:items", "l", "action:tasks:tasks:new_from_issue"),
+        ("tasks:tasks", "b", "action:rust:builds:build_here"),
+        ("git:worktrees", "b", "action:rust:builds:build_here"),
+    ] {
+        let bound = resolved.tabs[page].iter().find(|b| b.key == key);
+        let bound = bound.unwrap_or_else(|| panic!("{page} `{key}`"));
+        assert_eq!(bound.action, action);
+        assert!(bound.row && bound.from.is_some(), "{bound:?}");
+    }
 }

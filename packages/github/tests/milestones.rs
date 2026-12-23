@@ -317,21 +317,16 @@ fn item_views_on_both_surfaces() {
         assert!(screen.contains(wanted), "`{wanted}`:\n{screen}");
     }
 
-    let mut gui = Screen::open(&mut host, "items", Surface::Gui);
+    let gui = Screen::open(&mut host, "items", Surface::Gui);
     let tree = gui.render(&mut host).to_string();
-    for wanted in ["Issue o/demo#10", "Task", "Labels"] {
+    for wanted in ["Issue o/demo#10", "Labels"] {
         assert!(tree.contains(wanted), "`{wanted}`: {tree}");
     }
     assert!(!tree.contains(r#""label":"Milestones""#), "{tree}");
-    // A pull request has no task button.
-    gui.focus("o/demo#12");
-    let tree = gui.render(&mut host).to_string();
-    assert!(!tree.contains(r#""label":"Task""#), "{tree}");
 
     for surface in SURFACES {
         let mut v = Screen::open(&mut host, "items", surface);
         for (key, heading) in [
-            ("l", "Task for o/demo#10"),
             ("m", "Milestone of o/demo#10"),
             ("L", "Labels of o/demo#10: bug, p1"),
             ("P", "Parent of o/demo#10"),
@@ -355,7 +350,7 @@ fn item_views_on_both_surfaces() {
         json!({ "open_url": "https://github.com/o/demo/issues/10" })
     );
     v.focus("o/demo#12");
-    for (key, what) in [("l", "tasks"), ("P", "parents"), ("B", "blockers")] {
+    for (key, what) in [("P", "parents"), ("B", "blockers")] {
         assert_eq!(
             v.press(&mut host, key)["notify"],
             format!("only issues have {what}")
@@ -405,16 +400,6 @@ fn item_wizards_run_the_primitives() {
         one(
             "issue.set_blocked_by",
             json!({ "repo": "o/demo", "number": 10, "by": 11, "blocked": false })
-        )
-    );
-    assert_eq!(
-        run("l", json!({})),
-        one(
-            "task.create",
-            json!({
-                "name": "issue 10 Crash on start", "project": "demo", "issue": 10,
-                "base": "auto", "priority": "normal",
-            })
         )
     );
 }

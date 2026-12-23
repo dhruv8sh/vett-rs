@@ -112,7 +112,6 @@ fn items_spec() -> Value {
             "labels": declared_action("Edit labels", "L", "many", false),
             "parent": declared_action("Set parent", "P", "many", false),
             "blocker": declared_action("Add / remove blocker", "B", "one", false),
-            "task": declared_action("Start a task", "l", "one", false),
         },
         "refresh_on": ["forge.*", "issue.*", "pr.*"],
         "refresh_every": "90s",

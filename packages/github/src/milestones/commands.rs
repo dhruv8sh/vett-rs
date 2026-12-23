@@ -107,7 +107,6 @@ fn item_commands() -> Vec<Command> {
             false,
         ),
         i("open", "o", "open", "open the item in the browser", true),
-        i("task", "l", "task", "start a task for the issue", true),
         i(
             "milestone",
             "m",
@@ -151,15 +150,6 @@ pub(crate) fn edit_values(r: &Value) -> Value {
         "due_on": day(&r["due"]),
         "description": s(&r["description"]),
         "clear_due": false,
-    })
-}
-
-/// The prefill of the `task` wizard.
-pub(crate) fn task_values(r: &Value) -> Value {
-    json!({
-        "name": format!("issue {} {}", s(&r["number"]), s(&r["title"])),
-        "base": "auto",
-        "priority": "normal",
     })
 }
 
@@ -223,7 +213,7 @@ fn milestone(view: &ViewContext, name: &str) -> Option<Value> {
 
 fn item(view: &ViewContext, name: &str) -> Option<Value> {
     let row = |f: &dyn Fn(&Value) -> Value| on_row(view, "item", f);
-    // Pull requests have no tasks, parents or blockers.
+    // Pull requests have no parents or blockers.
     let issue = |mode: &str, values: &dyn Fn(&Value) -> Value| {
         row(&|r| {
             if s(&r["kind"]) == "pr" {
@@ -236,7 +226,6 @@ fn item(view: &ViewContext, name: &str) -> Option<Value> {
         "inspect" => toggle_detail(view),
         "esc" => dismiss(view, detail_shown(view)),
         "open" => row(&|r| open_url(&s(&r["url"]))),
-        "task" => issue("task", &task_values),
         "milestone" => row(&|r| {
             open(
                 view,

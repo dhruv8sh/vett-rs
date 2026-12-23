@@ -2,7 +2,7 @@
 //! desktop adds buttons, the terminal hint lines.
 
 use serde_json::{Value, json};
-use vett_sdk::protocol::{Command, Error, Surface, ViewContext};
+use vett_sdk::protocol::{Command, Error, Param, ParamType, Surface, ViewContext};
 use vett_ui as ui;
 
 use super::TAB;
@@ -15,7 +15,21 @@ const RULES: [(&str, &str, &str); 3] = [
 
 pub(crate) fn commands() -> Vec<Command> {
     let c = |name, key, short, help, on_item| ui::command(TAB, name, key, short, help, on_item);
+    // For the pages `package.ron` adds it to: no key here.
+    let mut here = c(
+        "build_here",
+        "",
+        "build",
+        "run a build in this directory",
+        true,
+    )
+    .with_param(Param::new("cwd", ParamType::String).required())
+    .with_param(Param::new("task", ParamType::String))
+    .accepting(&["page:tasks:tasks", "page:git:worktrees"]);
+    here.keys.clear();
     vec![
+        here,
+        c("new", "n", "new", "run a build", false),
         c(
             "inspect",
             "enter",
@@ -185,7 +199,42 @@ fn detail(r: Option<&Value>, surface: Surface) -> Value {
     )
 }
 
+/// The form of a new build in `cwd`, with the command that ran there last.
+fn new_build(view: &ViewContext, cwd: &str, task: &Value) -> Value {
+    let model = ui::Model::of(view);
+    let rows = model.rows();
+    let last = rows
+        .iter()
+        .find(|r| !cwd.is_empty() && ui::s(&r["cwd"]) == cwd)
+        .or_else(|| rows.first());
+    let command = last.map_or_else(|| "cargo build".to_owned(), |r| ui::s(&r["command"]));
+    let values = json!({ "command": command, "cwd": cwd, "task": task });
+    ui::open(view, "new", values)
+}
+
+fn new_form() -> Value {
+    let needed = |key, label| ui::field_spec(key, label, "text", json!({ "required": true }));
+    ui::block(
+        Some("New build"),
+        ui::form(
+            "new",
+            vec![
+                needed("command", "command"),
+                needed("cwd", "directory"),
+                ui::field_spec("task", "task (optional)", "text", json!({})),
+            ],
+            "Build",
+            "submit",
+            None,
+        ),
+        None,
+    )
+}
+
 fn wizard(view: &ViewContext) -> Option<Value> {
+    if ui::ViewState::of(view).mode() == Some("new") {
+        return Some(new_form());
+    }
     let r = ui::Model::of(view).focused()?;
     let short = ui::s(&r["short_id"]);
     match ui::ViewState::of(view).mode()? {
@@ -286,9 +335,14 @@ pub(crate) fn render(view: &ViewContext) -> Value {
     }))
 }
 
-pub(crate) fn command(name: &str, view: &ViewContext) -> Result<Value, Error> {
+pub(crate) fn command(name: &str, args: &Value, view: &ViewContext) -> Result<Value, Error> {
     let model = ui::Model::of(view);
     let out = match name {
+        "build_here" => new_build(view, &ui::s(&args["cwd"]), &args["task"]),
+        "new" => {
+            let cwd = model.focused().map(|r| ui::s(&r["cwd"]));
+            new_build(view, &cwd.unwrap_or_default(), &Value::Null)
+        }
         "inspect" => ui::ViewState::of(view).set(json!({ "detail": !ui::detail_open(view) })),
         "close" => ui::dismiss(view, ui::detail_open(view)),
         "cancel" => ui::on_row(view, "build", |r| {

@@ -294,28 +294,6 @@ fn item_action(
                 json!({ "repo": r["repo"], "number": r["number"], "by": a["by"], "blocked": blocked }),
             )
         }),
-        "task" => row().and_then(|r| {
-            let name = if a["name"].is_null() {
-                Value::String(format!(
-                    "issue {} {}",
-                    r["number"],
-                    r["title"].as_str().unwrap_or("")
-                ))
-            } else {
-                a["name"].clone()
-            };
-            call(
-                host,
-                "task.create",
-                json!({
-                    "name": name,
-                    "project": project_of(r),
-                    "issue": r["number"],
-                    "base": a["base"],
-                    "priority": a["priority"],
-                }),
-            )
-        }),
         _ => return None,
     })
 }

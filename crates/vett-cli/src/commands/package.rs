@@ -135,6 +135,12 @@ fn approve(ctx: &Ctx, name: &str, yes: bool) -> Result<bool, ErrorBody> {
         for plugin in &grant.plugins {
             let _ = write!(extra, "\n  vett starts: {plugin}");
         }
+        for package in &grant.depends {
+            let _ = write!(extra, "\n  works with: {package}");
+        }
+        for added in &grant.adds {
+            let _ = write!(extra, "\n  adds: {added}");
+        }
         eprintln!(
             "{} {}\n  binary: {}\n  sha256: {hash}\n  may ask vett for: {}{extra}\n\
              This program is not sandboxed: it runs as you and can do anything you can.\n\

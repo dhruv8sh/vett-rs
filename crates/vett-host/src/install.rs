@@ -87,7 +87,7 @@ impl Inspected {
             (PackageState::Ready, None)
         } else {
             let why = if trust.get(&self.entry.name).is_some() {
-                "its binary or permissions changed since you approved it"
+                "its binary or what it asks for changed since you approved it"
             } else {
                 "not approved yet"
             };
@@ -117,6 +117,10 @@ impl Inspected {
                         .map(files::MethodPlugin::describe)
                         .collect()
                 })
+                .unwrap_or_default(),
+            depends: manifest.map(|m| m.depends.clone()).unwrap_or_default(),
+            adds: manifest
+                .map(|m| m.adds.iter().map(files::AddEntry::describe).collect())
                 .unwrap_or_default(),
             hash: hash.cloned(),
             projects: self.entry.projects.clone(),

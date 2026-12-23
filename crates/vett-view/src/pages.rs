@@ -102,6 +102,7 @@ mod tests {
                 help: "its own".into(),
                 short: None,
                 scope: Scope::Package,
+                from: None,
             })
             .collect()
     }

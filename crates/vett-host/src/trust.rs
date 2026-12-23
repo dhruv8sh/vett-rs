@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use vett_engine::Caps;
 
-use crate::files::{FileError, Manifest, write_atomic};
+use crate::files::{AddEntry, FileError, Manifest, write_atomic};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Approval {
@@ -25,6 +25,10 @@ pub struct Approval {
     pub exec: Vec<String>,
     #[serde(default)]
     pub plugins: Vec<String>,
+    #[serde(default)]
+    pub depends: Vec<String>,
+    #[serde(default)]
+    pub adds: Vec<String>,
 }
 
 /// What a package asks vett for, as the person approves it.
@@ -35,6 +39,10 @@ pub struct Grant {
     pub exec: BTreeSet<String>,
     /// Method plugins: name, command line, and the hash of a program the package ships.
     pub plugins: BTreeSet<String>,
+    /// Packages it adds to and calls.
+    pub depends: BTreeSet<String>,
+    /// What it adds to their pages.
+    pub adds: BTreeSet<String>,
 }
 
 impl Grant {
@@ -57,6 +65,8 @@ impl Grant {
             caps: manifest.caps()?,
             exec: manifest.exec.iter().cloned().collect(),
             plugins,
+            depends: manifest.depends.iter().cloned().collect(),
+            adds: manifest.adds.iter().map(AddEntry::describe).collect(),
         })
     }
 }
@@ -95,6 +105,8 @@ impl TrustStore {
                 && Caps::parse_all(&a.permissions).is_ok_and(|ok| ok.contains(grant.caps))
                 && grant.exec.iter().all(|p| a.exec.contains(p))
                 && grant.plugins.iter().all(|p| a.plugins.contains(p))
+                && grant.depends.iter().all(|p| a.depends.contains(p))
+                && grant.adds.iter().all(|p| a.adds.contains(p))
         })
     }
 
@@ -106,6 +118,8 @@ impl TrustStore {
                 permissions: grant.caps.names().map(str::to_owned).collect(),
                 exec: grant.exec.iter().cloned().collect(),
                 plugins: grant.plugins.iter().cloned().collect(),
+                depends: grant.depends.iter().cloned().collect(),
+                adds: grant.adds.iter().cloned().collect(),
             },
         );
         self.save()
@@ -183,6 +197,20 @@ mod tests {
             ..grant(Caps::EXEC)
         };
         assert!(!store.allows("p", &hash, &more), "a new program");
+        for more in [
+            Grant {
+                depends: ["github".to_owned()].into(),
+                ..grant(Caps::UI)
+            },
+            Grant {
+                adds: ["`new` on page:github:prs, key T".to_owned()].into(),
+                ..grant(Caps::UI)
+            },
+        ] {
+            assert!(!store.allows("p", &hash, &more), "{more:?}");
+            store.approve("p", &hash, &more).unwrap();
+            assert!(store.allows("p", &hash, &more));
+        }
         assert!(store.forget("p").unwrap());
         assert!(!store.allows("p", &hash, &grant(Caps::UI)));
     }

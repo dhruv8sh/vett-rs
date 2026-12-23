@@ -97,7 +97,6 @@ pub(crate) fn tab() -> Value {
             "draft": declared_action("Draft / ready", "d", "many", false),
             "milestone": declared_action("Set milestone", "m", "many", false),
             "labels": declared_action("Edit labels", "L", "many", false),
-            "task": declared_action("Task on this PR", "l", "one", false),
             "issue": declared_action("New issue", "I", "one", false),
         },
         "refresh_on": ["pr.*", "forge.*", "review.posted"],
@@ -446,28 +445,6 @@ pub(crate) fn action(
                 rows,
                 "forge.edit_labels",
                 |r| json!({ "repo": r["repo"], "number": r["number"], "kind": "pr", "add": add, "remove": remove }),
-            )
-        }
-        "task" => {
-            let r = first(rows, action)?;
-            let name = if a["name"].is_null() {
-                json!(format!(
-                    "pr {} {}",
-                    r["number"],
-                    r["title"].as_str().unwrap_or("")
-                ))
-            } else {
-                a["name"].clone()
-            };
-            one(
-                "task.create",
-                json!({
-                    "name": name,
-                    "project": project_of(r),
-                    "pr": r["number"],
-                    "base": r["base"],
-                    "priority": a["priority"],
-                }),
             )
         }
         "issue" => {

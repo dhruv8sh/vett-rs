@@ -17,7 +17,7 @@ use serde_json::{Map, Value, json};
 use vett_api::BindingDto;
 use vett_sdk::protocol::{ActionContext, Declaration, Error, Param, ParamType, ViewContext};
 
-use crate::files::{ActionEntry, BUILTINS, GLOBAL};
+use crate::files::{ActionEntry, AddEntry, BUILTINS, GLOBAL};
 use crate::reference::{self, At, Own, Place, Target};
 
 /// The keys of one group, in the order written.
@@ -222,6 +222,10 @@ struct PackageActions {
 #[derive(Debug, Clone, Default)]
 pub struct Catalog {
     packages: BTreeMap<String, PackageActions>,
+    /// What packages add to each other's pages, by package, in `vett.ron`'s order.
+    adds: Vec<(String, AddEntry)>,
+    /// Packages not running yet: nothing to report about them.
+    starting: BTreeSet<String>,
 }
 
 /// What `keymaps.ron` and the packages add up to.
@@ -236,6 +240,8 @@ pub struct Resolved {
     pub problems: Vec<String>,
     /// What still works, or is harmless, but is written as in an earlier vett.
     pub outdated: Vec<String>,
+    /// What packages add to other pages and is not there as they wanted, in words.
+    pub not_added: Vec<String>,
 }
 
 impl Resolved {
@@ -404,6 +410,91 @@ impl Catalog {
         problems
     }
 
+    /// What `package`, added already, puts on the pages of others.
+    pub fn add_to_pages(&mut self, package: &str, adds: &[AddEntry]) {
+        self.adds
+            .extend(adds.iter().map(|a| (package.to_owned(), a.clone())));
+    }
+
+    /// `package` is about to run.
+    pub fn starting(&mut self, package: &str) {
+        self.starting.insert(package.to_owned());
+    }
+
+    /// The action `added` means, of the package `by`.
+    fn added(&self, by: &str, added: &AddEntry) -> Option<&Action> {
+        let all = &self.packages.get(by)?.actions;
+        all.iter().find(|a| added.means(&a.id()))
+    }
+
+    /// The page `added` goes to, if there is one.
+    fn goes_to<'a>(&'a self, added: &'a AddEntry) -> Option<(&'a str, &'a str)> {
+        self.page(added.to.strip_prefix("page:")?)
+    }
+
+    /// The package and the `page:name` an action went to; `on`: the page it is used on.
+    fn went(&self, r: &str, on: Option<&str>) -> Option<(&'static str, &'static str)> {
+        let Ok(Target::Action { package, at, name }) = reference::target(r) else {
+            return None;
+        };
+        if self.find(r, None).is_ok() {
+            return None;
+        }
+        match at {
+            At::Page(page) => vett_api::moved::action(package, Some(page), name),
+            At::Context(_) => vett_api::moved::action(package, on, name)
+                .or_else(|| vett_api::moved::action(package, None, name)),
+        }
+    }
+
+    /// `file` with the actions that went to another package under their name there. On the
+    /// page that package adds one to, it takes the parameters it has there, as it does when
+    /// the person only gives it another key.
+    fn followed(&self, file: &KeyFile) -> KeyFile {
+        let mut file = file.clone();
+        for (group, entries) in &mut file.groups {
+            let page = match reference::place(group) {
+                Some(Place::Page { page, .. } | Place::Pane { page, .. }) => Some(page),
+                _ => None,
+            };
+            for (_, b) in entries {
+                if let Some((package, id)) = self.went(&b.action, page)
+                    && self.packages.contains_key(package)
+                {
+                    b.action = format!("action:{package}:{id}");
+                }
+                if !b.params.is_empty() {
+                    continue;
+                }
+                let Ok(Found {
+                    package, action, ..
+                }) = self.find(&b.action, None)
+                else {
+                    continue;
+                };
+                let same = self.adds.iter().find(|(by, a)| {
+                    let here = |(p, g): (&str, &str)| match reference::place(group) {
+                        Some(Place::Page {
+                            package: of,
+                            page: on,
+                        }) => self.package(of).is_some_and(|of| of.0 == p) && on == g,
+                        Some(Place::Context { package: of, .. }) => {
+                            self.package(of).is_some_and(|(now, _, had)| {
+                                now == p && had.is_none_or(|had| had.contains(&g))
+                            })
+                        }
+                        _ => false,
+                    };
+                    by == package && a.means(&action.id()) && self.goes_to(a).is_some_and(here)
+                });
+                if let Some((_, a)) = same {
+                    b.params.clone_from(&a.params);
+                }
+            }
+        }
+        file
+    }
+
     /// Adds a package from its `package.ron` alone (no daemon): enough to check names and
     /// parameters.
     pub fn add_listed(&mut self, package: &str, listed: &[ActionEntry]) {
@@ -519,7 +610,10 @@ impl Catalog {
             for (key, b) in entries {
                 if group == "global" && is_earlier_scaffold(key, b) {
                     ignored.push(key);
-                } else if reference::is_old(&b.action) || self.names_moved(&b.action) {
+                } else if reference::is_old(&b.action)
+                    || self.names_moved(&b.action)
+                    || self.went(&b.action, None).is_some()
+                {
                     now.insert(&b.action, self.renamed(&b.action));
                 }
             }
@@ -604,6 +698,9 @@ impl Catalog {
             }
             _ => {}
         }
+        if let Some((package, id)) = self.went(r, None) {
+            return format!("action:{package}:{id}");
+        }
         self.find(r, None)
             .ok()
             .filter(|f| !f.action.page.is_empty())
@@ -648,7 +745,16 @@ impl Catalog {
                 .values()
                 .try_for_each(|q| placeholders(q).map(drop));
         }
-        let action = self.find(&b.action, None)?.action;
+        let action = match (self.find(&b.action, None), self.went(&b.action, None)) {
+            (Ok(f), _) => f.action,
+            (Err(_), Some((package, id))) => {
+                return Err(format!(
+                    "`{}` is `action:{package}:{id}` now, and `{package}` is not running",
+                    b.action
+                ));
+            }
+            (Err(e), None) => return Err(e),
+        };
         for (name, value) in &b.params {
             let param = action
                 .params
@@ -677,8 +783,10 @@ impl Catalog {
         let mut out = Resolved {
             problems: file.problems.clone(),
             outdated: self.outdated(file),
+            not_added: self.nowhere(),
             ..Resolved::default()
         };
+        let file = &self.followed(file);
         let global: Entries = file
             .groups
             .get("global")
@@ -845,6 +953,8 @@ impl Catalog {
                         }
                     }
                 }
+                let on = (package.as_str(), tab.as_str());
+                self.add_others(on, file, &names, &mut list, &mut out.not_added);
                 for (key, b) in usable.get("global").into_iter().flatten() {
                     list.extend(self.binding(key, b, "global", false));
                 }
@@ -852,6 +962,103 @@ impl Catalog {
             }
         }
         out
+    }
+
+    /// What is added to pages there are not.
+    fn nowhere(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for (by, a) in &self.adds {
+            if self.goes_to(a).is_some() {
+                continue;
+            }
+            let Some(Place::Page { package, page }) = reference::place(&a.to) else {
+                continue;
+            };
+            let why = match self.package(package) {
+                Some(_) => format!("`{package}` has no page `{page}`"),
+                None if self.starting.contains(package) => continue,
+                None => format!("`{package}` is not running"),
+            };
+            out.push(format!(
+                "`{by}` adds `{}` to `{}`, but {why}",
+                a.action, a.to
+            ));
+        }
+        out
+    }
+
+    /// Adds to `list`, the keys of the page `on`, what other packages put there. The
+    /// person's keys come first, then the page's own, then the packages in order.
+    fn add_others(
+        &self,
+        on: (&str, &str),
+        file: &KeyFile,
+        names: &[&str],
+        list: &mut Vec<BindingDto>,
+        problems: &mut Vec<String>,
+    ) {
+        let said: Vec<&(String, Bound)> = file
+            .groups
+            .iter()
+            .filter(|(group, _)| match reference::place(group) {
+                Some(Place::Global) => true,
+                Some(Place::Page { package, page }) => names.contains(&package) && page == on.1,
+                Some(Place::Context { package, .. }) => names.contains(&package),
+                _ => false,
+            })
+            .flat_map(|(_, entries)| entries)
+            .collect();
+        for (by, a) in &self.adds {
+            if self.goes_to(a) != Some(on) {
+                continue;
+            }
+            let Some(action) = self.added(by, a) else {
+                problems.push(format!(
+                    "`{by}` adds `{}` to `{}`, which its binary does not declare",
+                    a.action, a.to
+                ));
+                continue;
+            };
+            let b = Bound {
+                action: format!("action:{by}:{}", action.id()),
+                params: a.params.clone(),
+            };
+            // The file says where it is, or what the key is for.
+            let key = key_name(&a.key);
+            if said
+                .iter()
+                .any(|(k, b)| *k == key || self.runs(b, by, action))
+            {
+                continue;
+            }
+            let mut wrong = |why: String| {
+                problems.push(format!(
+                    "`{by}` adds `{}` to `{}`, but {why}",
+                    a.action, a.to
+                ));
+            };
+            if let Err(e) = self.check(&b) {
+                wrong(e);
+                continue;
+            }
+            if let Some(taken) = list.iter().find(|b| b.key == key && b.context != DETAIL) {
+                wrong(match &taken.from {
+                    Some(other) => format!("`{other}` has its key `{key}` there already"),
+                    None => format!("the page uses its key `{key}` itself"),
+                });
+                continue;
+            }
+            let context = self.packages[on.0]
+                .actions
+                .iter()
+                .find(|x| x.on_item == action.on_item && x.page == on.1)
+                .map_or(if action.on_item { "row" } else { "page" }, |x| &x.context);
+            let mut binding = self.binding(&key, &b, context, action.on_item);
+            if let Some(b) = &mut binding {
+                b.from = Some(by.clone());
+            }
+            list.extend(binding);
+        }
     }
 
     /// Whether `b` is about the highlighted row.
@@ -876,6 +1083,7 @@ impl Catalog {
                 help: format!("go to {name}"),
                 short: name,
                 item: row,
+                from: None,
             });
         }
         let a = self.find(&b.action, None).ok()?.action;
@@ -888,6 +1096,7 @@ impl Catalog {
             help: a.help.clone(),
             short: a.short.clone(),
             item: if context == "global" { a.on_item } else { row },
+            from: None,
         })
     }
 
@@ -943,7 +1152,12 @@ impl Catalog {
                     format!("`{package}` does not export `{}`", a.id()),
                 ));
             }
+            // What a package adds to a page takes that page's rows.
+            let added = self.adds.iter().any(|(by, x)| {
+                by == package && x.means(&a.id()) && self.goes_to(x) == Some((source, pressed_on))
+            });
             if a.on_item
+                && !added
                 && !a
                     .accepts
                     .iter()
@@ -1970,6 +2184,214 @@ mod tests {
                 accepts(pattern, "github", page, "row"),
                 ok,
                 "{pattern} {page}"
+            );
+        }
+    }
+
+    /// `github` with two pages, and the packages of `adds` in that order, each with an
+    /// action `new` (`title` needed) and one `open` for no row.
+    fn adding(adds: &[(&str, &str, &str, &str)]) -> Catalog {
+        let mut c = Catalog::default();
+        let github = Declaration {
+            tabs: [
+                ("prs".to_owned(), json!({})),
+                ("items".to_owned(), json!({})),
+            ]
+            .into_iter()
+            .collect(),
+            commands: vec![
+                command("prs", "merge", "M", true),
+                command("prs", "refresh", "r", false),
+                command("items", "inspect", "enter", true),
+            ],
+            ..Declaration::default()
+        };
+        c.add("github", &github, &[]);
+        for (by, to, action, key) in adds {
+            let title = Param::new("title", ParamType::String).required();
+            let own = Declaration {
+                tabs: [("own".to_owned(), json!({}))].into_iter().collect(),
+                commands: vec![
+                    command("own", "new", "n", true).with_param(title),
+                    command("own", "open", "o", false),
+                ],
+                ..Declaration::default()
+            };
+            c.add(by, &own, &[]);
+            let listed = c.listing(by);
+            c.add(by, &own, &listed);
+            let params = match *action {
+                "new" => [("title".to_owned(), json!("{row.title}"))]
+                    .into_iter()
+                    .collect(),
+                _ => Map::new(),
+            };
+            c.add_to_pages(
+                by,
+                &[AddEntry {
+                    to: (*to).to_owned(),
+                    action: (*action).to_owned(),
+                    key: (*key).to_owned(),
+                    params,
+                }],
+            );
+        }
+        c
+    }
+
+    /// The keys other packages have on github's pull requests, and what was reported.
+    fn added_to_prs(c: &Catalog, file: &str) -> (Vec<(String, String)>, Vec<String>) {
+        let r = c.resolve(&KeyFile::parse(file).unwrap());
+        assert_eq!(r.problems, Vec::<String>::new());
+        let others = r.tabs["github:prs"]
+            .iter()
+            .filter(|b| b.action.starts_with("action:") && !b.action.starts_with("action:github"))
+            .map(|b| (b.key.clone(), b.action.clone()))
+            .collect();
+        (others, r.not_added)
+    }
+
+    const ON_PRS: (&str, &str, &str, &str) = ("tasks", "page:github:prs", "new", "T");
+
+    #[test]
+    fn a_package_adds_an_action_to_anothers_page() {
+        let c = adding(&[ON_PRS, ("rust", "page:github:prs", "open", "b")]);
+        let r = c.resolve(&KeyFile::default());
+        assert_eq!(r.not_added, Vec::<String>::new());
+        let on = |key: &str| r.tabs["github:prs"].iter().find(|b| b.key == key).unwrap();
+        assert_eq!(on("T").action, "action:tasks:own:new");
+        assert_eq!(on("T").from.as_deref(), Some("tasks"));
+        assert!(on("T").row && on("T").item);
+        assert!(!on("b").row, "about the page");
+        assert_eq!(on("M").from, None);
+        assert!(!r.tabs["github:items"].iter().any(|b| b.key == "T"));
+
+        // It takes the page's rows without saying so in `accepts`.
+        let press = |page: &str| {
+            let params = json!({ "title": "{row.title}" });
+            c.act("action:tasks:own:new", "row", &params, &view(page))
+        };
+        let Ok(Step::Open { tab, command, args }) = press("github:prs") else {
+            panic!("{:?}", press("github:prs"));
+        };
+        assert_eq!((tab.as_str(), command.as_str()), ("tasks:own", "new"));
+        assert_eq!(args["title"], "Fix {row.id}; $(rm)");
+        assert_eq!(args["from"]["package"], "github");
+        assert_eq!(press("github:items").unwrap_err().code, "bad_request");
+    }
+
+    #[test]
+    fn an_added_action_needs_its_page() {
+        let mut c = Catalog::default();
+        let on = |to: &str| AddEntry {
+            to: to.into(),
+            action: "new".into(),
+            key: "T".into(),
+            params: Map::new(),
+        };
+        c.add_to_pages("tasks", &[on("page:github:prs")]);
+        let said = c.resolve(&KeyFile::default()).not_added;
+        assert_eq!(said.len(), 1);
+        assert!(said[0].contains("`github` is not running"), "{said:?}");
+        c.starting("github");
+        assert_eq!(
+            c.resolve(&KeyFile::default()).not_added,
+            Vec::<String>::new()
+        );
+
+        let c = adding(&[("tasks", "page:github:nope", "new", "T")]);
+        let said = c.resolve(&KeyFile::default()).not_added;
+        assert_eq!(said.len(), 1);
+        assert!(said[0].contains("no page `nope`"), "{said:?}");
+    }
+
+    #[test]
+    fn the_page_keeps_its_key_and_the_first_package_gets_a_free_one() {
+        let c = adding(&[("tasks", "page:github:prs", "new", "M")]);
+        let (keys, said) = added_to_prs(&c, "{}");
+        assert_eq!(keys, []);
+        assert!(said[0].contains("uses its key `M` itself"), "{said:?}");
+
+        let c = adding(&[ON_PRS, ("rust", "page:github:prs", "open", "T")]);
+        let (keys, said) = added_to_prs(&c, "{}");
+        assert_eq!(keys, [("T".into(), "action:tasks:own:new".into())]);
+        assert!(said[0].contains("`tasks` has its key `T`"), "{said:?}");
+        let c = adding(&[("rust", "page:github:prs", "open", "T"), ON_PRS]);
+        assert_eq!(
+            added_to_prs(&c, "{}").0,
+            [("T".into(), "action:rust:own:open".into())]
+        );
+    }
+
+    #[test]
+    fn the_persons_keys_win_over_added_ones() {
+        let c = adding(&[ON_PRS]);
+        for file in [
+            r#"{ "page:github:prs": { "T": "action:github:prs:refresh" } }"#,
+            r#"{ "page:github:prs": { "T": "none" } }"#,
+            r#"{ "global": { "T": "shell:app:quit" } }"#,
+        ] {
+            assert_eq!(added_to_prs(&c, file), (vec![], vec![]), "{file}");
+        }
+        // Another key for it: the one it wanted is free, and its parameters go along.
+        let file = r#"{ "page:github:prs": { "W": "action:tasks:own:new" } }"#;
+        let (keys, said) = added_to_prs(&c, file);
+        assert_eq!(keys, [("W".into(), "action:tasks:own:new".into())]);
+        assert_eq!(said, Vec::<String>::new());
+        let r = c.resolve(&KeyFile::parse(file).unwrap());
+        let w = r.tabs["github:prs"].iter().find(|b| b.key == "W").unwrap();
+        assert_eq!(w.params, json!({ "title": "{row.title}" }));
+    }
+
+    #[test]
+    fn a_key_bound_to_an_action_that_went_elsewhere_follows_it() {
+        let mut c = Catalog::default();
+        let github = Declaration {
+            tabs: [("prs".to_owned(), json!({}))].into_iter().collect(),
+            commands: vec![command("prs", "merge", "M", true)],
+            ..Declaration::default()
+        };
+        c.add("github", &github, &[]);
+        let files = [
+            r#"{ "page:github:prs": { "z": "action:github:prs:task" } }"#,
+            r#"{ "prs:row": { "z": "prs:row:task" } }"#,
+        ];
+        for file in files {
+            let r = c.resolve(&KeyFile::parse(file).unwrap());
+            assert!(r.problems[0].contains("`tasks` is not running"), "{r:?}");
+        }
+        let tasks = Declaration {
+            tabs: [("tasks".to_owned(), json!({}))].into_iter().collect(),
+            commands: vec![
+                command("tasks", "new_from_pr", "", true)
+                    .with_param(Param::new("title", ParamType::String).required()),
+            ],
+            ..Declaration::default()
+        };
+        c.add("tasks", &tasks, &[]);
+        c.add_to_pages(
+            "tasks",
+            &[AddEntry {
+                to: "page:github:prs".into(),
+                action: "new_from_pr".into(),
+                key: "l".into(),
+                params: [("title".to_owned(), json!("{row.title}"))]
+                    .into_iter()
+                    .collect(),
+            }],
+        );
+        for file in files {
+            let (keys, said) = added_to_prs(&c, file);
+            assert_eq!(
+                keys,
+                [("z".into(), "action:tasks:tasks:new_from_pr".into())],
+                "{file}"
+            );
+            assert_eq!(said, Vec::<String>::new());
+            let r = c.resolve(&KeyFile::parse(file).unwrap());
+            assert!(
+                r.outdated[0].contains("is now `action:tasks:tasks:new_from_pr`"),
+                "{r:?}"
             );
         }
     }

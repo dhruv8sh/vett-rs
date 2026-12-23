@@ -49,10 +49,10 @@ impl Package for Builds {
         &self,
         _host: &Host,
         command: &str,
-        _args: Value,
+        args: Value,
         view: ViewContext,
     ) -> Result<Value, Error> {
-        view::command(command, &view)
+        view::command(command, &args, &view)
     }
 
     fn invoke(&self, host: &Host, function: &str, args: Value) -> Result<Value, Error> {

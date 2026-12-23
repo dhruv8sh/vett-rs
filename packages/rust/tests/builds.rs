@@ -275,3 +275,38 @@ fn v_goes_to_the_task_of_a_build() {
 fn every_state_draws_on_both_surfaces() {
     check_every_state(&mut host(), "builds");
 }
+
+#[test]
+fn a_build_starts_from_its_own_page_or_from_a_directory_elsewhere() {
+    let mut h = host();
+    for surface in [Surface::Tui, Surface::Gui] {
+        let mut s = Screen::open(&mut h, "builds", surface);
+        s.focus("b03-run");
+        s.press(&mut h, "n");
+        assert!(s.render(&mut h).to_string().contains("New build"));
+        let done = s.submit(&mut h, "new", json!({ "command": "cargo doc" }));
+        assert_eq!(done.action, "submit");
+        assert_eq!(
+            done.args["cwd"], "/src/vett",
+            "where the highlighted one ran"
+        );
+    }
+    let s = Screen::open(&mut h, "builds", Surface::Tui);
+    let args = json!({ "cwd": "/w/fix", "task": "t1" });
+    let out = h.command("build_here", args, s.view());
+    assert_eq!(
+        out["form"]["values"],
+        json!({ "command": "cargo test", "cwd": "/w/fix", "task": "t1" }),
+        "the last command"
+    );
+    h.take_calls();
+    let args = json!({ "command": "make", "cwd": "/w/fix", "task": "" });
+    h.action("builds", "submit", vec![], args).unwrap();
+    assert_eq!(
+        h.take_calls(),
+        [(
+            "build.submit".into(),
+            json!({ "command": "make", "cwd": "/w/fix" })
+        )]
+    );
+}

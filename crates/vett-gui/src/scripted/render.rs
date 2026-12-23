@@ -1004,6 +1004,38 @@ pub fn page_switcher(ui: &mut Ui, frame: &Frame, out: &mut Vec<Command>) {
     }
 }
 
+/// What other packages add to the page, as buttons: the page's own are in its toolbar.
+pub fn added_actions(ui: &mut Ui, frame: &Frame, out: &mut Vec<Command>) {
+    let mut seen = Vec::new();
+    let mut keys = Vec::new();
+    for k in frame.keys.iter().filter(|k| k.from.is_some()) {
+        if !seen.contains(&(&k.from, k.short_name())) {
+            seen.push((&k.from, k.short_name()));
+            keys.push(k);
+        }
+    }
+    if keys.is_empty() {
+        return;
+    }
+    ui.add_space(c::space::SM);
+    ui.horizontal_wrapped(|ui| {
+        for k in keys {
+            // One about the row has nothing to do without one.
+            let usable = k.scope != Scope::Item || frame.table.cursor.is_some();
+            let mut label = k.short_name().to_owned();
+            if let Some(first) = label.get_mut(..1) {
+                first.make_ascii_uppercase();
+            }
+            let by = k.added_by().unwrap_or_default();
+            let help = format!("{} ({by}, key {})", k.help, k.key);
+            let button = ui.add_enabled(usable, action_button(&label, None));
+            if button.on_hover_text(help).clicked() {
+                out.push(Command::Key(k.key.clone()));
+            }
+        }
+    });
+}
+
 /// A toolbar button: small, with the icon and variant its label suggests.
 fn action_button(label: &str, v: Option<super::widget::ButtonVariant>) -> Button<'_> {
     Button::new(label)
@@ -1063,15 +1095,28 @@ pub fn key_list(ui: &mut Ui, frame: &Frame) {
     egui::ScrollArea::vertical()
         .max_height(ui.ctx().content_rect().height() * 0.7)
         .show(ui, |ui| {
-            for s in [Scope::Item, Scope::Package, Scope::Global] {
-                let keys: Vec<_> = frame.keys.iter().filter(|k| k.scope == s).collect();
+            let own = |s: Scope| {
+                let of = |k: &&vett_view::KeyHelp| k.scope == s && k.from.is_none();
+                let keys: Vec<_> = frame.keys.iter().filter(of).collect();
+                (scope_name(frame, s).to_owned(), keys)
+            };
+            let mut parts = vec![own(Scope::Item), own(Scope::Package)];
+            for k in &frame.keys {
+                let Some(by) = k.added_by() else { continue };
+                match parts[2..].iter_mut().find(|(name, _)| *name == by) {
+                    Some((_, of)) => of.push(k),
+                    None => parts.push((by, vec![k])),
+                }
+            }
+            parts.push(own(Scope::Global));
+            for (name, keys) in parts {
                 if keys.is_empty() {
                     continue;
                 }
                 ui.add_space(6.0);
-                ui.label(name_text(scope_name(frame, s)));
+                ui.label(name_text(&name));
                 ui.add_space(4.0);
-                egui::Grid::new(("key-list", s))
+                egui::Grid::new(("key-list", &name))
                     .num_columns(2)
                     .spacing([12.0, 4.0])
                     .show(ui, |ui| {
@@ -1692,6 +1737,7 @@ mod tests {
                 help: "down".into(),
                 short: None,
                 scope: vett_view::Scope::Package,
+                from: None,
             }],
             ..f
         };

@@ -19,6 +19,10 @@ pub struct Manifest {
     pub actions: Vec<vett_host::files::ActionEntry>,
     #[serde(default)]
     pub pages: Vec<vett_host::files::PageEntry>,
+    #[serde(default)]
+    pub depends: Vec<String>,
+    #[serde(default)]
+    pub adds: Vec<vett_host::files::AddEntry>,
 }
 
 /// Checks `package.ron` against the running package: the binary's name, known capability

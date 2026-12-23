@@ -46,6 +46,7 @@ impl Fake {
                     help: (!help.is_empty()).then(|| (*help).to_owned()),
                     short: None,
                     scope: Scope::Package,
+                    from: None,
                 };
                 ((*k).to_owned(), text)
             })

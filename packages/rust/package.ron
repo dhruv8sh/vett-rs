@@ -11,6 +11,12 @@
     ],
     // What keys (keymaps.ron) and other packages may use, as "action:rust:page:name".
     actions: [
+        (id: "builds:build_here", params: [
+            (name: "cwd", type: string, required: true),
+            (name: "task", type: string),
+        ], accepts: ["page:tasks:tasks", "page:git:worktrees"]),
+        (id: "builds:new"),
+        (id: "builds:submit"),
         (id: "builds:inspect"),
         (id: "builds:close"),
         (id: "builds:cancel"),
@@ -24,5 +30,11 @@
         (id: "crates:editor"),
         (id: "crates:terminal"),
         (id: "crates:copy_path"),
+    ],
+    // Its actions on other packages' pages.
+    depends: ["tasks", "git"],
+    adds: [
+        (to: "page:tasks:tasks", action: "build_here", key: "b", params: {"cwd": "{row.worktree}", "task": "{row.id}"}),
+        (to: "page:git:worktrees", action: "build_here", key: "b", params: {"cwd": "{row.path}"}),
     ],
 )

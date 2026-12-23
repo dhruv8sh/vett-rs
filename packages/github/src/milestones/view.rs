@@ -8,7 +8,7 @@ use vett_ui::{
     progress_bar, prune, s, table, text, title, toolbar, with_toolbar,
 };
 
-use super::commands::{edit_values, task_values};
+use super::commands::edit_values;
 use super::{ITEMS, MILESTONES};
 
 const MILESTONE_RULES: [(&str, &str, &str); 3] = [
@@ -328,7 +328,7 @@ fn item_detail(r: Option<&Value>, surface: Surface) -> Value {
     let mut sizes = vec![fill(1)];
     if surface == Surface::Tui {
         children.push(text(
-            "l task · m milestone · L labels · P parent · B blocker · o open",
+            "m milestone · L labels · P parent · B blocker · o open",
             Some("muted"),
         ));
         sizes.push(len(1));
@@ -380,30 +380,6 @@ fn item_wizard(model: Model<'_>, mode: &str) -> Option<Value> {
             "Apply",
             None,
         ),
-        "task" => {
-            let prefill = task_values(r);
-            let priorities = ["urgent", "high", "normal", "low"].map(str::to_owned);
-            wizard(
-                &format!("Task for {what}"),
-                "task",
-                vec![
-                    input("name", "name", json!({ "value": prefill["name"] })),
-                    input(
-                        "base",
-                        "base (empty: default, auto: the agent picks)",
-                        json!({ "value": prefill["base"] }),
-                    ),
-                    select(
-                        "priority",
-                        "priority",
-                        &priorities,
-                        json!({ "value": prefill["priority"] }),
-                    ),
-                ],
-                "Create task",
-                None,
-            )
-        }
         _ => return None,
     })
 }
@@ -438,19 +414,11 @@ fn milestone_actions(view: &ViewContext) -> Option<Value> {
 /// What the highlighted issue or pull request can do (desktop).
 fn item_actions(view: &ViewContext) -> Option<Value> {
     let r = Model::of(view).focused()?;
-    let mut items = Vec::new();
-    if s(&r["kind"]) != "pr" {
-        items.push(primary("Task", open(view, "task", task_values(r))));
-    }
-    items.push(button(
-        "Milestone",
-        open(
-            view,
-            "milestone",
-            json!({ "milestone": s(&r["milestone"]) }),
-        ),
-    ));
-    items.push(button("Labels", open(view, "labels", json!({}))));
+    let milestone = json!({ "milestone": s(&r["milestone"]) });
+    let mut items = vec![
+        button("Milestone", open(view, "milestone", milestone)),
+        button("Labels", open(view, "labels", json!({}))),
+    ];
     items.extend(github(r));
     toolbar(items)
 }

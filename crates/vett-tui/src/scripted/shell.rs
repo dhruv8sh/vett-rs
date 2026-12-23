@@ -1881,16 +1881,7 @@ impl ScriptedApp {
         let title = self.active_tab().map(|t| t.view.info().title.clone());
         // What this tab adds comes first: a short terminal cuts the end off, and the keys
         // that work everywhere are the ones already known.
-        let mut sections: Vec<HelpSection> = [
-            (Scope::Package, title),
-            (Scope::Item, Some("Highlighted item".to_owned())),
-        ]
-        .into_iter()
-        .map(|(scope, name)| {
-            let of = keys.iter().filter(|k| k.scope == scope);
-            (name, of.map(|k| (k.key.clone(), k.help.clone())).collect())
-        })
-        .collect();
+        let mut sections = help_sections(&keys, title);
         let shell = global
             .iter()
             .filter(|(k, _)| !self.taken(k))
@@ -2229,6 +2220,33 @@ const ROOMY: u16 = 20;
 
 /// A heading of the help screen and its `(key, help)` pairs.
 type HelpSection = (Option<String>, Vec<(String, String)>);
+
+/// The tab's own keys, its item's, then what each other package adds, under its name.
+pub(super) fn help_sections(
+    keys: &[vett_view::KeyHelp],
+    title: Option<String>,
+) -> Vec<HelpSection> {
+    let text = |k: &vett_view::KeyHelp| (k.key.clone(), k.help.clone());
+    let own = |scope: Scope| {
+        let of = keys.iter().filter(|k| k.scope == scope && k.from.is_none());
+        of.map(text).collect::<Vec<_>>()
+    };
+    let mut out = vec![
+        (title, own(Scope::Package)),
+        (Some("Highlighted item".to_owned()), own(Scope::Item)),
+    ];
+    for k in keys {
+        let Some(by) = k.added_by() else { continue };
+        match out[2..]
+            .iter_mut()
+            .find(|(name, _)| name.as_ref() == Some(&by))
+        {
+            Some((_, of)) => of.push(text(k)),
+            None => out.push((Some(by), vec![text(k)])),
+        }
+    }
+    out
+}
 
 /// How the page switcher shows its pages.
 struct PageLabels {

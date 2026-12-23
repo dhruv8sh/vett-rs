@@ -67,6 +67,31 @@ pub fn current(package: &str, exists: impl Fn(&str) -> bool) -> &str {
     }
 }
 
+/// Actions that went to the package that does their work, which adds them to the same page.
+const ACTIONS: &[(&str, &str, &str, &str, &str)] = &[
+    ("github", "prs", "task", "tasks", "tasks:new_from_pr"),
+    ("github", "items", "task", "tasks", "tasks:new_from_issue"),
+];
+
+/// Where the action `name` of `package` went, if it did: the package and its `page:name`.
+/// `page`: the one it was on, when known.
+pub fn action(
+    package: &str,
+    page: Option<&str>,
+    name: &str,
+) -> Option<(&'static str, &'static str)> {
+    let (package, had) = moved(package).map_or((package, None), |(now, had)| (now, Some(had)));
+    ACTIONS
+        .iter()
+        .find(|(p, g, n, ..)| {
+            *p == package
+                && *n == name
+                && page.is_none_or(|page| page == *g)
+                && had.is_none_or(|had| had.contains(g))
+        })
+        .map(|(.., to, id)| (*to, *id))
+}
+
 /// What the page `package:page` is called now, if its package became part of another one.
 pub fn page(id: &str) -> Option<String> {
     let (package, page) = id.split_once(':')?;
@@ -93,5 +118,17 @@ mod tests {
         assert_eq!(page("reviews:runs"), Some("github:runs".into()));
         assert_eq!(page("reviews:prs"), None);
         assert_eq!(page("tasks:tasks"), None);
+    }
+
+    #[test]
+    fn an_action_went_where_its_work_is_done() {
+        let pr = Some(("tasks", "tasks:new_from_pr"));
+        assert_eq!(action("github", Some("prs"), "task"), pr);
+        assert_eq!(action("prs", None, "task"), pr);
+        let issue = Some(("tasks", "tasks:new_from_issue"));
+        assert_eq!(action("milestones", None, "task"), issue);
+        assert_eq!(action("github", Some("requests"), "task"), None);
+        assert_eq!(action("reviews", None, "task"), None);
+        assert_eq!(action("github", Some("prs"), "merge"), None);
     }
 }

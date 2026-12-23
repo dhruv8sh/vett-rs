@@ -253,6 +253,20 @@ async fn views_override_builtin_keys() {
 }
 
 #[tokio::test]
+async fn what_others_add_comes_after_the_tabs_own_keys() {
+    let mut fake = rich();
+    let keys = &mut fake.keys;
+    let first = keys.keys().next().unwrap().clone();
+    keys.get_mut(&first).unwrap().from = Some("build_farm".into());
+    let own = keys.len() - 1;
+    let help = open(fake, &["a"]).await.key_help();
+    assert_eq!(help[own].key, first);
+    assert_eq!(help[own].added_by().as_deref(), Some("Build farm"));
+    assert!(help[..own].iter().all(|k| k.from.is_none()));
+    assert!(!help[own + 1].from_view());
+}
+
+#[tokio::test]
 async fn builtin_navigation_and_selection() {
     let mut v = open(list_view(), &["a", "b", "c", "d"]).await;
     assert_eq!(v.cursor(), Some(0));

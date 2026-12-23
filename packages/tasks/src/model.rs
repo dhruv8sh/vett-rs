@@ -176,8 +176,8 @@ fn create_args(a: &Value) -> Value {
     }))
 }
 
-/// An issue number typed as `#12` or `12`; anything else is dropped.
-fn issue_number(v: &Value) -> Value {
+/// An issue or pull request number typed as `#12` or `12`; anything else is dropped.
+fn number(v: &Value) -> Value {
     match v {
         Value::String(s) => {
             let s = s.trim();
@@ -351,8 +351,9 @@ pub(crate) fn action(
         }
         "create" => {
             let mut a = given(args);
-            let issue = issue_number(&a["issue"]);
-            a["issue"] = issue;
+            for key in ["issue", "pr"] {
+                a[key] = number(&a[key]);
+            }
             host.primitive("task.create", create_args(&a))
         }
         "open_pr" => open_pr(host, first(rows, action)?, &given(args)),

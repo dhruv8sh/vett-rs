@@ -37,6 +37,8 @@ pub struct Caller {
     pub caps: Caps,
     /// Programs it may run through `exec.run`.
     pub exec: Vec<String>,
+    /// Packages whose functions it may call.
+    pub depends: Vec<String>,
 }
 
 /// What the host needs from vett itself.
@@ -87,6 +89,8 @@ struct Loaded {
     /// What `package.ron` exports.
     actions: Vec<files::ActionEntry>,
     pages: Vec<files::PageEntry>,
+    /// What it adds to the pages of others.
+    adds: Vec<files::AddEntry>,
     /// What it was approved for.
     caps: Caps,
     running: Option<Running>,
@@ -357,6 +361,7 @@ impl Host {
                         package: name.clone(),
                         caps,
                         exec: manifest.exec.clone(),
+                        depends: manifest.depends.clone(),
                     },
                 });
                 let weak = Arc::downgrade(inner);
@@ -389,6 +394,10 @@ impl Host {
             pages: manifest
                 .as_ref()
                 .map(|m| m.pages.clone())
+                .unwrap_or_default(),
+            adds: manifest
+                .as_ref()
+                .map(|m| m.adds.clone())
                 .unwrap_or_default(),
             caps: manifest
                 .as_ref()
@@ -523,6 +532,13 @@ impl Host {
         for p in self.0.all() {
             if let Some(d) = p.declaration() {
                 problems.extend(catalog.add(&p.name, &d, &p.actions));
+                catalog.add_to_pages(&p.name, &p.adds);
+            } else if p
+                .running
+                .as_ref()
+                .is_some_and(|r| r.supervisor.status.borrow().state == PackageState::Starting)
+            {
+                catalog.starting(&p.name);
             }
         }
         (catalog, problems)
@@ -549,6 +565,7 @@ impl Host {
         });
         let resolved = catalog.resolve(&file);
         diagnostics.extend(resolved.reported().map(|p| format!("keymaps.ron: {p}")));
+        diagnostics.extend(resolved.not_added.iter().cloned());
         resolved
     }
 
@@ -894,6 +911,24 @@ impl Inner {
         self.request(&p, call, context, None).await
     }
 
+    /// Whether `caller` said that it calls the package of `function`.
+    fn may_call(&self, caller: &Caller, function: &str) -> Result<(), Error> {
+        let package = function.split_once('.').map_or(function, |(p, _)| p);
+        let all = self.all();
+        let now = |p| reference::current(p, |name| all.iter().any(|p| p.name == name));
+        let wanted = now(package);
+        if wanted == caller.package || caller.depends.iter().any(|d| now(d) == wanted) {
+            return Ok(());
+        }
+        Err(Error::new(
+            "denied",
+            format!(
+                "`{}` calls `{function}` without `{package}` in the `depends` of its package.ron",
+                caller.package
+            ),
+        ))
+    }
+
     /// What `caller` asks while serving a request with `context`.
     async fn serve(
         &self,
@@ -935,6 +970,7 @@ impl Inner {
             }
             Call::Call { function, args } => {
                 needs(Caps::PLUGIN)?;
+                self.may_call(caller, &function)?;
                 let nested = context.nested()?.limited(caller);
                 self.invoke(&function, args, nested).await
             }

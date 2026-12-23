@@ -1197,6 +1197,7 @@ async fn hints_show_view_and_builtin_keys() {
         key: "d".into(),
         help: "delete".into(),
         scope: vett_view::Scope::Package,
+        from: None,
     }]);
     assert_eq!(l.to_string(), "d delete");
 }
@@ -2045,6 +2046,7 @@ fn kh(key: &str, help: &str) -> KeyHelp {
         help: help.into(),
         short: None,
         scope: vett_view::Scope::Package,
+        from: None,
     }
 }
 
@@ -2195,6 +2197,7 @@ fn the_bar_shows_short_names_falling_back_to_the_first_word() {
             help: "new task in the selected project".into(),
             short: Some("new".into()),
             scope: vett_view::Scope::Package,
+            from: None,
         },
         kh("t", "terminal in the project"),
         KeyHelp {
@@ -2202,11 +2205,35 @@ fn the_bar_shows_short_names_falling_back_to_the_first_word() {
             help: "down".into(),
             short: Some(vett_view::Builtin::Down.short().into()),
             scope: vett_view::Scope::Global,
+            from: None,
         },
     ];
     assert_eq!(
         render::hints(&keys).to_string(),
         "n new  t terminal  j down"
+    );
+}
+
+#[test]
+fn what_other_packages_add_has_its_own_part_of_the_help() {
+    let task = KeyHelp {
+        scope: vett_view::Scope::Item,
+        from: Some("tasks".into()),
+        ..kh("l", "start a task for it")
+    };
+    let open = KeyHelp {
+        scope: vett_view::Scope::Item,
+        ..kh("o", "open it")
+    };
+    let sections = super::shell::help_sections(&[open, task], Some("Items".into()));
+    let entry = |k: &str, h: &str| vec![(k.to_owned(), h.to_owned())];
+    assert_eq!(
+        sections,
+        [
+            (Some("Items".to_owned()), vec![]),
+            (Some("Highlighted item".to_owned()), entry("o", "open it")),
+            (Some("Tasks".to_owned()), entry("l", "start a task for it")),
+        ]
     );
 }
 
@@ -2364,12 +2391,14 @@ async fn the_bar_shows_view_keys_and_collapses_the_global_ones() {
             key: "n".into(),
             help: "new thing".into(),
             scope: vett_view::Scope::Package,
+            from: None,
         },
         KeyHelp {
             short: Some("down".into()),
             key: "j".into(),
             help: "move down".into(),
             scope: vett_view::Scope::Global,
+            from: None,
         },
     ];
     let line = render::hints_fit(&keys, 80).to_string();

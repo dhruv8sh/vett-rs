@@ -1445,6 +1445,7 @@ mod overflow {
             help: help.into(),
             short: short.map(str::to_owned),
             scope: vett_view::Scope::Package,
+            from: None,
         }
     }
 
@@ -1671,6 +1672,42 @@ fn draw_switcher(
     f: &super::shell::Frame,
     click: Option<eframe::egui::Pos2>,
 ) -> (Vec<(String, eframe::egui::Rect)>, Vec<Command>) {
+    draw_part(f, click, super::render::page_switcher)
+}
+
+#[test]
+fn what_other_packages_add_shows_as_buttons_that_press_their_key() {
+    let key = |k: &str, short: &str, from: Option<&str>| vett_view::KeyHelp {
+        key: k.into(),
+        help: "help".into(),
+        short: Some(short.into()),
+        scope: vett_view::Scope::Item,
+        from: from.map(str::to_owned),
+    };
+    let mut frame = super::shell::Frame {
+        keys: vec![
+            key("m", "merge", None),
+            key("l", "task", Some("tasks")),
+            key("T", "task", Some("tasks")),
+        ],
+        ..super::shell::Frame::default()
+    };
+    let draw = |f: &_, click| draw_part(f, click, super::render::added_actions);
+    let (texts, _) = draw(&frame, None);
+    let names: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
+    assert_eq!(names, ["Task"], "once, and not the page's own");
+    let at = Some(texts[0].1.center());
+    assert_eq!(draw(&frame, at).1, [], "no row to act on");
+    frame.table.cursor = Some(0);
+    assert_eq!(draw(&frame, at).1, [Command::Key("l".into())]);
+}
+
+/// Draws one part of the window, clicking at `click`: its texts and the commands it sent.
+fn draw_part(
+    f: &super::shell::Frame,
+    click: Option<eframe::egui::Pos2>,
+    part: fn(&mut eframe::egui::Ui, &super::shell::Frame, &mut Vec<Command>),
+) -> (Vec<(String, eframe::egui::Rect)>, Vec<Command>) {
     use eframe::egui::{self, Event, PointerButton};
     let ctx = egui::Context::default();
     let press = |pos, pressed| Event::PointerButton {
@@ -1698,8 +1735,7 @@ fn draw_switcher(
             ..egui::RawInput::default()
         };
         let mut o = ctx.run_ui(input, |ui| {
-            egui::CentralPanel::default()
-                .show(ui, |ui| super::render::page_switcher(ui, f, &mut sent));
+            egui::CentralPanel::default().show(ui, |ui| part(ui, f, &mut sent));
         });
         o.textures_delta.clear();
         texts = o

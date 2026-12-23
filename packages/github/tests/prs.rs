@@ -151,12 +151,6 @@ fn actions_call_the_primitives() {
             json!({ "repo": "o/vett", "number": 1, "kind": "pr", "add": ["p1", "next"], "remove": ["bug"] }),
         ),
         (
-            "task",
-            Value::Null,
-            "task.create",
-            json!({ "name": "pr 1 Fix login", "project": "vett", "pr": 1, "base": "main" }),
-        ),
-        (
             "issue",
             json!({ "title": "Flaky", "body": "", "labels": "bug" }),
             "issue.create",
@@ -202,7 +196,7 @@ fn terminal_view_pages_and_wizards() {
         assert!(text.contains(w), "`{w}`:\n{text}");
     }
     assert!(
-        !text.contains("l task · M merge"),
+        !text.contains("V review runs · M merge"),
         "merge is blocked:\n{text}"
     );
     s.press(&mut h, "2");
@@ -239,11 +233,6 @@ fn terminal_view_pages_and_wizards() {
             .as_str()
             .unwrap()
             .contains("conflicts with main")
-    );
-    let task = s.press(&mut h, "l");
-    assert_eq!(
-        (&task["action"], &task["rows"]),
-        (&json!("task"), &json!([ONE]))
     );
     assert_eq!(s.press(&mut h, "d")["action"], "draft");
 

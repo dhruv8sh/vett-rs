@@ -603,6 +603,7 @@ fn key_text(b: &BindingDto) -> KeyText {
         help: Some(b.help.clone()),
         short: Some(b.short.clone()),
         scope: if b.item { Scope::Item } else { Scope::Package },
+        from: b.from.clone(),
     }
 }
 

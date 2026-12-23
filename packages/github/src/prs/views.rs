@@ -24,7 +24,7 @@ const RULES: [(&str, &str, &str); 5] = [
 const PAGES: [&str; 3] = ["Overview", "Checks", "Labels"];
 
 /// Key, command, short name, help.
-const ITEM_KEYS: [(&str, &str, &str, &str); 14] = [
+const ITEM_KEYS: [(&str, &str, &str, &str); 13] = [
     ("o", "open", "open", "open the PR in the browser"),
     (
         "f",
@@ -44,12 +44,6 @@ const ITEM_KEYS: [(&str, &str, &str, &str); 14] = [
         "review",
         "review",
         "start an agent review of the selected PRs",
-    ),
-    (
-        "l",
-        "task",
-        "task",
-        "create a task on the PR's branch, to launch from Tasks",
     ),
     (
         "M",
@@ -170,7 +164,6 @@ fn key_line(r: &Value) -> String {
         ("c", "comment", ""),
         ("s", "review", ""),
         ("V", "review runs", ""),
-        ("l", "task", ""),
         ("M", "merge", "merge"),
         ("d", "draft/ready", ""),
         ("A", "assign", ""),
@@ -499,7 +492,6 @@ fn actions(view: &ViewContext) -> Option<Value> {
         |label: &str, action: &str| button(label, json!({ "action": action, "rows": [r["id"]] }));
     let mut items = vec![
         merge(opens("Review", "review"), json!({ "variant": "primary" })),
-        runs("Task", "task"),
         opens("Comment", "comment"),
         button("Review runs", review_runs(r)),
     ];
@@ -609,13 +601,6 @@ pub(crate) fn command(name: &str, view: &ViewContext) -> Result<Value, Error> {
             "review",
             |_| json!({ "effort": "medium", "priority": "normal" }),
         ),
-        "task" => on_pr(&|r| {
-            json!({
-                "action": "task",
-                "rows": [r["id"]],
-                "notify": format!("creating a task for {}; launch it from Tasks", reference(r)),
-            })
-        }),
         "merge" => guarded(view, "merge", |_| {
             open(view, "merge", json!({ "method": "squash" }))
         }),

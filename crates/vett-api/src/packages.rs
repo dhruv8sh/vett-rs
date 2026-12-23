@@ -26,6 +26,9 @@ pub struct BindingDto {
     /// Shown with the item rather than the tab.
     #[serde(default)]
     pub item: bool,
+    /// The package whose action it is, when not the page's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
 }
 
 /// `POST /v1/packages/act`: a bound key was pressed.
@@ -82,6 +85,12 @@ pub struct PackageDto {
     /// Method plugins `package.ron` asks vett to start, as `name: command`.
     #[serde(default)]
     pub plugins: Vec<String>,
+    /// Packages whose pages it adds to and whose functions it calls.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub depends: Vec<String>,
+    /// What it adds to their pages, in words.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adds: Vec<String>,
     /// SHA-256 of the binary as it is now.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hash: Option<String>,

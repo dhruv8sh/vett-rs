@@ -93,26 +93,56 @@ pub(crate) fn commands() -> Vec<Command> {
         }
         command
     }));
-    out.push(from_pr());
+    out.extend([from_pr(), from_issue()]);
     out
 }
 
-/// No key of its own: bound from a pull request's row, e.g.
-/// `"T": (action: "tasks:row:new_from_pr", params: {"title": "{row.title}"})`.
-fn from_pr() -> Command {
-    let mut out = cmd(
-        TAB,
-        "new_from_pr",
-        "",
-        "task from PR",
-        "create a task for this pull request",
-        true,
-    )
-    .with_param(Param::new("title", ParamType::String).required())
-    .with_param(Param::new("project", ParamType::String))
-    .accepting(&["page:github:requests", "page:github:prs"]);
+/// For the pages of Github, where `package.ron` adds them: no key here.
+fn from_row(name: &str, short: &str, help: &str, accepts: &[&str]) -> Command {
+    let mut out = cmd(TAB, name, "", short, help, true)
+        .with_param(Param::new("title", ParamType::String).required())
+        .with_param(Param::new("project", ParamType::String))
+        .accepting(accepts);
     out.keys.clear();
     out
+}
+
+fn from_pr() -> Command {
+    from_row(
+        "new_from_pr",
+        "task",
+        "create a task for this pull request",
+        &["page:github:requests", "page:github:prs"],
+    )
+}
+
+fn from_issue() -> Command {
+    from_row(
+        "new_from_issue",
+        "task",
+        "create a task for this issue or pull request",
+        &["page:github:items"],
+    )
+}
+
+/// The new-task form for the row of another page: a pull request's or an issue's.
+fn new_from(view: &ViewContext, args: &Value, issue: bool) -> Value {
+    let row = ActionContext::of(args).and_then(|from| from.focused);
+    let of = |key: &str| row.as_ref().map(|r| cell(r, key)).unwrap_or_default();
+    let project = args["project"]
+        .as_str()
+        .map_or_else(|| of("project"), str::to_owned);
+    let mut values = json!({
+        "name": args["title"], "project": project, "priority": "normal", "kind": "dev",
+    });
+    let issue = issue && of("kind") != "pr";
+    values[if issue { "issue" } else { "pr" }] = of("number").into();
+    values["base"] = if issue {
+        "auto".into()
+    } else {
+        of("base").into()
+    };
+    open(view, "new_task", values)
 }
 
 fn cell(r: &Value, key: &str) -> String {
@@ -277,6 +307,7 @@ fn wizard(view: &ViewContext) -> Option<Value> {
                 none(),
             ),
             input("issue", "issue #", none()),
+            input("pr", "pull request #", none()),
         ];
         let form = form("new_task", fields, "Create", "create", None);
         return Some(block(Some("New task"), form, None));
@@ -529,23 +560,8 @@ pub(crate) fn command(name: &str, args: &Value, view: &ViewContext) -> Result<Va
                 json!({ "project": project, "priority": "normal", "kind": "dev" }),
             )
         }
-        "new_from_pr" => {
-            let project = args["project"]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| {
-                    let from = ActionContext::of(args)?;
-                    from.focused
-                        .map(|r| cell(&r, "project"))
-                        .filter(|p| !p.is_empty())
-                })
-                .unwrap_or_default();
-            open(
-                view,
-                "new_task",
-                json!({ "name": args["title"], "project": project, "priority": "normal", "kind": "dev" }),
-            )
-        }
+        "new_from_pr" => new_from(view, args, false),
+        "new_from_issue" => new_from(view, args, true),
         "launch" => on_task(&|r| {
             let launching = state.mode() == Some("launch");
             let values = if launching {

@@ -89,8 +89,10 @@ impl H {
     fn add(&self, name: &str, permissions: &[&str], projects: &[&str]) -> PathBuf {
         let source = self.paths.data_dir.join("src").join(name);
         fs::create_dir_all(&source).unwrap();
+        // The tests' packages may call each other.
+        let depends: Vec<&str> = ["a", "b", "c"].into_iter().filter(|d| *d != name).collect();
         let manifest = format!(
-            "(name: {name:?}, version: \"1\", binary: \"bin\", permissions: {permissions:?}, \
+            "(name: {name:?}, depends: {depends:?}, version: \"1\", binary: \"bin\", permissions: {permissions:?}, \
              exports: [\"echo\", \"pid\", \"events\", \"sleep\", \"crash\", \"panic\", \
              \"garbage\", \"primitive\", \"call\", \"recurse\", \"open\", \"invalidate\", \
              \"later\"])"
@@ -453,6 +455,46 @@ async fn a_changed_binary_needs_approval_again() {
         status(&host, "a").state == PackageState::NeedsApproval
     })
     .await;
+    host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn calling_a_package_and_adding_to_it_are_declared_and_approved() {
+    let h = H::new();
+    let dir = h.package("a", &["plugin"]);
+    h.package("b", &[]);
+    let edit = |from: &str, to: &str| {
+        let file = dir.join("package.ron");
+        let text = fs::read_to_string(&file).unwrap();
+        assert!(text.contains(from), "{text}");
+        fs::write(file, text.replace(from, to)).unwrap();
+    };
+    edit("[\"b\", \"c\"]", "[]");
+    let host = h.start(timings()).await;
+    let ask = || {
+        let args = json!({ "function": "b.echo", "args": 1 });
+        call(&host, "a.call", args)
+    };
+    let denied = ask().await.unwrap_err();
+    assert_eq!(denied.code, "denied");
+    assert!(denied.message.contains("`depends`"), "{denied}");
+
+    // Asking for less needed nothing; for this it does.
+    let more = "[\"b\"], actions: [(id: \"x:go\")], \
+                adds: [(to: \"page:b:main\", action: \"go\", key: \"G\")]";
+    edit("depends: []", &format!("depends: {more}"));
+    until("the new wish", || {
+        status(&host, "a").state == PackageState::NeedsApproval
+    })
+    .await;
+    assert_eq!(status(&host, "a").depends, ["b"]);
+    assert_eq!(status(&host, "a").adds, ["`go` on page:b:main, key G"]);
+    h.approve("a");
+    until("it runs", || {
+        status(&host, "a").state == PackageState::Running
+    })
+    .await;
+    ask().await.unwrap();
     host.shutdown().await;
 }
 

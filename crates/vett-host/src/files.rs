@@ -258,6 +258,44 @@ pub struct Manifest {
     /// declares.
     #[serde(default)]
     pub pages: Vec<PageEntry>,
+    /// Packages whose pages it adds to and whose functions it calls. Says nothing about
+    /// the order they start in, so two may depend on each other.
+    #[serde(default)]
+    pub depends: Vec<String>,
+    /// Its actions on their pages.
+    #[serde(default)]
+    pub adds: Vec<AddEntry>,
+}
+
+/// An action a package adds to a page of another one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddEntry {
+    /// `page:package:page`.
+    pub to: String,
+    /// One of the package's own: `page:name`, or just the name.
+    pub action: String,
+    pub key: String,
+    /// As in `keymaps.ron`, placeholders and all.
+    #[serde(default)]
+    pub params: serde_json::Map<String, Value>,
+}
+
+impl AddEntry {
+    /// Whether it means the action listed as `id`.
+    pub(crate) fn means(&self, id: &str) -> bool {
+        self.action == id || id.split_once(':').is_some_and(|(_, n)| n == self.action)
+    }
+
+    /// As the person reads it before approving.
+    pub(crate) fn describe(&self) -> String {
+        let mut out = format!("`{}` on {}, key {}", self.action, self.to, self.key);
+        if !self.params.is_empty() {
+            out.push_str(", with ");
+            out.push_str(&Value::Object(self.params.clone()).to_string());
+        }
+        out
+    }
 }
 
 /// A page in `package.ron`.
@@ -425,10 +463,38 @@ impl Manifest {
                 }
             }
         }
+        m.check_adds().map_err(bad)?;
         if m.timeout_secs == Some(0) {
             return Err(bad("timeout_secs must be at least 1".into()));
         }
         Ok(m)
+    }
+
+    fn check_adds(&self) -> Result<(), String> {
+        if let Some(d) = self.depends.iter().find(|d| check_name(d).is_err()) {
+            return Err(format!("`depends`: `{d}` is not a package's name"));
+        }
+        if self.depends.contains(&self.name) {
+            return Err("`depends` names the package itself".into());
+        }
+        for a in &self.adds {
+            let what = format!("adds `{}` to `{}`", a.action, a.to);
+            let Some(Place::Page { package, .. }) = reference::place(&a.to) else {
+                return Err(format!("{what}: `to` must be `page:package:page`"));
+            };
+            if !self.depends.iter().any(|d| d == package) {
+                return Err(format!("{what}, but `{package}` is not in `depends`"));
+            }
+            if a.key.is_empty() {
+                return Err(format!("{what} without a key"));
+            }
+            match self.actions.iter().filter(|e| a.means(&e.id)).count() {
+                1 => {}
+                0 => return Err(format!("{what}, which is not in `actions`")),
+                _ => return Err(format!("{what}: several pages have it, write `page:name`")),
+            }
+        }
+        Ok(())
     }
 
     pub fn caps(&self) -> Result<Caps, String> {
@@ -901,6 +967,42 @@ mod tests {
             let e = keymaps(&path).unwrap_err().to_string();
             assert!(e.contains("earlier format"), "{text}: {e}");
             assert!(e.contains("move it away"), "{text}: {e}");
+        }
+    }
+
+    #[test]
+    fn a_package_adds_only_its_own_actions_to_pages_it_depends_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let load = |more: &str| {
+            let text = format!(
+                r#"(name: "tasks", version: "1", binary: "bin", actions: [
+                    (id: "tasks:new"), (id: "a:twice"), (id: "b:twice")], {more})"#
+            );
+            fs::write(dir.path().join(MANIFEST_FILE), text).unwrap();
+            Manifest::load(dir.path(), None).map_err(|e| e.to_string())
+        };
+        let adds = |to: &str, action: &str, key: &str| {
+            format!(
+                r#"depends: ["github"], adds: [(to: "{to}", action: "{action}", key: "{key}")]"#
+            )
+        };
+        let good = load(&adds("page:github:prs", "new", "T")).unwrap();
+        assert_eq!(good.adds[0].describe(), "`new` on page:github:prs, key T");
+        load(&adds("page:github:prs", "b:twice", "T")).unwrap();
+        for (more, why) in [
+            (adds("page:git:worktrees", "new", "T"), "not in `depends`"),
+            (
+                adds("github:prs", "new", "T"),
+                "must be `page:package:page`",
+            ),
+            (adds("page:github:prs", "gone", "T"), "not in `actions`"),
+            (adds("page:github:prs", "twice", "T"), "several pages"),
+            (adds("page:github:prs", "new", ""), "without a key"),
+            (r#"depends: ["tasks"]"#.into(), "itself"),
+            (r#"depends: ["No"]"#.into(), "not a package's name"),
+        ] {
+            let e = load(&more).unwrap_err();
+            assert!(e.contains(why), "{more}: {e}");
         }
     }
 }

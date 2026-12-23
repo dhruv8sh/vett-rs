@@ -444,3 +444,37 @@ fn a_new_task_without_any_project_says_how_to_add_one() {
 fn every_state_draws_on_both_surfaces() {
     check_every_state(&mut host(), "tasks");
 }
+
+#[test]
+fn a_task_starts_from_a_row_of_github() {
+    let mut h = host();
+    let mut from = |name: &str, row: Value| {
+        let s = Screen::open(&mut h, "tasks", Surface::Tui);
+        let args = json!({
+            "title": "Fix it",
+            "from": {
+                "package": "github", "tab": "github:x", "context": "row",
+                "focused": row, "selected": [], "query": "", "projects": [],
+            },
+        });
+        h.command(name, args, s.view())["form"].clone()
+    };
+    let pr = json!({ "id": "a", "project": "web", "number": 7, "base": "dev", "kind": "pr" });
+    for name in ["new_from_pr", "new_from_issue"] {
+        assert_eq!(
+            from(name, pr.clone()),
+            json!({ "id": "new_task", "values": {
+                "name": "Fix it", "project": "web", "priority": "normal", "kind": "dev",
+                "pr": "7", "base": "dev",
+            }}),
+            "{name}"
+        );
+    }
+    let issue = json!({ "id": "a", "project": "web", "number": 8, "kind": "issue" });
+    let values = from("new_from_issue", issue)["values"].clone();
+    assert_eq!(
+        (&values["issue"], &values["base"]),
+        (&json!("8"), &json!("auto"))
+    );
+    assert_eq!(values["pr"], Value::Null);
+}

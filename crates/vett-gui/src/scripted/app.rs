@@ -392,6 +392,7 @@ impl ScriptedApp {
         });
         let mut out = Vec::new();
         render::page_switcher(ui, &self.frame, &mut out);
+        render::added_actions(ui, &self.frame, &mut out);
         for c in out {
             match c {
                 Command::SelectTab(id) => self.go(&id),

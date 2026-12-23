@@ -52,6 +52,7 @@ pub(crate) fn tab() -> Value {
             ui::rule("queued", "Queued", "info", "is:queued"),
         ],
         "actions": {
+            "submit": ui::declared_action("Build", "n", "none", false),
             "cancel": ui::declared_action("Cancel", "c", "many", false),
             "rerun": ui::declared_action("Run again", "R", "many", true),
             "fetch": ui::declared_action("Fetch files", "f", "one", false),
@@ -137,6 +138,13 @@ pub(crate) fn action(
     args: &Value,
 ) -> Result<Value, Error> {
     match action {
+        "submit" => {
+            let mut given = pick(args, &["command", "cwd", "task"]);
+            if let Some(given) = given.as_object_mut() {
+                given.retain(|_, v| v != "");
+            }
+            host.primitive("build.submit", given)
+        }
         "cancel" => {
             let reason = given(args, "reason");
             rows.iter()
