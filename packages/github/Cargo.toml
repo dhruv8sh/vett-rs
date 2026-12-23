@@ -16,6 +16,7 @@ vett-ui.workspace = true
 vett-sdk = { workspace = true, features = ["egui", "ratatui"] }
 
 [dev-dependencies]
+tempfile.workspace = true
 vett-pkg-testkit.workspace = true
 
 [lints]

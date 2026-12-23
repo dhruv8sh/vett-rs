@@ -5917,6 +5917,7 @@ name = "vett-pkg-github"
 version = "0.4.1"
 dependencies = [
  "serde_json",
+ "tempfile",
  "vett-pkg-testkit",
  "vett-sdk",
  "vett-ui",

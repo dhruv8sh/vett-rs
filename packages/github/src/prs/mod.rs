@@ -3,11 +3,25 @@
 mod model;
 mod views;
 
+use std::sync::Arc;
+
 use serde_json::{Map, Value};
 use vett_sdk::protocol::{Declaration, Error, ViewContext};
 use vett_sdk::{Host, Package};
 
-pub struct Prs;
+use crate::train::{self, Store};
+
+#[derive(Default)]
+pub struct Prs {
+    /// Where `train` puts pull requests.
+    train: Arc<Store>,
+}
+
+impl Prs {
+    pub(crate) fn new(train: Arc<Store>) -> Self {
+        Self { train }
+    }
+}
 
 impl Package for Prs {
     fn declare(&self, _config: Value) -> Result<Declaration, Error> {
@@ -32,8 +46,11 @@ impl Package for Prs {
         action: &str,
         rows: Vec<Value>,
         args: Value,
-        _dry_run: bool,
+        dry_run: bool,
     ) -> Result<Value, Error> {
+        if action == "train" {
+            return train::add(host, &self.train, &rows, dry_run);
+        }
         model::action(host, action, &rows, &args)
     }
 

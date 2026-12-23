@@ -94,6 +94,7 @@ pub(crate) fn tab() -> Value {
             "comment": declared_action("Post comment", "c", "one", false),
             "review": declared_action("Start review", "s", "many", true),
             "merge": declared_action("Merge", "M", "one", false),
+            "train": declared_action("Add to the merge train", "T", "many", false),
             "draft": declared_action("Switch draft / ready", "d", "many", false),
             "milestone": declared_action("Set milestone", "m", "many", false),
             "labels": declared_action("Change labels", "L", "many", false),
