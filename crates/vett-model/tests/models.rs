@@ -580,3 +580,39 @@ async fn a_second_package_cannot_take_a_tab_id() {
     assert_eq!(d.package.as_deref(), Some("second"));
     assert!(d.message.contains("already provided"), "{}", d.message);
 }
+
+#[tokio::test]
+async fn rows_outlive_a_reload_until_the_source_runs_again() {
+    let w = world(None);
+    w.models.refresh(&tab()).await.unwrap();
+    let before = w.models.snapshot(&tab()).unwrap();
+    assert_ne!(before.rows, []);
+
+    let same = world(None).models.with_rows_of(&w.models);
+    assert_eq!(same.snapshot(&tab()).unwrap(), before);
+    // The next refresh is a change to what clients have.
+    let delta = same.refresh(&tab()).await.unwrap();
+    assert_eq!((delta.base_rev, delta.rev), (before.rev, before.rev + 1));
+
+    // Declared by another package, or with other columns, it is another tab.
+    let demo = demo(&w.store);
+    for (package, spec) in [
+        ("other", decls(&demo)[1].spec.clone()),
+        ("p", json!({ "title": "Items" })),
+    ] {
+        let package = match package {
+            "p" => w.models.tab(&tab()).unwrap().package.clone(),
+            other => other.to_owned(),
+        };
+        let decl = TabDecl {
+            name: "items".into(),
+            package,
+            spec,
+            code: Arc::new(Sneaky(demo.clone())),
+        };
+        let now = "2026-03-01T00:00:00Z".parse().unwrap();
+        let next = Models::load(vec![decl], None, demo.journal.clone(), now);
+        let next = next.with_rows_of(&w.models);
+        assert_eq!(next.snapshot(&tab()).unwrap().rev, 0);
+    }
+}

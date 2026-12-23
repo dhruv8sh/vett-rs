@@ -169,7 +169,7 @@ impl PackageRuntime {
         let (events, _) = broadcast::channel(256);
         let journal = Arc::new(Journal::new(JOURNAL_CAP));
         let plugins = vett_plugin::PluginHost::new(env!("CARGO_PKG_VERSION"));
-        let first = Self::build(state, host.as_ref(), &journal, &plugins, 1).await;
+        let first = Self::build(state, host.as_ref(), &journal, &plugins, None).await;
         let s = Arc::new(PackageRuntime {
             state: state.downgrade(),
             journal,
@@ -197,7 +197,7 @@ impl PackageRuntime {
         host: &dyn PackageHost,
         journal: &Arc<Journal>,
         plugins: &vett_plugin::PluginHost,
-        generation: u64,
+        old: Option<&Loaded>,
     ) -> Loaded {
         let base = crate::prims::registry().expect("daemon primitives are sound (tested)");
         let methods = Self::start_plugins(plugins, host.plugins().await).await;
@@ -220,16 +220,19 @@ impl PackageRuntime {
                 journal: journal.clone(),
             })
             .await;
-        let models = Models::load(
+        let mut models = Models::load(
             packages.tabs(),
             packages.tab_order().as_deref(),
             journal.clone(),
             state.clock.now(),
         );
+        if let Some(old) = old {
+            models = models.with_rows_of(&old.models);
+        }
         Loaded {
             packages,
             models: Arc::new(models),
-            generation,
+            generation: old.map_or(1, |old| old.generation + 1),
         }
     }
 
@@ -276,15 +279,16 @@ impl PackageRuntime {
         let Some(state) = self.state.upgrade() else {
             return;
         };
-        let generation = self.loaded().generation + 1;
+        let old = self.loaded();
         let next = Self::build(
             &state,
             self.host.as_ref(),
             &self.journal,
             &self.plugins,
-            generation,
+            Some(&old),
         )
         .await;
+        let generation = next.generation;
         *self
             .loaded
             .write()

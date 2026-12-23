@@ -339,6 +339,22 @@ async fn reload_picks_up_new_packages() {
     assert_ne!(rt.loaded().models.catalogue().tabs, []);
 }
 
+#[tokio::test]
+async fn a_reload_keeps_the_rows_on_screen() {
+    let h = harness();
+    h.host.installed.store(true, Ordering::SeqCst);
+    let rt = h.start().await;
+    let models = rt.loaded().models.clone();
+    let id = models.catalogue().tabs[0].id.clone();
+    models.refresh(&id).await.unwrap();
+    let before = models.snapshot(&id).unwrap();
+    assert!(before.rev > 0);
+    rt.reload().await;
+    let after = rt.loaded().models.snapshot(&id).unwrap();
+    assert!(after.rev >= before.rev, "{after:?}");
+    assert_eq!(after.rows, before.rows);
+}
+
 async fn line(r: &mut (impl tokio::io::AsyncBufRead + Unpin)) -> ServerMsg {
     let mut s = String::new();
     tokio::time::timeout(Duration::from_secs(5), r.read_line(&mut s))

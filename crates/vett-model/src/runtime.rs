@@ -208,6 +208,22 @@ impl Models {
         }
     }
 
+    /// Starts from the rows `old` had, for every tab declared as it was: until its source
+    /// has run again, what is on people's screens can still be acted on.
+    #[must_use]
+    pub fn with_rows_of(self, old: &Models) -> Models {
+        for (id, slot) in &self.slots {
+            let Some(was) = old.slots.get(id) else {
+                continue;
+            };
+            let columns = &slot.tab.columns;
+            if was.tab.package == slot.tab.package && was.tab.columns == *columns {
+                write(&slot.snap).clone_from(&read(&was.snap));
+            }
+        }
+        self
+    }
+
     /// Changes how long confirmation tokens last (tests).
     #[must_use]
     pub fn with_confirm_ttl(mut self, ttl: Duration) -> Models {
