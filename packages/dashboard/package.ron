@@ -24,5 +24,11 @@
         (id: "projects:next_panel"),
         (id: "projects:prev_panel"),
         (id: "projects:task"),
+        (id: "costs:inspect"),
+        (id: "costs:close"),
+        (id: "costs:prev"),
+        (id: "costs:next"),
+        (id: "costs:period"),
+        (id: "costs:cap"),
     ],
 )

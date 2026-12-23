@@ -5974,6 +5974,7 @@ dependencies = [
  "vett-pkg-settings",
  "vett-pkg-tasks",
  "vett-protocol",
+ "vett-query",
  "vett-sdk",
  "vett-tui",
  "vett-view",

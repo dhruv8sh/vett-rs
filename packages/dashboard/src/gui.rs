@@ -10,6 +10,8 @@ pub(crate) const CARDS: u16 = 112;
 pub(crate) const COST: u16 = 150;
 
 const GAP: f32 = 10.0;
+/// The points a date under a bar takes, with some air.
+const DATE: f32 = 38.0;
 
 pub(crate) fn cards(ui: &mut Ui, cards: &[Card]) {
     ui.spacing_mut().item_spacing.x = GAP;
@@ -43,6 +45,13 @@ pub(crate) fn cost(ui: &mut Ui, days: &[Day]) {
     let top = days.iter().map(|d| d.cost).fold(0.0, f64::max);
     #[allow(clippy::cast_precision_loss, reason = "a few days")]
     let each = area.width() / days.len().max(1) as f32;
+    // Dates that would run into each other are left out, the last day's never.
+    #[allow(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a few days"
+    )]
+    let every = (DATE / each.max(1.0)).ceil().max(1.0) as usize;
     let floor = area.max.y - label;
     let room = (area.height() - 2.0 * label).max(1.0);
     let mut left = area.min.x;
@@ -67,13 +76,15 @@ pub(crate) fn cost(ui: &mut Ui, days: &[Day]) {
         );
         let painter = ui.painter();
         painter.rect_filled(bar, 4.0, if hovered { DARK.accent } else { DARK.green });
-        painter.text(
-            pos2(x, area.max.y),
-            Align2::CENTER_BOTTOM,
-            &day.date,
-            small.clone(),
-            DARK.text3,
-        );
+        if (days.len() - 1 - i).is_multiple_of(every) {
+            painter.text(
+                pos2(x, area.max.y),
+                Align2::CENTER_BOTTOM,
+                &day.date,
+                small.clone(),
+                DARK.text3,
+            );
+        }
         if hovered || (top > 0.0 && day.cost >= top) {
             let at = pos2(x, bar.min.y - 3.0);
             painter.text(

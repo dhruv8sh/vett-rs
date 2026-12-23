@@ -61,6 +61,11 @@ pub struct Screen {
     pub loading: bool,
     /// Why the last refresh failed.
     pub error: Option<ModelError>,
+    /// The query, which the rows shown pass. Empty until a test sets it, `initial_query` or
+    /// not.
+    pub query: String,
+    /// The focused projects: rows of others are hidden, those without a project are not.
+    pub focus: Vec<String>,
     /// The terminal's columns and lines.
     pub size: (u16, u16),
 }
@@ -111,6 +116,8 @@ impl Screen {
             forms: BTreeMap::new(),
             loading: false,
             error: None,
+            query: String::new(),
+            focus: Vec::new(),
             size: (WIDTH, HEIGHT),
         }
     }
@@ -129,10 +136,23 @@ impl Screen {
             .collect()
     }
 
+    /// The rows passing the query and the focus, as the frontend's instance filters them.
+    fn shown(&self) -> Vec<&Row> {
+        let plan = vett_query::compile(&self.tab.schema, &self.query, jiff::Timestamp::now());
+        let order = plan.apply(&self.rows).into_iter().map(|i| &self.rows[i]);
+        let focused = |row: &&Row| match row.cells.get("project") {
+            Some(vett_protocol::Value::String(p)) if !self.focus.is_empty() => {
+                self.focus.iter().any(|f| f.eq_ignore_ascii_case(p))
+            }
+            _ => true,
+        };
+        order.filter(focused).collect()
+    }
+
     /// Puts the cursor on the row with `id`.
     pub fn focus(&mut self, id: &str) {
         self.cursor = self
-            .rows
+            .shown()
             .iter()
             .position(|r| r.id.0 == id)
             .unwrap_or_else(|| panic!("no row `{id}`"));
@@ -143,24 +163,25 @@ impl Screen {
     }
 
     fn view_model<'a>(&'a self, id: &'a TabId) -> ViewModel<'a> {
-        let cursor = (!self.rows.is_empty()).then(|| self.cursor.min(self.rows.len() - 1));
+        let rows = self.shown();
+        let cursor = (!rows.is_empty()).then(|| self.cursor.min(rows.len() - 1));
         ViewModel {
             tab: id,
             title: &self.tab.spec.title,
             columns: &self.tab.columns,
-            rows: self.rows.iter().collect(),
+            focused: cursor.map(|c| rows[c]),
+            shown: rows.len(),
+            rows,
             window: None,
             total: self.rows.len() as u64,
-            shown: self.rows.len(),
             rule_counts: &self.counts,
             error: self.error.as_ref(),
             extras: &self.extras,
-            query: "",
+            query: &self.query,
             query_problems: &[],
-            focus: &[],
+            focus: &self.focus,
             cursor,
             selected: &self.selected,
-            focused: cursor.map(|c| &self.rows[c]),
             loading: self.loading,
         }
     }
@@ -229,7 +250,7 @@ impl Screen {
     pub fn action_rows(&self) -> Vec<String> {
         if self.selected.is_empty() {
             return self
-                .rows
+                .shown()
                 .get(self.cursor)
                 .map(|r| r.id.0.clone())
                 .into_iter()
