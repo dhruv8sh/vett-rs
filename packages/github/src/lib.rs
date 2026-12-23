@@ -38,7 +38,7 @@ pub fn package() -> Parts {
             &["new_milestone", "new_issue", "draft_issue"],
             Milestones,
         )
-        .with(&["stacks"], &[], Stacks)
+        .with(&["stacks"], &[], Stacks::default())
         .with(&["train"], &[], Train)
         .with(&["issues"], &[], Issues)
         .with(&["board"], &[], Board)

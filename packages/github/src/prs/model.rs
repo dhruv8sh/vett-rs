@@ -203,11 +203,11 @@ fn tags(list: &Value) -> Value {
     }
 }
 
-fn id_of(pr: &Value) -> String {
+pub(crate) fn id_of(pr: &Value) -> String {
     format!("{}#{}", string(&pr["repo"]), pr["number"])
 }
 
-fn row(pr: &Value, names: &HashMap<String, Value>, mine: bool) -> Value {
+pub(crate) fn row(pr: &Value, names: &HashMap<String, Value>, mine: bool) -> Value {
     let counts = &pr["ci_status"];
     let ci = counts["state"].as_str().unwrap_or("none");
     let conflict = pr["mergeable"] == "conflicting";
@@ -248,7 +248,7 @@ fn row(pr: &Value, names: &HashMap<String, Value>, mine: bool) -> Value {
     }))
 }
 
-fn items(list: &Value) -> &[Value] {
+pub(crate) fn items(list: &Value) -> &[Value] {
     list["items"].as_array().map_or(&[], Vec::as_slice)
 }
 
