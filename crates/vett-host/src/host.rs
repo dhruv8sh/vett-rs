@@ -21,6 +21,7 @@ use crate::files::{self, PackageEntry, RootConfig, TabEntry};
 use crate::install::{self, Inspected};
 use crate::layout::{Offered, arrange};
 use crate::process::{Conn, Inbound, lock};
+use crate::reference;
 use crate::supervisor::{Spec, Supervisor, Timings};
 use crate::trust::TrustStore;
 
@@ -797,8 +798,9 @@ impl Inner {
     fn page(&self, id: &str) -> Result<(Arc<Loaded>, String), Error> {
         let none = || Error::new("not_found", format!("no package has a tab `{id}`"));
         let (package, page) = id.split_once(':').ok_or_else(none)?;
-        self.all()
-            .into_iter()
+        let all = self.all();
+        let package = reference::current(package, |name| all.iter().any(|p| p.name == name));
+        all.into_iter()
             .find(|p| p.name == package && p.has(page))
             .map(|p| (p, page.to_owned()))
             .ok_or_else(none)
@@ -818,9 +820,10 @@ impl Inner {
     }
 
     fn named(&self, name: &str) -> Result<Arc<Loaded>, Error> {
-        self.all()
-            .into_iter()
-            .find(|p| p.name == name)
+        let all = self.all();
+        let now = reference::current(name, |name| all.iter().any(|p| p.name == name));
+        all.into_iter()
+            .find(|p| p.name == now)
             .ok_or_else(|| Error::new("not_found", format!("no package `{name}`")))
     }
 
@@ -935,6 +938,7 @@ impl Inner {
                 needs(Caps::UI)?;
                 let tab = Self::page_of(caller, &tab);
                 let (owner, page) = self.page(&tab)?;
+                let tab = format!("{}:{page}", owner.name);
                 if let Some(command) = &command
                     && !owner.declaration().is_some_and(|d| {
                         d.commands

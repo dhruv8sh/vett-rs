@@ -180,10 +180,12 @@ pub enum Kind {
 /// One action of a package.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Action {
-    pub context: String,
+    /// The page it is on; empty when only `package.ron` is known.
+    pub page: String,
     pub name: String,
-    /// The tabs it exists on, the package's first one first.
-    pub tabs: Vec<String>,
+    /// What it applies to: `row`, `page`, or a name the package made up. Earlier
+    /// references name it by this.
+    pub context: String,
     pub kind: Kind,
     /// Default keys.
     pub keys: Vec<String>,
@@ -196,15 +198,22 @@ pub struct Action {
 }
 
 impl Action {
+    /// `page:name`, its name in the package.
     fn id(&self) -> String {
-        format!("{}:{}", self.context, self.name)
+        format!("{}:{}", self.page, self.name)
+    }
+
+    /// Whether `package.ron` means it by `id`: `page:name`, or the earlier `context:name`.
+    fn is(&self, id: &str) -> bool {
+        id.split_once(':')
+            .is_some_and(|(at, name)| name == self.name && (at == self.page || at == self.context))
     }
 }
 
 #[derive(Debug, Clone, Default)]
 struct PackageActions {
     actions: Vec<Action>,
-    /// `context:name` of what `package.ron` lists: what others may use.
+    /// `page:name` of what `package.ron` lists: what others may use.
     exported: BTreeSet<String>,
     tabs: Vec<String>,
 }
@@ -261,23 +270,25 @@ fn bad(message: impl Into<String>) -> Error {
 /// `page:prs:*`, or the earlier `*:row`, `prs:row` and `prs:*`.
 fn accepts(pattern: &str, package: &str, page: &str, context: &str) -> bool {
     let is = |wanted: &str, what: &str| wanted == "*" || wanted == what;
+    let of = |wanted: &str| {
+        is(wanted, package) || reference::formerly(package, page).is_some_and(|p| p == wanted)
+    };
     if let Some(Place::Page {
         package: p,
         page: g,
     }) = reference::place(pattern)
     {
-        return is(p, package) && is(g, page);
+        return of(p) && is(g, page);
     }
     let (p, c) = pattern.split_once(':').unwrap_or((pattern, "*"));
-    is(p, package) && is(c, context)
+    of(p) && is(c, context)
 }
 
-/// An action a reference names, and the page it names it on, if it does.
+/// An action a reference names.
 struct Found<'a> {
     package: &'a str,
     of: &'a PackageActions,
     action: &'a Action,
-    page: Option<&'a str>,
 }
 
 impl Catalog {
@@ -293,43 +304,27 @@ impl Catalog {
         let mut problems = Vec::new();
         let mut actions: Vec<Action> = Vec::new();
         let tabs: Vec<String> = declaration.tabs.keys().cloned().collect();
-        let mut add = |new: Action, problems: &mut Vec<String>| match actions
-            .iter_mut()
-            .find(|a| a.context == new.context && a.name == new.name)
-        {
-            Some(a) if a.tabs.contains(&new.tabs[0]) => {}
-            Some(a) => {
-                if a.params != new.params || a.on_item != new.on_item {
-                    problems.push(format!(
-                        "`{package}`: `{}` differs between its tabs",
-                        a.id()
-                    ));
-                }
-                a.tabs.extend(new.tabs);
-                for k in new.keys {
-                    if !a.keys.contains(&k) {
-                        a.keys.push(k);
-                    }
-                }
+        let mut add = |new: Action| {
+            if !actions
+                .iter()
+                .any(|a| a.page == new.page && a.name == new.name)
+            {
+                actions.push(new);
             }
-            None => actions.push(new),
         };
         for c in &declaration.commands {
-            add(
-                Action {
-                    context: c.context().to_owned(),
-                    name: c.name.clone(),
-                    tabs: vec![c.tab.clone()],
-                    kind: Kind::Command,
-                    keys: c.keys.iter().map(|k| key_name(k)).collect(),
-                    short: c.short.clone(),
-                    help: c.help.clone(),
-                    on_item: c.on_item,
-                    params: c.params.clone(),
-                    accepts: c.accepts.clone(),
-                },
-                &mut problems,
-            );
+            add(Action {
+                page: c.tab.clone(),
+                name: c.name.clone(),
+                context: c.context().to_owned(),
+                kind: Kind::Command,
+                keys: c.keys.iter().map(|k| key_name(k)).collect(),
+                short: c.short.clone(),
+                help: c.help.clone(),
+                on_item: c.on_item,
+                params: c.params.clone(),
+                accepts: c.accepts.clone(),
+            });
         }
         // A tab's model actions no command stands for: bindable, without a default key.
         for (tab, spec) in &declaration.tabs {
@@ -353,37 +348,39 @@ impl Catalog {
                 let context = of_tab(on_item)
                     .unwrap_or_else(|| if on_item { "row" } else { "page" }.to_owned());
                 let label = action["label"].as_str().unwrap_or(name).to_owned();
-                add(
-                    Action {
-                        context,
-                        name: name.clone(),
-                        tabs: vec![tab.clone()],
-                        kind: Kind::Model,
-                        keys: Vec::new(),
-                        short: name.clone(),
-                        help: label,
-                        on_item,
-                        params: Vec::new(),
-                        accepts: Vec::new(),
-                    },
-                    &mut problems,
-                );
+                add(Action {
+                    page: tab.clone(),
+                    name: name.clone(),
+                    context,
+                    kind: Kind::Model,
+                    keys: Vec::new(),
+                    short: name.clone(),
+                    help: label,
+                    on_item,
+                    params: Vec::new(),
+                    accepts: Vec::new(),
+                });
             }
         }
-        let exported: BTreeSet<String> = listed.iter().map(|e| e.id.clone()).collect();
+        let mut exported: BTreeSet<String> = BTreeSet::new();
         for entry in listed {
-            match actions.iter().find(|a| a.id() == entry.id) {
-                None => problems.push(format!(
-                    "`{package}`: package.ron lists `{}`, which the binary does not declare",
-                    entry.id
-                )),
-                Some(a) if a.params != entry.params || a.accepts != entry.accepts => problems.push(
-                    format!(
+            let mut found = false;
+            // An earlier id may name an action of several pages.
+            for a in actions.iter().filter(|a| a.is(&entry.id)) {
+                found = true;
+                exported.insert(a.id());
+                if a.params != entry.params || a.accepts != entry.accepts {
+                    problems.push(format!(
                         "`{package}`: `{}` has other params or accepts in package.ron than in the binary",
                         entry.id
-                    ),
-                ),
-                Some(_) => {}
+                    ));
+                }
+            }
+            if !found {
+                problems.push(format!(
+                    "`{package}`: package.ron lists `{}`, which the binary does not declare",
+                    entry.id
+                ));
             }
         }
         if !listed.is_empty() {
@@ -413,11 +410,11 @@ impl Catalog {
         let actions = listed
             .iter()
             .filter_map(|e| {
-                let (context, name) = e.id.split_once(':')?;
+                let (at, name) = e.id.split_once(':')?;
                 Some(Action {
-                    context: context.to_owned(),
+                    page: String::new(),
                     name: name.to_owned(),
-                    tabs: Vec::new(),
+                    context: at.to_owned(),
                     kind: Kind::Command,
                     keys: Vec::new(),
                     short: String::new(),
@@ -452,23 +449,42 @@ impl Catalog {
             .collect()
     }
 
-    fn find<'a>(&'a self, r: &'a str) -> Result<Found<'a>, String> {
+    /// The package called `name`, now or before it became part of another one. With the
+    /// pages it had, when it did.
+    fn package<'a>(
+        &'a self,
+        name: &'a str,
+    ) -> Option<(&'a str, &'a PackageActions, Option<&'static [&'static str]>)> {
+        if let Some(p) = self.packages.get(name) {
+            return Some((name, p, None));
+        }
+        let (now, pages) = reference::moved(name)?;
+        Some((now, self.packages.get(now)?, Some(pages)))
+    }
+
+    /// The action `r` names. An earlier spelling may fit several pages: the one it is
+    /// pressed `on` (`package`, `page`) goes first.
+    fn find<'a>(&'a self, r: &'a str, on: Option<(&str, &str)>) -> Result<Found<'a>, String> {
         let Target::Action { package, at, name } = reference::target(r)? else {
             return Err(format!("`{r}` is not a package's action"));
         };
-        let of = self
-            .packages
-            .get(package)
+        let (package, of, had) = self
+            .package(package)
             .ok_or_else(|| format!("`{r}`: no package `{package}`"))?;
         let named = |a: &&Action| {
+            // Without the running package its pages are not known.
+            let offline = a.page.is_empty();
             a.name == name
+                && (offline || had.is_none_or(|pages| pages.contains(&a.page.as_str())))
                 && match at {
-                    At::Context(c) => a.context == c,
-                    // Without the running package its pages are not known.
-                    At::Page(p) => of.tabs.is_empty() || a.tabs.iter().any(|t| t == p),
+                    At::Context(c) => offline || a.context == c,
+                    At::Page(p) => offline || a.page == p,
                 }
         };
-        let action = of.actions.iter().find(named).ok_or_else(|| match at {
+        let here = |a: &&Action| on == Some((package, a.page.as_str()));
+        let mut all = of.actions.iter().filter(named);
+        let first = all.clone().find(here).or_else(|| all.next());
+        let action = first.ok_or_else(|| match at {
             At::Context(c) => format!("`{r}`: `{package}` has no action `{c}:{name}`"),
             At::Page(p) => format!("`{r}`: page `{p}` of `{package}` has no action `{name}`"),
         })?;
@@ -476,20 +492,13 @@ impl Catalog {
             package,
             of,
             action,
-            page: match at {
-                At::Page(p) => Some(p),
-                At::Context(_) => None,
-            },
         })
     }
 
-    /// Whether `b` runs `action` of `tab`.
-    fn runs(&self, b: &Bound, package: &str, action: &Action, tab: &str) -> bool {
-        self.find(&b.action).is_ok_and(|f| {
-            f.package == package
-                && (&f.action.context, &f.action.name) == (&action.context, &action.name)
-                && f.page.is_none_or(|p| p == tab)
-        })
+    /// Whether `b` runs `action`, pressed on its page.
+    fn runs(&self, b: &Bound, package: &str, action: &Action) -> bool {
+        self.find(&b.action, Some((package, &action.page)))
+            .is_ok_and(|f| f.package == package && f.action.id() == action.id())
     }
 
     /// What `file` writes as in an earlier vett, in today's spelling where that is known (a
@@ -498,13 +507,19 @@ impl Catalog {
         let mut now: BTreeMap<&str, String> = BTreeMap::new();
         let mut ignored: Vec<&str> = Vec::new();
         for (group, entries) in &file.groups {
-            if let Some(Place::Context { package, context }) = reference::place(group) {
-                now.insert(group, self.places(package, context).join("` and `"));
+            match reference::place(group) {
+                Some(Place::Context { package, context }) => {
+                    now.insert(group, self.places(package, context).join("` and `"));
+                }
+                Some(place) if self.is_moved(place.package()) => {
+                    now.insert(group, self.renamed(group));
+                }
+                _ => {}
             }
             for (key, b) in entries {
                 if group == "global" && is_earlier_scaffold(key, b) {
                     ignored.push(key);
-                } else if reference::is_old(&b.action) {
+                } else if reference::is_old(&b.action) || self.names_moved(&b.action) {
                     now.insert(&b.action, self.renamed(&b.action));
                 }
             }
@@ -533,17 +548,34 @@ impl Catalog {
         out
     }
 
+    /// Whether `package` is only the earlier name of one there is.
+    fn is_moved(&self, package: Option<&str>) -> bool {
+        package
+            .and_then(|p| self.package(p))
+            .is_some_and(|(.., had)| had.is_some())
+    }
+
+    fn names_moved(&self, r: &str) -> bool {
+        match reference::target(r) {
+            Ok(Target::Action { package, .. } | Target::Page { package, .. }) => {
+                self.is_moved(Some(package))
+            }
+            _ => false,
+        }
+    }
+
     /// Today's groups for `package:context`.
     fn places(&self, package: &str, context: &str) -> Vec<String> {
-        let Some(p) = self.packages.get(package) else {
+        let Some((package, p, had)) = self.package(package) else {
             return Vec::new();
         };
         p.tabs
             .iter()
+            .filter(|tab| had.is_none_or(|pages| pages.contains(&tab.as_str())))
             .filter(|tab| {
                 p.actions
                     .iter()
-                    .any(|a| a.context == context && a.tabs.contains(tab))
+                    .any(|a| a.context == context && a.page == **tab)
             })
             .map(|tab| match context {
                 DETAIL => format!("pane:{package}:{tab}:{DETAIL}"),
@@ -552,17 +584,30 @@ impl Catalog {
             .collect()
     }
 
-    /// Today's name for the action `r`.
+    /// Today's name for the action, page or pane `r`.
     fn renamed(&self, r: &str) -> String {
         if let Ok(Target::Own(own)) = reference::target(r) {
             return reference::name(own);
         }
-        self.find(r)
+        match reference::place(r) {
+            Some(Place::Page { package, page }) => {
+                let now = self.package(package).map_or(package, |p| p.0);
+                return format!("page:{now}:{page}");
+            }
+            Some(Place::Pane {
+                package,
+                page,
+                pane,
+            }) => {
+                let now = self.package(package).map_or(package, |p| p.0);
+                return format!("pane:{now}:{page}:{pane}");
+            }
+            _ => {}
+        }
+        self.find(r, None)
             .ok()
-            .and_then(|f| {
-                let page = f.action.tabs.first()?;
-                Some(format!("action:{}:{page}:{}", f.package, f.action.name))
-            })
+            .filter(|f| !f.action.page.is_empty())
+            .map(|f| format!("action:{}:{}", f.package, f.action.id()))
             .unwrap_or_default()
     }
 
@@ -574,10 +619,13 @@ impl Catalog {
         let Some(package) = place.package() else {
             return true;
         };
-        let Some(p) = self.packages.get(package) else {
+        let Some((_, p, had)) = self.package(package) else {
             return false;
         };
-        let has = |page: &str| p.tabs.is_empty() || p.tabs.iter().any(|t| t == page);
+        let has = |page: &str| {
+            had.is_none_or(|pages| pages.contains(&page))
+                && (p.tabs.is_empty() || p.tabs.iter().any(|t| t == page))
+        };
         match place {
             Place::Global => true,
             Place::Page { page, .. } => has(page),
@@ -600,7 +648,7 @@ impl Catalog {
                 .values()
                 .try_for_each(|q| placeholders(q).map(drop));
         }
-        let action = self.find(&b.action)?.action;
+        let action = self.find(&b.action, None)?.action;
         for (name, value) in &b.params {
             let param = action
                 .params
@@ -631,7 +679,6 @@ impl Catalog {
             outdated: self.outdated(file),
             ..Resolved::default()
         };
-        let empty = Entries::new();
         let global: Entries = file
             .groups
             .get("global")
@@ -698,33 +745,54 @@ impl Catalog {
         for (package, p) in &self.packages {
             for tab in &p.tabs {
                 let mut list: Vec<BindingDto> = Vec::new();
-                let of_tab = |on_item: bool, other: &'static str| {
+                let on = Some((package.as_str(), tab.as_str()));
+                let context_of = |on_item: bool, other: &'static str| {
                     p.actions
                         .iter()
-                        .find(|a| a.on_item == on_item && a.tabs.contains(tab))
+                        .find(|a| a.on_item == on_item && a.page == *tab)
                         .map_or(other, |a| a.context.as_str())
                 };
-                let detail_group = format!("pane:{package}:{tab}:{DETAIL}");
-                for (key, b) in usable.get(detail_group.as_str()).into_iter().flatten() {
+                // The page's package under its name, and the one it had before.
+                let earlier = reference::formerly(package, tab)
+                    .filter(|name| !self.packages.contains_key(*name));
+                let names: Vec<&str> = std::iter::once(package.as_str()).chain(earlier).collect();
+                // What the groups say, checked or as written; the first to bind a key wins.
+                let checked = |group: &dyn Fn(&str) -> String| {
+                    let mut out: Vec<(&String, &Bound)> = Vec::new();
+                    for name in &names {
+                        let group = group(name);
+                        for (key, b) in usable.get(group.as_str()).into_iter().flatten() {
+                            if !out.iter().any(|(k, _)| k == key) {
+                                out.push((key, b));
+                            }
+                        }
+                    }
+                    out
+                };
+                let written = |group: &dyn Fn(&str) -> String| -> Vec<&(String, Bound)> {
+                    let of = |name: &&str| file.groups.get(&group(name)).into_iter().flatten();
+                    names.iter().flat_map(of).collect()
+                };
+                for (key, b) in checked(&|name| format!("pane:{name}:{tab}:{DETAIL}")) {
                     list.extend(self.binding(key, b, DETAIL, false));
                 }
                 // The page's own group comes before every context of the page.
-                let page_group = format!("page:{package}:{tab}");
-                let on_page = file.groups.get(&page_group).unwrap_or(&empty);
+                let page_group = |name: &str| format!("page:{name}:{tab}");
+                let on_page = written(&page_group);
                 let taken = |key: &str| on_page.iter().any(|(k, _)| k == key);
-                for (key, b) in usable.get(page_group.as_str()).into_iter().flatten() {
-                    let on_item = self.needs_row(b);
+                for (key, b) in checked(&page_group) {
+                    let on_item = self.needs_row(b, on);
                     let context = if on_item {
-                        of_tab(true, "row")
+                        context_of(true, "row")
                     } else {
-                        of_tab(false, "page")
+                        context_of(false, "page")
                     };
                     list.extend(self.binding(key, b, context, on_item));
                 }
                 let mut contexts: BTreeSet<&str> = p
                     .actions
                     .iter()
-                    .filter(|a| a.tabs.contains(tab))
+                    .filter(|a| a.page == *tab)
                     .map(|a| a.context.as_str())
                     .collect();
                 // Groups for contexts no tab of the package has of its own apply to all.
@@ -735,7 +803,7 @@ impl Catalog {
                             Some(Place::Context {
                                 package: of,
                                 context,
-                            }) if of == package
+                            }) if names.contains(&of)
                                 && !p.actions.iter().any(|a| a.context == context) =>
                             {
                                 Some(context)
@@ -744,14 +812,14 @@ impl Catalog {
                         }),
                 );
                 for context in contexts {
-                    let group = format!("{package}:{context}");
-                    let written = file.groups.get(&group).unwrap_or(&empty);
+                    let group = |name: &str| format!("{name}:{context}");
+                    let in_group = written(&group);
                     let row = context == "row"
                         || p.actions
                             .iter()
-                            .any(|a| a.context == context && a.on_item && a.tabs.contains(tab));
+                            .any(|a| a.context == context && a.on_item && a.page == *tab);
                     let taken = |key: &str| context != DETAIL && taken(key);
-                    for (key, b) in usable.get(group.as_str()).into_iter().flatten() {
+                    for (key, b) in checked(&group) {
                         if !taken(key) {
                             list.extend(self.binding(key, b, context, row));
                         }
@@ -759,19 +827,19 @@ impl Catalog {
                     for a in p
                         .actions
                         .iter()
-                        .filter(|a| a.context == context && a.tabs.contains(tab))
+                        .filter(|a| a.context == context && a.page == *tab)
                     {
                         // The file says where this action is: its default keys are gone.
-                        if written
+                        if in_group
                             .iter()
-                            .chain(on_page)
-                            .any(|(_, b)| self.runs(b, package, a, tab))
+                            .chain(&on_page)
+                            .any(|(_, b)| self.runs(b, package, a))
                         {
                             continue;
                         }
-                        let b = Bound::of(format!("{package}:{}", a.id()));
+                        let b = Bound::of(format!("action:{package}:{}", a.id()));
                         for key in &a.keys {
-                            if !taken(key) && !written.iter().any(|(k, _)| k == key) {
+                            if !taken(key) && !in_group.iter().any(|(k, _)| k == key) {
                                 list.extend(self.binding(key, &b, context, row));
                             }
                         }
@@ -787,8 +855,8 @@ impl Catalog {
     }
 
     /// Whether `b` is about the highlighted row.
-    fn needs_row(&self, b: &Bound) -> bool {
-        match self.find(&b.action) {
+    fn needs_row(&self, b: &Bound, on: Option<(&str, &str)>) -> bool {
+        match self.find(&b.action, on) {
             Ok(f) => f.action.on_item,
             Err(_) => b.params.values().any(|v| {
                 placeholders(v).is_ok_and(|names| names.iter().any(|n| n.starts_with("row.")))
@@ -810,7 +878,7 @@ impl Catalog {
                 item: row,
             });
         }
-        let a = self.find(&b.action).ok()?.action;
+        let a = self.find(&b.action, None).ok()?.action;
         Some(BindingDto {
             key: key.to_owned(),
             context: context.to_owned(),
@@ -824,13 +892,10 @@ impl Catalog {
     }
 
     /// `package:page` as its two halves, if there is such a page.
-    fn page<'a>(&self, id: &'a str) -> Option<(&'a str, &'a str)> {
+    fn page<'a>(&'a self, id: &'a str) -> Option<(&'a str, &'a str)> {
         let (package, page) = id.split_once(':')?;
-        let has = |p: &PackageActions| p.tabs.iter().any(|t| t == page);
-        self.packages
-            .get(package)
-            .is_some_and(has)
-            .then_some((package, page))
+        let (package, p, _) = self.package(package)?;
+        p.tabs.iter().any(|t| t == page).then_some((package, page))
     }
 
     /// Runs `action`, pressed in `context` of `view`'s tab, with the binding's `params`.
@@ -847,6 +912,7 @@ impl Catalog {
                 .map(|q| expand(q, view).map(|q| text_of(&q)))
                 .transpose()
                 .map_err(|e| bad(format!("`{action}`: {e}")))?;
+            let package = self.package(package).map_or(package, |p| p.0);
             return Ok(Step::Go {
                 page: format!("{package}:{page}"),
                 query,
@@ -856,8 +922,9 @@ impl Catalog {
             package,
             of: p,
             action: a,
-            page,
-        } = self.find(action).map_err(|e| Error::new("not_found", e))?;
+        } = self
+            .find(action, self.page(&view.tab))
+            .map_err(|e| Error::new("not_found", e))?;
         let (source, pressed_on) = self
             .page(&view.tab)
             .ok_or_else(|| Error::new("not_found", format!("no package has tab `{}`", view.tab)))?;
@@ -868,9 +935,7 @@ impl Catalog {
             "global" => "page",
             c => c,
         };
-        let here = package == source
-            && a.tabs.iter().any(|t| t == pressed_on)
-            && page.is_none_or(|p| p == pressed_on);
+        let here = package == source && a.page == pressed_on;
         if !here {
             if package != source && !p.exported.contains(&a.id()) {
                 return Err(Error::new(
@@ -912,17 +977,16 @@ impl Catalog {
                 },
             });
         }
-        let tab = page.or_else(|| a.tabs.first().map(String::as_str));
-        let Some(tab) = tab.filter(|_| a.kind == Kind::Command) else {
+        if a.kind != Kind::Command {
             return Err(bad(format!("`{action}` runs only on its own tab")));
-        };
+        }
         args.insert(
             "from".into(),
             serde_json::to_value(action_context(source, context, view))
                 .map_err(|e| bad(e.to_string()))?,
         );
         Ok(Step::Open {
-            tab: format!("{package}:{tab}"),
+            tab: format!("{package}:{}", a.page),
             command: a.name.clone(),
             args: Value::Object(args),
         })
@@ -941,9 +1005,11 @@ impl Catalog {
             return Ok(args.clone());
         };
         let p = &self.packages[package];
-        let Some(a) = p.actions.iter().find(|a| {
-            a.kind == Kind::Command && a.name == command && a.tabs.iter().any(|t| t == tab)
-        }) else {
+        let Some(a) = p
+            .actions
+            .iter()
+            .find(|a| a.kind == Kind::Command && a.name == command && a.page == tab)
+        else {
             return Ok(args.clone());
         };
         if package != caller && !p.exported.contains(&a.id()) {
@@ -1451,11 +1517,11 @@ mod tests {
         assert_eq!(keys(&r, "reviews", "P"), [] as [(&str, &str); 0]);
         assert_eq!(
             keys(&r, "reviews", "enter"),
-            [("row", "reviews:row:inspect")]
+            [("row", "action:reviews:reviews:inspect")]
         );
         assert_eq!(
             keys(&r, "review_runs", "enter"),
-            [("run", "reviews:run:edit")]
+            [("run", "action:reviews:review_runs:edit")]
         );
         assert_eq!(
             keys(&r, "reviews", "ctrl+t"),
@@ -1630,7 +1696,7 @@ mod tests {
         assert_eq!(keys(&r, "review_runs", "p"), NONE);
         assert_eq!(
             keys(&r, "reviews", "P"),
-            [("row", "reviews:row:post")],
+            [("row", "action:reviews:reviews:post")],
             "its key outside the pane stays"
         );
     }
@@ -1789,5 +1855,122 @@ mod tests {
         let today = r#"{ "global": { "n": "shell:list:down", "]": "shell:tab:next", "x": "none" },
             "page:reviews:reviews": { "V": "page:tasks:tasks" } }"#;
         assert_eq!(parsed(today).outdated, Vec::<String>::new());
+    }
+
+    /// Github as it is after taking over `prs` and `reviews`: one action name, two pages,
+    /// two keys.
+    fn merged() -> Catalog {
+        let mut c = Catalog::default();
+        let github = Declaration {
+            tabs: ["prs", "requests", "runs"]
+                .map(|t| (t.to_owned(), json!({})))
+                .into_iter()
+                .collect(),
+            commands: vec![
+                command("prs", "inspect", "enter", true),
+                command("prs", "milestone", "m", true),
+                command("requests", "inspect", "i", true),
+                command("requests", "milestone", "M", true),
+                command("runs", "post", "P", true).in_context("run"),
+            ],
+            ..Declaration::default()
+        };
+        let listed =
+            ["prs:inspect", "prs:milestone", "row:milestone", "runs:post"].map(|id| ActionEntry {
+                id: id.into(),
+                ..ActionEntry::default()
+            });
+        let problems = c.add("github", &github, &listed);
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("`requests:inspect` is not listed"));
+        c
+    }
+
+    fn on(r: &Resolved, page: &str, name: &str) -> Vec<String> {
+        r.tabs[&format!("github:{page}")]
+            .iter()
+            .filter(|b| b.action.ends_with(&format!(":{name}")))
+            .map(|b| b.key.clone())
+            .collect()
+    }
+
+    #[test]
+    fn actions_of_two_pages_share_a_name_but_no_keys() {
+        let r = merged().resolve(&KeyFile::default());
+        assert_eq!(on(&r, "prs", "inspect"), ["enter"]);
+        assert_eq!(on(&r, "requests", "inspect"), ["i"]);
+        assert_eq!(on(&r, "prs", "milestone"), ["m"]);
+        assert_eq!(on(&r, "requests", "milestone"), ["M"]);
+    }
+
+    #[test]
+    fn a_file_from_before_the_packages_merged_keeps_its_keys() {
+        let file = KeyFile::parse(
+            r#"{
+                "prs:row": { "x": "prs:row:milestone" },
+                "page:reviews:requests": { "z": "action:reviews:requests:milestone" },
+                "reviews:run": { "p": "reviews:run:post", "G": "page:prs:prs" },
+            }"#,
+        )
+        .unwrap();
+        let c = merged();
+        let r = c.resolve(&file);
+        assert_eq!(r.problems, Vec::<String>::new());
+        assert_eq!(on(&r, "prs", "milestone"), ["x"]);
+        assert_eq!(on(&r, "requests", "milestone"), ["z"]);
+        assert_eq!(on(&r, "requests", "inspect"), ["i"], "as before");
+        assert_eq!(on(&r, "runs", "post"), ["p"]);
+        for wanted in [
+            "`prs:row` is now `page:github:prs`",
+            "`prs:row:milestone` is now `action:github:prs:milestone`",
+            "`page:reviews:requests` is now `page:github:requests`",
+            "`action:reviews:requests:milestone` is now `action:github:requests:milestone`",
+            "`page:prs:prs` is now `page:github:prs`",
+        ] {
+            assert!(r.outdated[0].contains(wanted), "{wanted}\n{:?}", r.outdated);
+        }
+        // Pressed, they do what they say.
+        let act = |a: &str, tab: &str| c.act(a, "row", &json!({}), &view(tab)).unwrap();
+        assert!(matches!(
+            act("reviews:row:milestone", "github:requests"),
+            Step::Command { .. }
+        ));
+        let Step::Go { page, .. } = act("page:prs:prs", "github:runs") else {
+            panic!("a page is somewhere to go");
+        };
+        assert_eq!(page, "github:prs");
+        // A page another part had is not one of this part's.
+        let wrong = r#"{ "page:prs:runs": { "p": "action:prs:runs:post" } }"#;
+        assert_eq!(c.resolve(&KeyFile::parse(wrong).unwrap()).problems.len(), 1);
+    }
+
+    #[test]
+    fn a_new_group_goes_before_the_earlier_one() {
+        let file = KeyFile::parse(
+            r#"{
+                "page:prs:prs": { "x": "action:prs:prs:inspect" },
+                "page:github:prs": { "x": "action:github:prs:milestone" },
+            }"#,
+        );
+        let r = merged().resolve(&file.unwrap());
+        assert_eq!(on(&r, "prs", "milestone"), ["x"]);
+        assert_eq!(on(&r, "prs", "inspect"), [""; 0]);
+    }
+
+    #[test]
+    fn accepting_an_earlier_package_accepts_its_pages() {
+        for (pattern, page, ok) in [
+            ("reviews:row", "requests", true),
+            ("reviews:row", "prs", false),
+            ("page:prs:prs", "prs", true),
+            ("page:prs:*", "requests", false),
+            ("page:github:*", "requests", true),
+        ] {
+            assert_eq!(
+                accepts(pattern, "github", page, "row"),
+                ok,
+                "{pattern} {page}"
+            );
+        }
     }
 }

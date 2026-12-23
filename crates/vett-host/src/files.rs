@@ -273,7 +273,7 @@ pub struct PageEntry {
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ActionEntry {
-    /// `context:name`.
+    /// `page:name`; earlier, `context:name`.
     pub id: String,
     #[serde(default)]
     pub params: Vec<Param>,
@@ -409,7 +409,7 @@ impl Manifest {
                 .split_once(':')
                 .is_some_and(|(c, n)| !c.is_empty() && !n.is_empty())
             {
-                return Err(bad(format!("action `{}` must be `context:name`", a.id)));
+                return Err(bad(format!("action `{}` must be `page:name`", a.id)));
             }
             if !ids.insert(&a.id) {
                 return Err(bad(format!("action `{}` is listed twice", a.id)));
@@ -537,10 +537,11 @@ pub fn add_package_keys(path: &Path, package: &str, commands: &[Command]) -> Res
         return Ok(());
     };
     let keys = KeyFile::parse(&text).map_err(|e| FileError::new(path, e))?;
+    let ours = |name: &str| name == package || reference::parts(package).any(|p| p == name);
     let mentioned = keys.groups.iter().any(|(group, entries)| {
-        reference::place(group).and_then(Place::package) == Some(package)
+        reference::place(group).and_then(Place::package).is_some_and(ours)
             || entries.iter().any(|(_, b)| {
-                matches!(reference::target(&b.action), Ok(Target::Action { package: p, .. }) if p == package)
+                matches!(reference::target(&b.action), Ok(Target::Action { package: p, .. }) if ours(p))
             })
     });
     let groups = package_groups(package, commands);
@@ -608,13 +609,13 @@ const ROOT_TEXT: &str = "\
     keymaps: \"keymaps.ron\",
     config: \"config.ron\",
     theme: \"theme.ron\",
-    // (name: \"reviews\", enabled: true, projects: [\"owner/name\"])
+    // (name: \"github\", enabled: true, projects: [\"owner/name\"])
     packages: [
     ],
     // Which tab each page shows in; without it, one tab per package.
     // tabs: [
-    //     \"page:prs:prs\",
-    //     (title: \"Work\", key: \"w\", pages: [\"page:tasks:tasks\", \"page:worktrees:worktrees\"]),
+    //     \"page:github:prs\",
+    //     (title: \"Work\", key: \"w\", pages: [\"page:tasks:tasks\", \"page:git:worktrees\"]),
     // ],
 )
 ";

@@ -55,6 +55,7 @@ pub fn arrange(tabs: &[TabEntry], offered: &[Offered]) -> (Vec<Placed>, Vec<Stri
                 problems.push(format!("tabs: `{written}` is not `page:package:page`"));
                 continue;
             };
+            let package = reference::current(package, |p| offered.iter().any(|o| o.package == p));
             mentioned.insert(package);
             let id = format!("{package}:{page}");
             if !offered
