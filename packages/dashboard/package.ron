@@ -6,7 +6,8 @@
     exports: ["register_project", "remove_project"],
     // What `tabs` in vett.ron places, as "page:dashboard:id".
     pages: [
-        (id: "projects", title: "Projects"),
+        (id: "projects", title: "Projects", tab: "Projects"),
+        (id: "costs", title: "Costs", tab: "Projects"),
     ],
     // What keys (keymaps.ron) and other packages may use, as "action:dashboard:page:name".
     actions: [

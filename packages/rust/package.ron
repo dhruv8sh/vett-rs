@@ -7,6 +7,7 @@
     // What `tabs` in vett.ron places, as "page:rust:id".
     pages: [
         (id: "builds", title: "Builds", tab: "Builds"),
+        (id: "tests", title: "Tests", tab: "Builds"),
         (id: "crates", title: "Crates", tab: "Crates"),
     ],
     // What keys (keymaps.ron) and other packages may use, as "action:rust:page:name".

@@ -16,7 +16,7 @@ fn declare(package: impl vett_sdk::Package + 'static) -> Declaration {
 
 fn packages() -> Vec<(&'static str, Declaration)> {
     vec![
-        ("dashboard", declare(vett_pkg_dashboard::Dashboard)),
+        ("dashboard", declare(vett_pkg_dashboard::package())),
         ("git", declare(vett_pkg_git::package())),
         ("github", declare(vett_pkg_github::package())),
         ("rust", declare(vett_pkg_rust::package())),

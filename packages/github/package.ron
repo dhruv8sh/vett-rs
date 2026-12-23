@@ -11,11 +11,17 @@
     // where vett.ron does not say.
     pages: [
         (id: "prs", title: "Pull requests", tab: "Pull requests"),
+        (id: "stacks", title: "Stacks", tab: "Pull requests"),
+        (id: "train", title: "Merge train", tab: "Pull requests"),
+        (id: "ci", title: "CI", tab: "Pull requests"),
         (id: "requests", title: "Requests", tab: "Reviews"),
         (id: "runs", title: "Runs", tab: "Reviews"),
         (id: "drafts", title: "Drafts", tab: "Reviews"),
+        (id: "issues", title: "Issues", tab: "Issues"),
+        (id: "board", title: "Board", tab: "Issues"),
         (id: "milestones", title: "Milestones", tab: "Milestones"),
         (id: "items", title: "Items", tab: "Milestones"),
+        (id: "releases", title: "Releases", tab: "Milestones"),
     ],
     // What keys (keymaps.ron) and other packages may use, as "action:github:page:name".
     actions: [

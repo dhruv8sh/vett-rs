@@ -2,7 +2,7 @@
 //! both surfaces' trees through the real renderers, and every key.
 
 use serde_json::{Value, json};
-use vett_pkg_dashboard::Dashboard;
+use vett_pkg_dashboard::package;
 use vett_pkg_testkit::{FakeHost, Screen, check_every_state, check_package};
 use vett_sdk::protocol::{Error, Surface};
 
@@ -52,7 +52,7 @@ fn answer(name: &str, args: &Value) -> Result<Value, Error> {
 }
 
 fn host() -> FakeHost {
-    FakeHost::start(Dashboard, answer)
+    FakeHost::start(package(), answer)
 }
 
 fn open(host: &mut FakeHost, surface: Surface) -> Screen {
@@ -117,7 +117,7 @@ fn rows_and_summary() {
 
 #[test]
 fn one_failing_source_does_not_blank_the_dashboard() {
-    let mut host = FakeHost::start(Dashboard, |name, args| match name {
+    let mut host = FakeHost::start(package(), |name, args| match name {
         "project.list" => answer(name, args),
         _ => Err(Error::failed("GitHub is down")),
     });
@@ -336,7 +336,7 @@ fn desktop_view() {
 
 #[test]
 fn welcomes_without_projects() {
-    let mut host = FakeHost::start(Dashboard, |name, args| match name {
+    let mut host = FakeHost::start(package(), |name, args| match name {
         "project.list" => Ok(json!([])),
         _ => answer(name, args),
     });
@@ -382,7 +382,7 @@ fn a_narrow_terminal_stacks_the_side_panel_and_keeps_the_key_columns() {
 
 /// The health of a project whose builds, newest first, are in `states`.
 fn health(states: &'static [&'static str]) -> (Value, Value) {
-    let mut host = FakeHost::start(Dashboard, move |name, args| match name {
+    let mut host = FakeHost::start(package(), move |name, args| match name {
         "project.list" => Ok(json!([project("p1", "site", "")])),
         "build.list" => {
             let unfinished = |s: &&&str| matches!(**s, "queued" | "running");

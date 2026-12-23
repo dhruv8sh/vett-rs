@@ -1,14 +1,17 @@
-//! The dashboard: one row per registered project with its work in flight.
+//! The dashboard: one row per registered project with its work in flight, and
+//! what agents cost.
 
+mod costs;
 mod gui;
 mod model;
 mod tui;
 mod view;
 
+pub use costs::Costs;
 use serde_json::{Map, Value};
 use vett_sdk::protocol::{Declaration, Error, ViewContext};
 use vett_sdk::tui::Cells;
-use vett_sdk::{Host, Package, egui};
+use vett_sdk::{Host, Package, Parts, egui};
 use vett_ui::Model;
 
 const TAB: &str = "projects";
@@ -17,6 +20,12 @@ const TAB: &str = "projects";
 pub const MANIFEST: &str = include_str!("../package.ron");
 
 pub struct Dashboard;
+
+pub fn package() -> Parts {
+    Parts::new()
+        .with(&[TAB], &["register_project", "remove_project"], Dashboard)
+        .with(&["costs"], &[], Costs)
+}
 
 fn known(tab: &str) -> Result<(), Error> {
     if tab == TAB {

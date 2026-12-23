@@ -28,11 +28,11 @@
         (id: "tasks:new_from_pr", params: [
             (name: "title", type: string, required: true),
             (name: "project", type: string),
-        ], accepts: ["page:github:requests", "page:github:prs"]),
+        ], accepts: ["page:github:requests", "page:github:prs", "page:github:stacks", "page:github:ci"]),
         (id: "tasks:new_from_issue", params: [
             (name: "title", type: string, required: true),
             (name: "project", type: string),
-        ], accepts: ["page:github:items"]),
+        ], accepts: ["page:github:items", "page:github:issues", "page:github:board"]),
         (id: "tasks:create"),
     ],
     // Its actions on other packages' pages.
@@ -41,5 +41,9 @@
         (to: "page:github:prs", action: "new_from_pr", key: "l", params: {"title": "pr {row.number} {row.title}"}),
         (to: "page:github:requests", action: "new_from_pr", key: "l", params: {"title": "pr {row.number} {row.title}"}),
         (to: "page:github:items", action: "new_from_issue", key: "l", params: {"title": "{row.kind} {row.number} {row.title}"}),
+        (to: "page:github:issues", action: "new_from_issue", key: "l", params: {"title": "issue {row.number} {row.title}"}),
+        (to: "page:github:board", action: "new_from_issue", key: "l", params: {"title": "issue {row.number} {row.title}"}),
+        (to: "page:github:stacks", action: "new_from_pr", key: "l", params: {"title": "pr {row.number} {row.title}"}),
+        (to: "page:github:ci", action: "new_from_pr", key: "l", params: {"title": "fix {row.workflow} on {row.branch}"}),
     ],
 )

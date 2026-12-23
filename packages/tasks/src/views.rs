@@ -112,7 +112,12 @@ fn from_pr() -> Command {
         "new_from_pr",
         "task",
         "create a task for this pull request",
-        &["page:github:requests", "page:github:prs"],
+        &[
+            "page:github:requests",
+            "page:github:prs",
+            "page:github:stacks",
+            "page:github:ci",
+        ],
     )
 }
 
@@ -121,7 +126,11 @@ fn from_issue() -> Command {
         "new_from_issue",
         "task",
         "create a task for this issue or pull request",
-        &["page:github:items"],
+        &[
+            "page:github:items",
+            "page:github:issues",
+            "page:github:board",
+        ],
     )
 }
 
