@@ -1551,6 +1551,37 @@ async fn window_height_follows_the_table() {
     assert!(screen(&buf).contains("r49"), "{}", screen(&buf));
 }
 
+/// What draws the rows itself gets them all; the table on the same page only those in sight.
+#[tokio::test]
+async fn a_page_without_a_table_gets_every_row() {
+    let view = Fake::new(|i| {
+        let rows = json!({ "type": "text", "text": format!("{} rows", i.model.rows.len()) });
+        let items = match i.state["table"].as_bool() {
+            Some(true) => json!({ "type": "table" }),
+            _ => json!({ "type": "component", "id": "columns" }),
+        };
+        Ok(json!({ "type": "col", "children": [rows, items] }))
+    })
+    .keys(&[("T", "")], |_, i| {
+        let table = i.state["table"] != true;
+        Ok(json!({ "state": { "table": table } }))
+    });
+    let mut h = app_over(tui(&[("items", view)])).await;
+    let tabs = vec![info("items", 0)];
+    h.app.connect(catalogue(1, tabs), Vec::new()).await;
+    let rows = (0..50).map(|i| row(&format!("r{i:02}"), "p")).collect();
+    let rows = ServerMsg::Snapshot(snap("items", 1, rows));
+    h.app.server(rows).await;
+    // As a table of another page leaves it.
+    h.app.set_table_height(Some(8)).await;
+    let says = |h: &Harness| screen(&app_screen(&h.app, 60, 20).0);
+    assert!(says(&h).contains("50 rows"), "{}", says(&h));
+    h.app.key(key('T')).await;
+    assert!(says(&h).contains("8 rows"), "{}", says(&h));
+    h.app.key(key('T')).await;
+    assert!(says(&h).contains("50 rows"), "{}", says(&h));
+}
+
 // ------------------------------------------------------------------ forms end to end
 
 #[tokio::test]

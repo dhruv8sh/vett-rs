@@ -377,6 +377,14 @@ where
         self.set_cursor(Some(to));
     }
 
+    /// Moves the cursor to row `id`; stays where it is when that is not shown.
+    pub fn highlight(&mut self, id: &RowId) {
+        let rows = &self.snapshot.rows;
+        if let Some(c) = self.order.iter().position(|&i| &rows[i].id == id) {
+            self.set_cursor(Some(c));
+        }
+    }
+
     /// Toggles the focused row's selection.
     pub fn toggle_selection(&mut self) {
         if let Some(id) = self.cursor_id.clone()
@@ -660,6 +668,9 @@ where
             if let Effect::Query(q) = e {
                 self.set_query(q.clone());
             }
+        }
+        if let Some(id) = &parsed.highlight {
+            self.highlight(id);
         }
         Ok((parsed.effects, parsed.pass))
     }

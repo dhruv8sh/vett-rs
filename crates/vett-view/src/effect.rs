@@ -7,12 +7,25 @@ use vett_protocol::{ActionRequest, RequestId, RowId, TabId};
 
 /// The effect keys a handler may return.
 pub const EFFECT_KEYS: &[&str] = &[
-    "state", "action", "args", "rows", "dry_run", "query", "open_tab", "notify", "copy",
-    "open_url", "form", "launch", "refresh", "pass",
+    "state",
+    "action",
+    "args",
+    "rows",
+    "dry_run",
+    "query",
+    "open_tab",
+    "notify",
+    "copy",
+    "open_url",
+    "form",
+    "launch",
+    "refresh",
+    "pass",
+    "highlight",
 ];
 
 /// One thing for the frontend to do. `state` is applied by the [`TabView`](crate::TabView)
-/// itself and never surfaces here; `query` is applied too and also surfaces, so the
+/// itself and never surfaces here, as are `form` and `highlight`; `query` is applied too and also surfaces, so the
 /// frontend can update its query input.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -105,6 +118,8 @@ pub(crate) struct Parsed {
     pub state: Option<Json>,
     /// `form = { id, values }`: values to set, applied by the instance.
     pub form: Option<FormSet>,
+    /// `highlight = "<row id>"`: the row to highlight, applied by the instance.
+    pub highlight: Option<RowId>,
     pub effects: Vec<Effect>,
 }
 
@@ -239,6 +254,7 @@ pub(crate) fn parse(v: &Json, default_rows: impl FnOnce() -> Vec<RowId>) -> Resu
         pass: false,
         state: m.get("state").filter(|s| !s.is_null()).cloned(),
         form: None,
+        highlight: text(m, "highlight")?.map(RowId),
         effects: Vec::new(),
     };
     out.form = parse_form(m.get("form"))?;

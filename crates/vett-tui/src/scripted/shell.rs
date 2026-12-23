@@ -498,6 +498,15 @@ impl ScriptedApp {
             return;
         };
         tab.tree = tab.view.render().await;
+        // What draws the rows itself, without a table, scrolls them itself and needs them all.
+        let height = match &tab.tree {
+            Ok(tree) if tree.has_component() && !tree.has_table() => None,
+            _ => self.height,
+        };
+        if tab.view.window().map(|w| w.count) != height {
+            tab.view.set_window_height(height);
+            tab.tree = tab.view.render().await;
+        }
         if let Ok(tree) = &tab.tree {
             for f in tree.forms() {
                 if let TuiWidget::Form { id, fields, .. } = f {
