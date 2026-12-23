@@ -1,0 +1,25 @@
+{
+  "total_count": 3,
+  "workflow_runs": [
+    {
+      "id": 50298346094, "name": "CI", "path": ".github/workflows/ci.yml",
+      "display_title": "Fix \u001b[31mlogin\u001b[0m", "head_branch": "fix/login",
+      "head_sha": "8503a336f268f3dac5d1cb6d8a06d2cacb49ff7d", "run_number": 152,
+      "event": "pull_request", "status": "completed", "conclusion": "failure", "run_attempt": 2,
+      "html_url": "https://github.com/acme/widget/actions/runs/50298346094",
+      "pull_requests": [
+        { "number": 3, "base": { "ref": "main", "repo": { "id": 9, "name": "widget", "url": "https://api.github.com/repos/other/widget" } } },
+        { "number": 12, "base": { "ref": "main", "repo": { "id": 1, "name": "widget", "url": "https://api.github.com/repos/Acme/widget" } } }
+      ],
+      "created_at": "2026-12-18T12:00:00Z", "run_started_at": "2026-12-18T12:30:00Z",
+      "updated_at": "2026-12-18T12:34:05Z"
+    },
+    {
+      "id": 2, "name": null, "path": ".github/workflows/nightly.yml",
+      "display_title": "Nightly", "head_branch": null, "head_sha": "abc",
+      "event": "schedule", "status": "in_progress", "conclusion": null,
+      "html_url": "https://github.com/acme/widget/actions/runs/2", "pull_requests": [],
+      "created_at": "2026-12-18T11:00:00Z", "updated_at": "2026-12-18T11:01:00Z"
+    }
+  ]
+}

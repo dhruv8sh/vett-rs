@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use vett_core::ci::{Job, RawLog, WorkflowRun};
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::forge::{
     BoardInfo, BoardRef, Created, ForgeItem, Issue, IssueComment, IssueRelations, ItemKind,
@@ -35,6 +36,12 @@ pub struct GhForge {
     /// The signed-in login, once read (REST has no `@me` filter).
     login: Mutex<Option<String>>,
 }
+
+/// How much of the end of a job's log is read; logs can be hundreds of megabytes.
+const LOG_TAIL: usize = 1024 * 1024;
+
+/// Pages of a run's jobs read at most.
+const JOB_PAGES: u32 = 5;
 
 /// How long a budget reading is trusted before routing asks GitHub again.
 const LIMITS_TTL: Duration = Duration::from_secs(60);
@@ -319,6 +326,72 @@ impl Forge for GhForge {
             },
             Err(e) => Err(self.with_reset(e).await),
         }
+    }
+
+    async fn workflow_runs(
+        &self,
+        repo: &RepoSlug,
+        limit: u32,
+    ) -> Result<Vec<WorkflowRun>, PortError> {
+        match self.gh_read(args::workflow_runs_args(repo, limit)).await {
+            Ok(json) => parse::parse_workflow_runs(repo, &json),
+            Err(e) => Err(self.with_reset(e).await),
+        }
+    }
+
+    async fn run_jobs(&self, repo: &RepoSlug, run: u64) -> Result<Vec<Job>, PortError> {
+        let mut jobs = Vec::new();
+        for page in 1..=JOB_PAGES {
+            let json = match self.gh_read(args::run_jobs_args(repo, run, page)).await {
+                Ok(json) => json,
+                Err(e) => return Err(self.with_reset(e).await),
+            };
+            let got = parse::parse_run_jobs(&json)?;
+            let full = got.len() == args::JOBS_PAGE;
+            jobs.extend(got);
+            if !full {
+                break;
+            }
+        }
+        Ok(jobs)
+    }
+
+    async fn job_log(&self, repo: &RepoSlug, job: u64) -> Result<RawLog, PortError> {
+        let read = |allow_escapes| {
+            Cmd::new(&self.bin)
+                .args(args::job_log_args(repo, job, allow_escapes))
+                .timeout(self.timeout)
+                .missing_hint(MISSING_HINT)
+                .keep_last(LOG_TAIL)
+                .output()
+        };
+        let mut out = read(true).await?;
+        // Refused before anything was asked of GitHub.
+        if !out.success() && out.stderr.contains("unknown flag") {
+            out = read(false).await?;
+        }
+        if !out.success() {
+            let err = parse::classify_log_failure(&out.stderr, &out.stdout);
+            return Err(self.with_reset(err).await);
+        }
+        Ok(RawLog {
+            cut: out.stdout.len() >= LOG_TAIL,
+            text: out.stdout,
+        })
+    }
+
+    async fn rerun_failed_jobs(&self, repo: &RepoSlug, run: u64) -> Result<(), PortError> {
+        let out = Cmd::new(&self.bin)
+            .args(args::rerun_failed_jobs_args(repo, run))
+            .timeout(self.timeout)
+            .missing_hint(MISSING_HINT)
+            .output()
+            .await?;
+        if out.success() {
+            return Ok(());
+        }
+        let err = parse::classify_rerun_failure(&out.stderr, &out.stdout);
+        Err(self.with_reset(err).await)
     }
 
     async fn rate_limits(&self, fresh: bool) -> Result<RateLimits, PortError> {

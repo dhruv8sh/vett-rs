@@ -10,7 +10,8 @@ use axum::http::{Method, StatusCode, Uri};
 use axum::response::IntoResponse;
 use serde_json::{Value, json};
 use vett_api::{
-    ForgeMetaParams, ItemChangeDto, ItemKindDto, ItemStateDto, ListParams, ViewItemsParams,
+    CiJobsParams, CiLogParams, CiRerunReq, CiRunsParams, ForgeMetaParams, ItemChangeDto,
+    ItemKindDto, ItemStateDto, ListParams, ViewItemsParams,
 };
 use vett_client::Client;
 
@@ -76,6 +77,21 @@ async fn handler(
         ("GET", "/v1/forge/labels") => list(json!([{
             "repo": "acme/widget", "name": "bug", "color": "d73a4a", "description": "broken"
         }])),
+        ("GET", "/v1/forge/ci/runs") => list(json!([{
+            "repo": "acme/widget", "id": 50_298_346_094_u64, "workflow": "CI", "title": "Fix",
+            "branch": "fix", "event": "push", "head_sha": "abc", "status": "completed",
+            "conclusion": "failure", "failed": true, "attempt": 1, "pr": null, "url": "u",
+            "created_at": "2026-11-26T00:00:00Z", "started_at": "2026-11-26T00:00:00Z",
+            "updated_at": "2026-11-26T00:01:00Z", "duration_ms": 60_000
+        }])),
+        ("GET", "/v1/forge/ci/jobs") => json!({ "items": [{
+            "id": 9, "name": "test", "status": "completed", "conclusion": "failure",
+            "failed": true, "duration_ms": 5, "url": "j",
+            "steps": [{"number": 1, "name": "make", "status": "completed",
+                       "conclusion": "failure", "failed": true}]
+        }] }),
+        ("GET", "/v1/forge/ci/log") => json!({ "text": "error: 2", "truncated": true }),
+        ("POST", "/v1/forge/ci/rerun") => serde_json::from_str(&sent).unwrap(),
         ("POST", "/v1/forge/items/acme/widget/1613/milestone") => {
             let req: Value = serde_json::from_str(&sent).unwrap();
             json!({ "repo": "acme/widget", "kind": req["kind"], "number": 1613,
@@ -208,6 +224,48 @@ async fn forge_methods_call_their_routes() {
     assert_eq!(
         serde_json::from_str::<Value>(&seen[7].2).unwrap(),
         json!({"kind": "pr", "add": ["bug"], "remove": ["wip"]})
+    );
+}
+
+#[tokio::test]
+async fn ci_methods_call_their_routes() {
+    let dir = private_tempdir();
+    let seen = Seen::default();
+    let client = Client::new(serve(dir.path(), seen.clone()));
+    let repo = || "acme/widget".to_string();
+
+    let params = CiRunsParams {
+        repo: Some(repo()),
+        ..CiRunsParams::default()
+    };
+    let runs = client.ci_runs(&params).await.unwrap();
+    let run = runs.items[0].id;
+    let params = CiJobsParams {
+        repo: repo(),
+        run,
+        refresh: true,
+    };
+    let jobs = client.ci_jobs(&params).await.unwrap();
+    assert!(jobs.items[0].steps[0].failed);
+    let params = CiLogParams {
+        repo: repo(),
+        job: 9,
+        max: Some(100),
+    };
+    assert!(client.ci_log(&params).await.unwrap().truncated);
+    let req = CiRerunReq { repo: repo(), run };
+    assert_eq!(client.ci_rerun_failed(&req).await.unwrap(), req);
+
+    let seen = seen.lock().unwrap().clone();
+    let uris: Vec<String> = seen.iter().map(|(m, u, _)| format!("{m} {u}")).collect();
+    assert_eq!(
+        uris,
+        [
+            "GET /v1/forge/ci/runs?scope=all&repo=acme%2Fwidget&limit=20&refresh=false",
+            "GET /v1/forge/ci/jobs?repo=acme%2Fwidget&run=50298346094&refresh=true",
+            "GET /v1/forge/ci/log?repo=acme%2Fwidget&job=9&max=100",
+            "POST /v1/forge/ci/rerun",
+        ]
     );
 }
 

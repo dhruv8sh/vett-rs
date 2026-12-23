@@ -1,4 +1,4 @@
-//! Forge primitives: pull requests, issues, labels, milestones listings, project boards and
+//! Forge primitives: pull requests, issues, workflow runs, labels, milestones listings, project boards and
 //! the issue graph. Each calls the REST handler with extractors built from its arguments.
 #![allow(
     clippy::unused_async,
@@ -8,11 +8,12 @@
 use axum::Json;
 use axum::extract::{Path, State};
 use vett_api::{
-    AddAssigneesReq, BoardViewsDto, CommentDto, CommentReq, CreateLabelReq, EditLabelsReq,
-    ForgeItemDto, ForgeMetaParams, IssueDto, IssueGraphDto, IssueGraphParams, IssuePlanDto,
-    ItemUpdateDto, LabelDto, ListDto, ListParams, MergePrReq, MergedPrDto, MilestoneDto,
-    MilestoneItemsParams, PullRequestDto, SetBlockedByReq, SetDraftReq, SetMilestoneReq,
-    SetParentReq, SetStatusReq, ViewItemsDto, ViewItemsParams,
+    AddAssigneesReq, BoardViewsDto, CiJobsDto, CiJobsParams, CiLogDto, CiLogParams, CiRerunReq,
+    CiRunsParams, CommentDto, CommentReq, CreateLabelReq, EditLabelsReq, ForgeItemDto,
+    ForgeMetaParams, IssueDto, IssueGraphDto, IssueGraphParams, IssuePlanDto, ItemUpdateDto,
+    LabelDto, ListDto, ListParams, MergePrReq, MergedPrDto, MilestoneDto, MilestoneItemsParams,
+    PullRequestDto, SetBlockedByReq, SetDraftReq, SetMilestoneReq, SetParentReq, SetStatusReq,
+    ViewItemsDto, ViewItemsParams, WorkflowRunDto,
 };
 use vett_engine::{Cx, PrimError, PrimitiveDef, primitive};
 
@@ -29,6 +30,10 @@ pub const PRIMITIVES: &[PrimitiveDef] = &[
     MILESTONE_ITEMS,
     BOARD_VIEWS,
     BOARD_VIEW_ITEMS,
+    CI_RUNS,
+    CI_JOBS,
+    CI_LOG,
+    CI_RERUN_FAILED,
     FORGE_SET_MILESTONE,
     PR_SET_DRAFT,
     PR_MERGE,
@@ -60,6 +65,13 @@ pub const COVERAGE: &[(&str, Coverage)] = &[
     (
         "forge::project_view_items",
         Coverage::Primitive("board.view_items"),
+    ),
+    ("forge::ci_runs", Coverage::Primitive("ci.runs")),
+    ("forge::ci_jobs", Coverage::Primitive("ci.jobs")),
+    ("forge::ci_log", Coverage::Primitive("ci.log")),
+    (
+        "forge::ci_rerun_failed",
+        Coverage::Primitive("ci.rerun_failed"),
     ),
     (
         "forge::set_milestone",
@@ -170,6 +182,38 @@ async fn board_views(cx: &Cx, args: ForgeMetaParams) -> Result<ListDto<BoardView
 async fn board_view_items(cx: &Cx, args: ViewItemsParams) -> Result<ViewItemsDto, PrimError> {
     let Json(out) = h::project_view_items(State(state(cx)?), ApiQuery(args)).await?;
     Ok(out)
+}
+
+/// The newest GitHub Actions runs of the repositories in scope.
+#[primitive(ns = "ci", caps = forge_read, effect = read, boxed)]
+async fn ci_runs(cx: &Cx, args: CiRunsParams) -> Result<ListDto<WorkflowRunDto>, PrimError> {
+    let Json(out) = h::ci_runs(State(state(cx)?), ApiQuery(args)).await?;
+    Ok(out)
+}
+
+/// The jobs of a workflow run, with their steps.
+#[primitive(ns = "ci", caps = forge_read, effect = read, boxed)]
+async fn ci_jobs(cx: &Cx, args: CiJobsParams) -> Result<CiJobsDto, PrimError> {
+    let Json(out) = h::ci_jobs(State(state(cx)?), ApiQuery(args)).await?;
+    Ok(out)
+}
+
+/// The end of a finished job's log, as plain text.
+#[primitive(ns = "ci", caps = forge_read, effect = read, boxed)]
+async fn ci_log(cx: &Cx, args: CiLogParams) -> Result<CiLogDto, PrimError> {
+    let Json(out) = h::ci_log(State(state(cx)?), ApiQuery(args)).await?;
+    Ok(out)
+}
+
+/// Runs the failed jobs of a workflow run again.
+#[primitive(ns = "ci", caps = forge_write, effect = write, preview = rerun_failed_preview, boxed)]
+async fn ci_rerun_failed(cx: &Cx, args: CiRerunReq) -> Result<CiRerunReq, PrimError> {
+    let Json(out) = h::ci_rerun_failed(State(state(cx)?), ApiJson(args)).await?;
+    Ok(out)
+}
+
+async fn rerun_failed_preview(_cx: &Cx, args: &CiRerunReq) -> Result<serde_json::Value, PrimError> {
+    describe("ci.rerun_failed", args)
 }
 
 /// Puts an issue or pull request in a milestone, or takes it out (`milestone = nil`).

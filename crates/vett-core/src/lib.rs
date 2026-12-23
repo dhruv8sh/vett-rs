@@ -5,6 +5,7 @@ pub mod agent_adapter;
 pub mod authoring;
 pub mod base;
 pub mod build;
+pub mod ci;
 pub mod cost;
 pub mod draft_prompt;
 pub mod error;

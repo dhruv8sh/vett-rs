@@ -20,6 +20,7 @@ pub struct Cmd {
     timeout: Duration,
     missing_hint: Option<String>,
     stdin: Option<Vec<u8>>,
+    keep_last: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,6 +47,7 @@ impl Cmd {
             timeout: Duration::from_secs(60),
             missing_hint: None,
             stdin: None,
+            keep_last: None,
         }
     }
 
@@ -102,6 +104,13 @@ impl Cmd {
     #[must_use]
     pub fn stdin(mut self, input: impl Into<Vec<u8>>) -> Self {
         self.stdin = Some(input.into());
+        self
+    }
+
+    /// Keeps only the last `bytes` of the program's standard output, however much it writes.
+    #[must_use]
+    pub fn keep_last(mut self, bytes: usize) -> Self {
+        self.keep_last = Some(bytes);
         self
     }
 
@@ -163,7 +172,7 @@ impl Cmd {
                 let _ = pipe.write_all(&input).await;
             });
         }
-        match tokio::time::timeout(self.timeout, child.wait_with_output()).await {
+        match tokio::time::timeout(self.timeout, collect(child, self.keep_last)).await {
             Ok(Ok(out)) => Ok(ProcOutput {
                 code: out.status.code(),
                 stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -176,6 +185,40 @@ impl Cmd {
             )),
         }
     }
+}
+
+/// Waits for `child`, reading its output: all of it, or the last `keep_last` bytes of stdout.
+async fn collect(
+    mut child: tokio::process::Child,
+    keep_last: Option<usize>,
+) -> io::Result<std::process::Output> {
+    let Some((max, stdout)) = keep_last.and_then(|max| Some((max, child.stdout.take()?))) else {
+        return child.wait_with_output().await;
+    };
+    // `wait_with_output` still reads stderr and reaps the child.
+    let (out, tail) = tokio::join!(child.wait_with_output(), read_last(stdout, max));
+    let mut out = out?;
+    out.stdout = tail?;
+    Ok(out)
+}
+
+/// The last `max` bytes of `from`, holding at most about twice that.
+async fn read_last(mut from: impl tokio::io::AsyncRead + Unpin, max: usize) -> io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut tail = Vec::new();
+    let mut chunk = vec![0; 64 * 1024];
+    loop {
+        let n = from.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        tail.extend_from_slice(&chunk[..n]);
+        if tail.len() > max.saturating_mul(2) {
+            tail.drain(..tail.len() - max);
+        }
+    }
+    tail.drain(..tail.len().saturating_sub(max));
+    Ok(tail)
 }
 
 /// Spawns `cmd`, retrying briefly while the executable is busy (ETXTBSY): a program that
@@ -213,6 +256,23 @@ mod tests {
         assert_eq!(out.stdout, "out\n");
         assert_eq!(out.stderr, "err\n");
         assert!(!out.success());
+    }
+
+    #[tokio::test]
+    async fn keeps_only_the_end_of_a_large_output() {
+        let out = Cmd::new("sh")
+            .args([
+                "-c",
+                "i=0; while [ $i -lt 20000 ]; do echo line $i; i=$((i+1)); done; echo err >&2; exit 2",
+            ])
+            .keep_last(20)
+            .output()
+            .await
+            .unwrap();
+        assert_eq!(out.stdout, "ne 19998\nline 19999\n");
+        assert_eq!((out.code, out.stderr.as_str()), (Some(2), "err\n"));
+        let short = Cmd::new("echo").arg("hi").keep_last(100).output().await;
+        assert_eq!(short.unwrap().stdout, "hi\n");
     }
 
     #[tokio::test]
