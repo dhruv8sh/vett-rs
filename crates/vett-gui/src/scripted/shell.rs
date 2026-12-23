@@ -16,7 +16,8 @@ use vett_protocol::{
     RowId, ServerMsg, Severity, Surface, TabId, TabInfo,
 };
 use vett_view::{
-    Effect, Input, KeyHelp, Launch, Move, Remote, TabView, Theme, UiConfig, ViewEvent, ViewHost,
+    Effect, Input, KeyHelp, Launch, Move, Progress, Remote, TabView, Theme, UiConfig, ViewEvent,
+    ViewHost,
 };
 
 use super::launch::Launcher;
@@ -175,6 +176,10 @@ pub struct Frame {
     pub keys: Vec<KeyHelp>,
     pub forms: BTreeMap<String, Map<String, Json>>,
     pub form_errors: BTreeMap<String, String>,
+    /// Forms whose action runs, and what to say in place of their button.
+    pub busy_forms: BTreeMap<String, String>,
+    /// What runs right now, whatever is shown.
+    pub progress: Option<String>,
     pub query: String,
     pub problems: Vec<String>,
     pub projects: Vec<String>,
@@ -201,6 +206,8 @@ impl Default for Frame {
             keys: Vec::new(),
             forms: BTreeMap::new(),
             form_errors: BTreeMap::new(),
+            busy_forms: BTreeMap::new(),
+            progress: None,
             query: String::new(),
             problems: Vec::new(),
             projects: Vec::new(),
@@ -258,6 +265,10 @@ pub struct Shell {
     view_confirm: Option<vett_view::Confirmation>,
     /// A command a package asked for, waiting for its tab's rows.
     pending_command: Option<(TabId, String, Json)>,
+    /// What packages run by themselves; `pending` has the rest.
+    running: Progress,
+    /// The forms in popups of the last frame.
+    popup_forms: Vec<String>,
     /// The keys the drawn canvases take.
     captured: Vec<String>,
 }
@@ -295,6 +306,8 @@ impl Shell {
             ui: UiConfig::default(),
             view_confirm: None,
             pending_command: None,
+            running: Progress::default(),
+            popup_forms: Vec::new(),
             captured: Vec::new(),
         }
     }
@@ -370,6 +383,7 @@ impl Shell {
                 });
                 self.view_confirm = Some(c);
             }
+            ViewEvent::Running { title, on } => self.running.set(&title, on),
             ViewEvent::Failed { message, .. } => self.toast(Level::Error, message),
             ViewEvent::Open { tab, command, args } => {
                 self.select(tab.clone()).await;
@@ -710,6 +724,9 @@ impl Shell {
             }
             Command::Click { row, ctrl, shift } => self.click(row, ctrl, shift),
             Command::Wheel(rows) => self.wheel(rows),
+            Command::FormSet { form, .. } | Command::FormSubmit { form, .. }
+                if self.busy_forms().contains_key(&form) => {}
+            Command::Button(_) if self.popup_busy() => {}
             Command::FormSet { form, key, value } => {
                 let r = self
                     .active_view_mut()
@@ -861,6 +878,20 @@ impl Shell {
         self.active = Some(tab);
     }
 
+    /// The active tab's forms whose action runs, and what each says meanwhile.
+    fn busy_forms(&self) -> BTreeMap<String, String> {
+        let active = self.active.as_ref();
+        let here = self.pending.values().filter(|p| Some(&p.tab) == active);
+        here.filter_map(|p| Some((p.form.clone()?, vett_view::in_progress(&p.action))))
+            .collect()
+    }
+
+    /// Whether the window shows a popup whose action runs: it takes nothing but `esc`.
+    fn popup_busy(&self) -> bool {
+        let busy = self.busy_forms();
+        self.popup_forms.iter().any(|f| busy.contains_key(f))
+    }
+
     async fn key(&mut self, key: &str) {
         if self.confirm.is_some() {
             match key {
@@ -879,6 +910,9 @@ impl Shell {
         let chord = vett_view::tab_chord(key, &bar.iter().collect::<Vec<_>>());
         if let Some(id) = chord {
             self.select(id).await;
+            return;
+        }
+        if key != "esc" && self.popup_busy() {
             return;
         }
         if self.captured.iter().any(|k| k == key) {
@@ -1118,6 +1152,13 @@ impl Shell {
             confirm: self.confirm.clone(),
             overlay: self.overlay.clone(),
             form_errors: self.form_errors.clone(),
+            busy_forms: self.busy_forms(),
+            progress: {
+                let mut sent: Vec<_> = self.pending.iter().collect();
+                sent.sort_by_key(|(id, _)| **id);
+                self.running
+                    .text(sent.iter().map(|(_, p)| p.action.as_str()))
+            },
             diagnostics: self.diagnostic_lines(),
             ..Frame::default()
         };
@@ -1149,6 +1190,7 @@ impl Shell {
                     f.forms.insert(id.to_owned(), v.form_values(id));
                 }
                 self.captured = tree.captured_keys();
+                self.popup_forms = tree.popup_forms().into_iter().map(str::to_owned).collect();
                 Body::Tree(tree)
             }
             Err(e) => Body::Error(e.to_text()),

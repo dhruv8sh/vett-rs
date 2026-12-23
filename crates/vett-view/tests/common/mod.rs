@@ -16,6 +16,9 @@ pub enum Toy {
     Text {
         text: String,
     },
+    Empty {
+        text: String,
+    },
     List {
         children: Vec<Toy>,
     },
@@ -141,6 +144,6 @@ pub fn ids(t: &Toy) -> Vec<String> {
             })
             .collect(),
         Toy::Table { rows, .. } => rows.clone(),
-        Toy::Text { text } => vec![text.clone()],
+        Toy::Text { text } | Toy::Empty { text } => vec![text.clone()],
     }
 }

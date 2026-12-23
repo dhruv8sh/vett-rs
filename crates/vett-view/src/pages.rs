@@ -157,4 +157,61 @@ mod tests {
         assert_eq!(go("a", &["]"], "}").as_deref(), Some("b"));
         assert_eq!(pages("a", &["]", "{"]).keys, None);
     }
+
+    #[test]
+    fn remapped_keys_turn_the_pages_and_are_the_ones_named() {
+        let keys = |k: &[&str]| k.iter().map(|k| (*k).to_owned()).collect::<Vec<_>>();
+        let mut global = UiConfig::default().global;
+        global.prev_page = keys(&["<", "left"]);
+        global.next_page = keys(&[">", "right"]);
+        let of =
+            |used: &[KeyHelp]| Pages::of(&catalogue(), &"a".into(), &Surface::Tui, &global, used);
+        let p = of(&[]);
+        assert_eq!(p.keys.as_deref(), Some("< >"));
+        for (key, to) in [(">", Some("b")), ("left", Some("c")), ("]", None)] {
+            assert_eq!(p.go(key, &global).map(|t| t.0.as_str()), to, "{key}");
+        }
+        assert_eq!(of(&used(&["<"])).keys.as_deref(), Some("left >"));
+        global.next_page.clear();
+        let p = Pages::of(&catalogue(), &"a".into(), &Surface::Tui, &global, &[]);
+        assert_eq!(p.keys.as_deref(), Some("{ }"), "half a pair is none");
+    }
+
+    #[test]
+    fn a_digit_reaches_the_ninth_page_and_the_brackets_the_rest() {
+        let tabs: Vec<_> = (1..=11)
+            .map(|i| {
+                json!({ "id": format!("p{i}"), "title": "", "package": "p", "surfaces": ["tui"],
+                    "position": i, "parent": (i > 1).then_some("p1") })
+            })
+            .collect();
+        let c: Catalogue = serde_json::from_value(json!({ "rev": 1, "tabs": tabs })).unwrap();
+        let global = UiConfig::default().global;
+        let go = |from: &str, key| {
+            let p = Pages::of(&c, &from.into(), &Surface::Tui, &global, &[]);
+            assert_eq!(p.pages.len(), 11);
+            p.go(key, &global).unwrap().0.clone()
+        };
+        assert_eq!(go("p1", "9"), "p9");
+        assert_eq!(go("p9", "]"), "p10");
+        assert_eq!(go("p1", "["), "p11");
+    }
+
+    #[test]
+    fn only_the_pages_of_this_surface_count() {
+        let mut c = catalogue();
+        c.tabs.retain(|t| t.id.0 != "c");
+        for t in &mut c.tabs {
+            if t.id.0 == "b" {
+                t.surfaces = vec![Surface::Gui];
+            }
+        }
+        let global = UiConfig::default().global;
+        let on = |surface| {
+            Pages::of(&c, &"a".into(), &surface, &global, &[])
+                .pages
+                .len()
+        };
+        assert_eq!((on(Surface::Tui), on(Surface::Gui)), (0, 2));
+    }
 }

@@ -251,4 +251,79 @@ mod tests {
             assert!(problems[0].contains(problem), "{written}: {problems:?}");
         }
     }
+
+    /// Everything `arranged` would report as unplaced, placed.
+    const REST: &str = r#""page:tasks:tasks", "page:reviews:requests", "page:reviews:runs""#;
+
+    #[test]
+    fn a_tab_without_pages_is_none() {
+        let (tabs, problems) = arranged(&format!(r#"(title: "E", pages: []), {REST}"#));
+        assert_eq!(
+            tabs,
+            [
+                "(t)=tasks:tasks",
+                "(r)=reviews:requests",
+                "()=reviews:runs",
+                "(p)=prs:prs"
+            ]
+        );
+        assert_eq!(problems, [""; 0]);
+    }
+
+    #[test]
+    fn a_page_twice_in_one_tab_shows_once() {
+        let (tabs, problems) = arranged(
+            r#"(title: "P", pages: ["page:prs:prs", "page:prs:prs"]), "page:tasks:tasks""#,
+        );
+        assert_eq!(tabs[0], "P(p)=prs:prs");
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("placed twice"), "{problems:?}");
+    }
+
+    #[test]
+    fn a_written_key_beats_the_one_a_package_wishes_for() {
+        // `prs` comes first and would like `p` itself.
+        let (tabs, problems) = arranged(
+            r#""page:prs:prs", (title: "Mine", key: "p", pages: ["page:tasks:tasks"]),
+               "page:reviews:requests", "page:reviews:runs""#,
+        );
+        assert_eq!(tabs[..2], ["()=prs:prs", "Mine(p)=tasks:tasks"]);
+        assert_eq!(problems, [""; 0]);
+    }
+
+    #[test]
+    fn equal_positions_go_by_name_whatever_the_order_offered() {
+        let page = |package: &str| Offered {
+            package: package.into(),
+            page: "main".into(),
+            position: 5,
+            shortcut: None,
+        };
+        for names in [["a", "b", "c"], ["c", "a", "b"]] {
+            let (placed, _) = arrange(&[], &names.map(page));
+            let pages: Vec<_> = placed.into_iter().flat_map(|t| t.pages).collect();
+            assert_eq!(pages, ["a:main", "b:main", "c:main"], "{names:?}");
+        }
+    }
+
+    #[test]
+    fn a_package_that_comes_back_has_its_place_again() {
+        let tabs = [r#""page:tasks:tasks""#, r#""page:prs:prs""#].join(",");
+        let root: RootConfig = crate::files::ron_options()
+            .from_str(&format!("(tabs: [{tabs}])"))
+            .unwrap();
+        let tabs = root.tabs.unwrap();
+        let all = offered();
+        let before = arrange(&tabs, &all);
+        let without: Vec<_> = all
+            .iter()
+            .filter(|o| o.package != "tasks")
+            .cloned()
+            .collect();
+        let (placed, problems) = arrange(&tabs, &without);
+        assert_eq!(placed[0].pages, ["prs:prs"]);
+        assert!(problems[0].contains("no running package has `page:tasks:tasks`"));
+        assert_eq!(arrange(&tabs, &all), before);
+        assert_eq!(arrange(&tabs, &[]).0, []);
+    }
 }

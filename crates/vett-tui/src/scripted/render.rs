@@ -31,6 +31,8 @@ pub struct Ctx<'a> {
     pub ui: &'a FormUi,
     /// The whole tree (form focus is indexed over it).
     pub root: &'a TuiWidget,
+    /// Forms whose action runs, and what to say in place of their button.
+    pub busy: &'a BTreeMap<String, String>,
     pub now: jiff::Timestamp,
 }
 
@@ -43,6 +45,8 @@ pub struct Drawn {
     pub body: Rect,
     /// What can be clicked, in drawing order: the last one at a point is on top.
     pub hits: Vec<Hit>,
+    /// Texts drawn that may scroll.
+    scrolls: usize,
 }
 
 impl Drawn {
@@ -146,8 +150,25 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
                 ],
             )
             .areas(area);
-            render(&a.0, ra, buf, cx, out);
-            render(&b.0, rb, buf, cx, out);
+            for (side, area) in [(&a.0, ra), (&b.0, rb)] {
+                let before = out.hits.len();
+                render(side, area, buf, cx, out);
+                // Over a pane of its own the wheel never moves the table beside it: anywhere
+                // there it scrolls the pane's first text that has more to show.
+                if !side.has_table() {
+                    let scrolls = |h: &&Hit| matches!(h.click, Click::Scroll { .. });
+                    let first = out.hits[before..].iter().find(scrolls);
+                    let click = first.map_or(
+                        Click::Scroll {
+                            key: String::new(),
+                            at: 0,
+                            max: 0,
+                        },
+                        |h| h.click.clone(),
+                    );
+                    out.hits.insert(before, Hit { area, click });
+                }
+            }
         }
         TuiWidget::Table {
             columns,
@@ -208,11 +229,20 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
                 .into();
             line.render(area, buf);
         }
-        TuiWidget::Markdown { text } => Paragraph::new(markdown(text))
-            .wrap(Wrap { trim: false })
-            .render(area, buf),
+        TuiWidget::Markdown { text } => {
+            let text = markdown(text);
+            if overflows(&text, area) {
+                scroll(w, None, area, buf, cx, out);
+            } else {
+                let p = Paragraph::new(text).wrap(Wrap { trim: false });
+                p.render(area, buf);
+            }
+        }
         TuiWidget::Badge { text, tone } => {
             Line::from(RSpan::styled(format!(" {text} "), badge_style(*tone))).render(area, buf);
+        }
+        TuiWidget::Kv { pairs } if area.height >= SCROLLS && pairs.len() > area.height.into() => {
+            scroll(w, None, area, buf, cx, out);
         }
         TuiWidget::Kv { pairs } => kv(pairs, area, buf),
         TuiWidget::Progress { value, label } => {
@@ -278,7 +308,7 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
                 height: max_height.map_or(area.height, |m| m.min(area.height)),
                 ..area
             };
-            scroll(&child.0, offset.unwrap_or(0), area, buf, cx, out);
+            scroll(&child.0, *offset, area, buf, cx, out);
         }
         TuiWidget::Card {
             title,
@@ -515,14 +545,33 @@ fn tabs(
     }
 }
 
+/// Text in fewer rows than this is a line or two of a layout, cut rather than scrolled.
+const SCROLLS: u16 = 3;
+
+/// Whether wrapped `text` may need more rows than `area` has. It may say so for text that
+/// just fits (words wrap early): then [`scroll`] finds nothing to scroll.
+fn overflows(text: &Text<'_>, area: Rect) -> bool {
+    let width = usize::from(area.width).max(1);
+    let rows = |l: &Line| match l.width() {
+        w if w <= width => 1,
+        w => 2 * w.div_ceil(width),
+    };
+    area.height >= SCROLLS && text.lines.iter().map(rows).sum::<usize>() > usize::from(area.height)
+}
+
+/// Draws `child` from the row the person scrolled to, else from `offset`.
 fn scroll(
     child: &TuiWidget,
-    offset: u16,
+    offset: Option<u16>,
     area: Rect,
     buf: &mut Buffer,
     cx: &Ctx<'_>,
     out: &mut Drawn,
 ) {
+    // Another row's text is another one, and starts at its top.
+    let row = cx.model.focused.map_or("", |r| r.id.0.as_str());
+    let key = format!("{row}#{}", out.scrolls);
+    out.scrolls += 1;
     let width = area.width.saturating_sub(1).max(1);
     let mut tmp = Buffer::empty(Rect::new(0, 0, width, SCROLL_ROWS));
     let table = out.table_height;
@@ -536,14 +585,21 @@ fn scroll(
         .rev()
         .find(|y| !blank(*y))
         .map_or(0, |y| y + 1);
-    let offset = offset.min(content.saturating_sub(area.height));
+    let max = content.saturating_sub(area.height);
+    let scrolled = cx.ui.scrolls.get(&key).copied();
+    let offset = scrolled.or(offset).unwrap_or(0).min(max);
     for y in 0..area.height.min(content.saturating_sub(offset)) {
         for x in 0..width.min(area.width) {
             buf[(area.x + x, area.y + y)] = tmp[(x, y + offset)].clone();
         }
     }
     // The child was drawn elsewhere: move its clicks to where its rows ended up.
-    for mut h in out.hits.split_off(before) {
+    let of_child = out.hits.split_off(before);
+    if max > 0 {
+        let at = offset;
+        out.hit(area, Click::Scroll { key, at, max });
+    }
+    for mut h in of_child {
         let top = h.area.y.max(offset);
         let bottom = h.area.bottom().min(offset.saturating_add(area.height));
         h.area = Rect::new(
@@ -1485,6 +1541,12 @@ fn form(
         lines.push(Line::from(line));
     }
     lines.push(Line::default());
+    if let Some(progress) = cx.busy.get(id) {
+        lines.push(Line::from(progress.clone().yellow()));
+        lines.push(Line::from("esc: hide this, the action goes on".dim()));
+        Paragraph::new(lines).render(area, buf);
+        return;
+    }
     let mut button = RSpan::from(format!("[ {submit} ]")).bold();
     if cx.ui.is_focused(cx.root, id, Target::Submit) {
         button = button.style(CURSOR.bold());

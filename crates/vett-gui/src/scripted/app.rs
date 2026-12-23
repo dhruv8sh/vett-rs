@@ -479,15 +479,21 @@ impl ScriptedApp {
             .iter()
             .filter(|t| t.at.elapsed() < Duration::from_secs(TOAST_SECS))
             .collect();
-        if live.is_empty() {
+        let progress = self.frame.progress.as_ref();
+        if live.is_empty() && progress.is_none() {
             return;
         }
-        ctx.request_repaint_after(Duration::from_millis(16));
+        if !live.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
         egui::Area::new(egui::Id::unique("scripted-toasts"))
             .anchor(egui::Align2::RIGHT_BOTTOM, [-20.0, -20.0])
             .order(egui::Order::Foreground)
             .show(ctx, |ui| {
                 ui.with_layout(egui::Layout::top_down(egui::Align::Max), |ui| {
+                    if let Some(text) = progress {
+                        progress_pill(ui, text);
+                    }
                     for t in live {
                         let age = t.at.elapsed().as_secs_f32();
                         let enter = ease_out(age / 0.25);
@@ -730,6 +736,21 @@ impl ScriptedApp {
                 });
             });
     }
+}
+
+/// What runs right now, above the toasts for as long as it does.
+fn progress_pill(ui: &mut Ui, text: &str) {
+    egui::Frame::new()
+        .fill(theme::bg3())
+        .stroke(egui::Stroke::new(1.0, theme::line_hi()))
+        .corner_radius(12)
+        .inner_margin(egui::Margin::symmetric(14, 10))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(RichText::new(text).color(theme::text()));
+            });
+        });
 }
 
 fn spawn(command: &[std::ffi::OsString]) -> Option<()> {

@@ -24,12 +24,13 @@ use vett_protocol::{
     ServerMsg, Severity, Surface, TabId, TabInfo, Value,
 };
 use vett_view::{
-    Confirmation, Effect, Feeds, FormField, Input, Move, Pages, Scope, TabView, UiConfig,
-    ViewError, ViewEvent, ViewHost,
+    Confirmation, Effect, Feeds, FormField, Input, Move, Pages, Progress, Scope, TabView, UiConfig,
+    ViewError, ViewEvent, ViewHost, in_progress,
 };
 
 use super::form::{
-    FormUi, Popup, Target, field_value, focusables, form_fields, insert_char, remove_char,
+    Focusable, FormUi, Popup, Target, field_value, focusables, form_fields, insert_char,
+    remove_char,
 };
 use super::keys::key_name;
 use super::mouse::{self, Click, Hit};
@@ -169,6 +170,8 @@ pub struct ScriptedApp {
     view_confirm: Option<Confirmation>,
     /// A command a package asked for, waiting for its tab's rows.
     pending_command: Option<(TabId, String, Json)>,
+    /// What packages run by themselves; [`ScriptedApp::pending`] has the rest.
+    running: Progress,
 }
 
 impl ScriptedApp {
@@ -199,6 +202,7 @@ impl ScriptedApp {
             ui: UiConfig::default(),
             view_confirm: None,
             pending_command: None,
+            running: Progress::default(),
         }
     }
 
@@ -614,6 +618,10 @@ impl ScriptedApp {
                 }
                 out
             }
+            ViewEvent::Running { title, on } => {
+                self.running.set(&title, on);
+                Vec::new()
+            }
             // The runtime rebuilds the views when they differ.
             ViewEvent::Changed => {
                 self.refresh().await;
@@ -1008,8 +1016,12 @@ impl ScriptedApp {
                 })
                 .await
             }
-            MouseEventKind::ScrollUp => self.wheel(KeyCode::Up, on).await,
-            MouseEventKind::ScrollDown => self.wheel(KeyCode::Down, on).await,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let on = mouse::under_wheel(hits, ev.column, ev.row);
+                let up = ev.kind == MouseEventKind::ScrollUp;
+                self.wheel(if up { KeyCode::Up } else { KeyCode::Down }, on)
+                    .await
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 let on = on.cloned().unwrap_or(Click::Nothing);
                 self.click(on, ev).await
@@ -1019,7 +1031,7 @@ impl ScriptedApp {
     }
 
     /// The wheel moves like the arrow keys: over the table always its cursor, even while a
-    /// form has focus.
+    /// form has focus. Over a pane beside it, it scrolls the pane.
     async fn wheel(&mut self, code: KeyCode, on: Option<&Click>) -> Vec<Out> {
         match (&self.mode, on) {
             // Any key answers or closes these; scrolling must not.
@@ -1027,6 +1039,23 @@ impl ScriptedApp {
                 Mode::Confirm { .. } | Mode::ViewConfirm { .. } | Mode::Preview { .. } | Mode::Help,
                 _,
             ) => Vec::new(),
+            (Mode::Normal | Mode::Query { .. }, Some(Click::Scroll { key, at, max })) => {
+                let to = if code == KeyCode::Up {
+                    at.saturating_sub(WHEEL_ROWS)
+                } else {
+                    at.saturating_add(WHEEL_ROWS).min(*max)
+                };
+                if let Some(tab) = self.active.as_ref().and_then(|a| self.tabs.get_mut(a))
+                    && *max > 0
+                {
+                    // Only the shown row's places are kept.
+                    let row = key.rsplit_once('#').map_or("", |(row, _)| row);
+                    let same = |k: &String| k.rsplit_once('#').is_some_and(|(r, _)| r == row);
+                    tab.ui.scrolls.retain(|k, _| same(k));
+                    tab.ui.scrolls.insert(key.clone(), to);
+                }
+                Vec::new()
+            }
             (Mode::Normal, Some(Click::Row(_) | Click::Check(_))) => {
                 let name = if code == KeyCode::Up { "up" } else { "down" };
                 self.plain_key(name).await
@@ -1049,8 +1078,14 @@ impl ScriptedApp {
         {
             return Vec::new();
         }
+        // A popup whose action runs takes nothing but its `esc`.
+        let leaves = matches!(&click, Click::Tab(_) | Click::Dialog(_))
+            || matches!(&click, Click::Key(k) if k == "esc");
+        if !leaves && self.mode == Mode::Normal && self.popup_busy() {
+            return Vec::new();
+        }
         match click {
-            Click::Nothing => {}
+            Click::Nothing | Click::Scroll { .. } => {}
             Click::Tab(id) => return self.switch(&id).await,
             Click::Key(k) => return self.plain_key(&k).await,
             Click::Shell(k) => return self.shell_key(&k).await,
@@ -1371,6 +1406,26 @@ impl ScriptedApp {
         self.refresh().await;
     }
 
+    // ---- actions in progress ----
+
+    /// The forms of `tab` whose action runs, and what each says meanwhile.
+    fn busy_forms(&self, tab: &TabId) -> BTreeMap<String, String> {
+        let of_tab = self.pending.values().filter(|p| p.tab == *tab);
+        of_tab
+            .filter_map(|p| Some((p.form.clone()?, in_progress(&p.action))))
+            .collect()
+    }
+
+    /// Whether the active tab shows a popup whose action runs: it takes nothing but `esc`.
+    fn popup_busy(&self) -> bool {
+        let Some((id, Ok(tree))) = self.active.as_ref().zip(self.active_tab().map(|t| &t.tree))
+        else {
+            return false;
+        };
+        let busy = self.busy_forms(id);
+        tree.popup_forms().iter().any(|f| busy.contains_key(*f))
+    }
+
     // ---- forms ----
 
     /// Keys for the focused form field. `None`: the form does not have focus or let the key
@@ -1382,9 +1437,25 @@ impl ScriptedApp {
     )]
     async fn form_key(&mut self, ev: KeyEvent, name: &str) -> Option<Vec<Out>> {
         let id = self.active.clone()?;
+        let popup_busy = self.popup_busy();
+        let busy = self.busy_forms(&id);
         let tab = self.tabs.get_mut(&id)?;
         let Ok(tree) = &tab.tree else { return None };
         let tree = tree.clone();
+        if popup_busy {
+            // The view closes its popup; the action goes on.
+            if name == "esc" {
+                tab.ui.focus = None;
+                return None;
+            }
+            return Some(Vec::new());
+        }
+        let in_busy = |f: &Focusable| busy.contains_key(&f.form);
+        if !matches!(name, "tab" | "shift+tab" | "esc")
+            && tab.ui.focused(&tree).as_ref().is_some_and(in_busy)
+        {
+            return Some(Vec::new());
+        }
         if tab.ui.focus.is_none() {
             // Tab steps into the form when one is shown.
             if name == "tab" && !tree.forms().is_empty() {
@@ -2013,6 +2084,11 @@ impl ScriptedApp {
                     values: &values,
                     ui: &tab.ui,
                     root: tree,
+                    busy: &self
+                        .active
+                        .as_ref()
+                        .map(|t| self.busy_forms(t))
+                        .unwrap_or_default(),
                     now: self.now,
                 };
                 render::render(tree, area, frame.buffer_mut(), &cx, drawn);
@@ -2038,13 +2114,20 @@ impl ScriptedApp {
     }
 
     fn status_line(&self) -> Line<'static> {
-        if let Some(n) = &self.notice {
+        let notice = self.notice.as_ref().map(|n| {
             let s = Span::from(n.text.clone());
-            return Line::from(match n.kind {
+            match n.kind {
                 NoticeKind::Info => s,
                 NoticeKind::Success => s.green(),
                 NoticeKind::Error => s.red(),
-            });
+            }
+        });
+        let actions = self.pending.values().map(|p| p.action.as_str());
+        let progress = self.running.text(actions).map(|t| Span::from(t).yellow());
+        match (notice, progress) {
+            (None, None) => {}
+            (Some(n), Some(p)) => return Line::from(vec![p, Span::from("  "), n]),
+            (Some(s), None) | (None, Some(s)) => return Line::from(s),
         }
         if let Some(p) = &self.prefix {
             return Line::from(format!("{p} …").dim());
@@ -2118,6 +2201,8 @@ impl ScriptedApp {
     }
 }
 
+/// Rows one turn of the wheel scrolls a text.
+const WHEEL_ROWS: u16 = 3;
 /// Cells around each name in the page switcher.
 const PAGE_PAD: usize = 3;
 /// A terminal this high has a line to spare under the page switcher.

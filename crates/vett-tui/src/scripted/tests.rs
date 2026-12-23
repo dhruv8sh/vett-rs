@@ -19,7 +19,7 @@ use vett_protocol::{
     Schema, ServerMsg, Severity, Surface, TabId, TabInfo, Value, ValueKind,
 };
 use vett_view::testing::{Fake, Views};
-use vett_view::{KeyHelp, TabView, ViewHost, ViewInput};
+use vett_view::{KeyHelp, TabView, ViewEvent, ViewHost, ViewInput};
 
 use super::form::FormUi;
 use super::render::{self, Ctx, Drawn, duration, value_text};
@@ -152,6 +152,7 @@ fn draw_tree(
         values: &values,
         ui,
         root: tree,
+        busy: &BTreeMap::new(),
         now: now(),
     };
     let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
@@ -2117,6 +2118,7 @@ async fn a_long_hints_line_never_overflows_a_narrow_screen() {
             values: &values,
             ui: &ui,
             root: &tree,
+            busy: &BTreeMap::new(),
             now: now(),
         };
         // Drawn into a 20-wide area of the 30-wide screen: nothing may land past it.
@@ -2933,4 +2935,244 @@ async fn the_switcher_counts_the_rows_of_loaded_pages() {
     let line = line_text(&buf, 1);
     assert!(line.contains("2 Rest (2)"), "{line}");
     assert!(!line.contains("Items ("), "still loading: {line}");
+}
+
+// ------------------------------------------------------------------ actions in progress
+
+/// A popup with a form over a table; `x` closes nothing, `esc` closes the popup.
+fn popup_view() -> Fake {
+    let mut view = Fake::new(|i| {
+        let table = json!({ "type": "table" });
+        if i.state["open"] != json!(true) {
+            return Ok(table);
+        }
+        Ok(
+            json!({ "type": "overlay", "title": "Start a review", "child": table, "top":
+            { "type": "form", "id": "start",
+              "fields": [{ "key": "note", "label": "Note", "kind": "text" }],
+              "submit": { "label": "Start", "action": "review.start" } } }),
+        )
+    })
+    .keys(
+        &[("o", "open"), ("esc", "close"), ("x", "other")],
+        |key, _| {
+            Ok(match key {
+                "o" => json!({ "state": { "open": true } }),
+                "esc" => json!({ "state": { "open": false } }),
+                _ => json!({ "action": "other" }),
+            })
+        },
+    );
+    view.on_result = |_, result| Ok(json!({ "state": { "open": result["ok"] != json!(true) } }));
+    view
+}
+
+/// The popup, submitted: the app and the request it sent.
+async fn submitted() -> (Harness, RequestId) {
+    let mut h = app_over(tui(&[("items", popup_view())])).await;
+    h.app
+        .connect(catalogue(1, vec![info("items", 0)]), Vec::new())
+        .await;
+    h.app
+        .server(ServerMsg::Snapshot(snap("items", 1, vec![row("a", "p")])))
+        .await;
+    h.app.key(key('o')).await;
+    h.app.key(code(KeyCode::Tab)).await;
+    let out = h.app.key(code(KeyCode::Enter)).await;
+    let ClientMsg::Action(req) = sent(&out)[0] else {
+        panic!("{out:?}\n{}", screen(&app_screen(&h.app, 80, 20).0))
+    };
+    let id = req.id;
+    (h, id)
+}
+
+fn text_of(h: &Harness) -> String {
+    screen(&app_screen(&h.app, 100, 24).0)
+}
+
+const STARTING: &str = "review.start: in progress…";
+
+#[tokio::test]
+async fn a_submitted_popup_stays_open_and_takes_nothing_until_it_is_answered() {
+    let (mut h, id) = submitted().await;
+    let s = text_of(&h);
+    assert!(s.contains("Start a review") && s.contains(STARTING), "{s}");
+    assert!(!s.contains("[ Start ]"), "nothing to press twice: {s}");
+    for k in [code(KeyCode::Enter), key('x'), key('q'), key(' ')] {
+        nothing(&h.app.key(k).await);
+    }
+    nothing(&click(&mut h.app, "Note").await);
+    assert_eq!(
+        h.app
+            .active_tab()
+            .unwrap()
+            .view
+            .form_values("start")
+            .get("note"),
+        None,
+        "nothing was typed"
+    );
+    // Refused: the popup is as it was, and can be sent again.
+    let error = vett_engine::PrimError::new(vett_engine::ErrKind::InvalidArgs, "no");
+    h.app
+        .server(respond(id, ActionOutcome::Failed { error }))
+        .await;
+    let s = text_of(&h);
+    assert!(s.contains("[ Start ]") && !s.contains(STARTING), "{s}");
+    let out = h.app.key(code(KeyCode::Enter)).await;
+    let ClientMsg::Action(again) = sent(&out)[0] else {
+        panic!("{out:?}")
+    };
+    h.app
+        .server(respond(
+            again.id,
+            ActionOutcome::Done { result: Json::Null },
+        ))
+        .await;
+    let s = text_of(&h);
+    assert!(
+        !s.contains("Start a review") && !s.contains(STARTING),
+        "{s}"
+    );
+}
+
+#[tokio::test]
+async fn esc_hides_a_busy_popup_and_the_status_line_goes_on_saying_so() {
+    let (mut h, id) = submitted().await;
+    h.app.key(code(KeyCode::Esc)).await;
+    let s = text_of(&h);
+    assert!(!s.contains("Start a review"), "{s}");
+    assert!(s.contains(STARTING), "{s}");
+    h.app
+        .server(respond(id, ActionOutcome::Done { result: Json::Null }))
+        .await;
+    let s = text_of(&h);
+    assert!(
+        s.contains("review.start: done") && !s.contains(STARTING),
+        "{s}"
+    );
+}
+
+#[tokio::test]
+async fn a_confirmed_popup_is_busy_again() {
+    let (mut h, id) = submitted().await;
+    let asks = ActionOutcome::NeedsConfirmation {
+        preview: json!({}),
+        token: ConfirmToken("t".into()),
+    };
+    h.app.server(respond(id, asks)).await;
+    assert!(!text_of(&h).contains(STARTING), "waits for the person");
+    let out = h.app.key(key('y')).await;
+    assert!(matches!(sent(&out)[..], [ClientMsg::Confirm(_)]), "{out:?}");
+    let s = text_of(&h);
+    assert!(s.contains("Start a review") && s.contains(STARTING), "{s}");
+    nothing(&h.app.key(code(KeyCode::Enter)).await);
+}
+
+#[tokio::test]
+async fn losing_the_daemon_frees_the_popup() {
+    let (mut h, _) = submitted().await;
+    h.app.disconnect();
+    let s = text_of(&h);
+    assert!(s.contains("[ Start ]") && !s.contains(STARTING), "{s}");
+}
+
+#[tokio::test]
+async fn a_packages_own_command_shows_while_it_runs() {
+    let mut h = connected().await;
+    let running = |on| ViewEvent::Running {
+        title: "task.finish".into(),
+        on,
+    };
+    h.app.view_event(running(true)).await;
+    assert!(text_of(&h).contains("task.finish: in progress…"));
+    h.app.view_event(running(false)).await;
+    assert!(!text_of(&h).contains("in progress"));
+}
+
+// ------------------------------------------------------------------ scrolling a pane
+
+/// A table beside a review: its title over a summary of `row` too long for the pane.
+fn review_view() -> Fake {
+    Fake::new(|i| {
+        let id = i.model.focused.map_or("none", |r| r.id.0.as_str());
+        let summary: Vec<String> = (1..=60).map(|n| format!("- {id} point {n}")).collect();
+        Ok(json!({ "type": "split", "dir": "h", "ratio": 0.5,
+            "a": { "type": "block", "title": "Runs", "child": { "type": "table" } },
+            "b": { "type": "block", "title": "Review", "child":
+                { "type": "col", "sizes": [{ "len": 1 }, { "fill": 1 }], "children": [
+                    { "type": "text", "text": "the title" },
+                    { "type": "markdown", "text": summary.join("\n") } ] } } }))
+    })
+}
+
+async fn reviewing() -> Harness {
+    let mut h = app_over(tui(&[("items", review_view())])).await;
+    h.app
+        .connect(catalogue(1, vec![info("items", 0)]), Vec::new())
+        .await;
+    let rows = vec![row("a", "p"), row("b", "p"), row("c", "p")];
+    h.app
+        .server(ServerMsg::Snapshot(snap("items", 1, rows)))
+        .await;
+    h
+}
+
+async fn wheel(h: &mut Harness, down: bool, over: &str) {
+    let kind = if down {
+        MouseEventKind::ScrollDown
+    } else {
+        MouseEventKind::ScrollUp
+    };
+    nothing(&mouse_at(&mut h.app, kind, over, 0, KeyModifiers::NONE).await);
+}
+
+#[tokio::test]
+async fn the_wheel_over_a_review_scrolls_it_and_leaves_the_highlight() {
+    let mut h = reviewing().await;
+    assert!(text_of(&h).contains("a point 1 "), "{}", text_of(&h));
+    wheel(&mut h, true, "a point 2").await;
+    let s = text_of(&h);
+    assert!(s.contains("the title") && !s.contains("a point 1 "), "{s}");
+    assert_eq!(cursor(&h.app), Some(0));
+    // Anywhere over the pane does it, here its title.
+    wheel(&mut h, false, "the title").await;
+    assert!(text_of(&h).contains("a point 1 "));
+    wheel(&mut h, false, "a point 2").await;
+    assert!(text_of(&h).contains("a point 1 "), "stops at the top");
+    for _ in 0..60 {
+        wheel(&mut h, true, "the title").await;
+    }
+    let s = text_of(&h);
+    assert!(s.contains("a point 60"), "stops at the end: {s}");
+    wheel(&mut h, false, "a point 60").await;
+    assert!(!text_of(&h).contains("a point 60"), "one turn back shows");
+    assert_eq!(cursor(&h.app), Some(0));
+}
+
+#[tokio::test]
+async fn the_wheel_over_the_table_still_moves_and_another_review_starts_at_its_top() {
+    let mut h = reviewing().await;
+    wheel(&mut h, true, "a point 2").await;
+    wheel(&mut h, true, "Name").await;
+    assert_eq!(cursor(&h.app), Some(1));
+    assert!(text_of(&h).contains("b point 1 "), "{}", text_of(&h));
+}
+
+#[tokio::test]
+async fn a_pane_that_fits_does_not_pass_the_wheel_to_the_table() {
+    let mut h = reviewing().await;
+    // Tall enough for all of it.
+    let hits = app_screen(&h.app, 100, 80).1.hits;
+    let (buf, _) = app_screen(&h.app, 100, 80);
+    let (column, row) = find_text(&buf, "a point 2").unwrap();
+    let ev = MouseEvent {
+        kind: MouseEventKind::ScrollDown,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    };
+    nothing(&h.app.mouse(ev, &hits).await);
+    assert_eq!(cursor(&h.app), Some(0));
+    assert!(screen(&app_screen(&h.app, 100, 80).0).contains("a point 1 "));
 }

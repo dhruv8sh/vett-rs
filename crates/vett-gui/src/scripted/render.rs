@@ -1463,7 +1463,11 @@ fn table_cell(
 #[allow(clippy::too_many_lines, reason = "one arm per field kind")]
 fn form(ui: &mut Ui, id: &str, fields: &[Field], submit: &Submit, cx: &mut Cx<'_>) {
     let values = cx.frame.forms.get(id).cloned().unwrap_or_default();
+    let busy = cx.frame.busy_forms.get(id);
     ui.push_id(("form", id), |ui| {
+        if busy.is_some() {
+            ui.disable();
+        }
         ui.set_max_width(520.0_f32.min(ui.available_width()));
         {
             for f in fields {
@@ -1555,6 +1559,13 @@ fn form(ui: &mut Ui, id: &str, fields: &[Field], submit: &Submit, cx: &mut Cx<'_
     if let Some(e) = cx.frame.form_errors.get(id) {
         c::alert(ui, c::Tone::Danger, e);
         ui.add_space(c::space::SM);
+    }
+    if let Some(progress) = busy {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(RichText::new(progress).color(theme::text2()));
+        });
+        return;
     }
     if ui
         .add(Button::primary(&submit.label).icon(Icon::Check))
@@ -2142,5 +2153,23 @@ mod tests {
         }
         let (_, out, _) = draw(&f, wheel_at(egui::pos2(-50.0, -50.0), Line, -1.0));
         assert_eq!(out, [], "elsewhere");
+    }
+
+    #[test]
+    fn a_busy_form_says_so_and_cannot_be_sent() {
+        let form = json!({ "type": "form", "id": "f",
+            "fields": [{ "key": "on", "label": "Draft", "kind": "check" }],
+            "submit": { "label": "Start", "action": "go" } });
+        let mut f = frame_with(&form);
+        let (send, tick) = (find(&f, "Start"), find(&f, "Draft"));
+        let (_, out, _) = draw(&f, click_at(tick, egui::Modifiers::NONE));
+        assert_eq!(out.len(), 1, "{out:?}");
+        f.busy_forms.insert("f".into(), "go: in progress…".into());
+        for at in [send, tick] {
+            let (text, out, _) = draw(&f, click_at(at, egui::Modifiers::NONE));
+            assert!(text.iter().any(|t| t == "go: in progress…"), "{text:?}");
+            assert!(!text.iter().any(|t| t == "Start"), "{text:?}");
+            assert_eq!(out, []);
+        }
     }
 }

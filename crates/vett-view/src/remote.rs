@@ -7,7 +7,7 @@
 //! wait for drawings at all: it repaints many times a second, so showing the last one for a
 //! moment looks better than a switch or a cursor that hesitates.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -62,6 +62,8 @@ pub enum ViewEvent {
     },
     /// Packages started, stopped or changed.
     Changed,
+    /// A command that did not answer at once is running, or (`on: false`) ended.
+    Running { title: String, on: bool },
 }
 
 /// What a package would do if the person agrees.
@@ -300,7 +302,8 @@ struct RemoteView {
     arity: HashMap<String, String>,
     render: Arc<Mutex<Render>>,
     /// Commands still being answered.
-    busy: Arc<Mutex<HashSet<String>>>,
+    /// `true`: the frontend was told that it runs.
+    busy: Arc<Mutex<HashMap<String, bool>>>,
 }
 
 impl RemoteView {
@@ -387,14 +390,16 @@ impl RemoteView {
         key: Option<String>,
     ) -> Result<Json, PrimError> {
         let marker = request.title();
-        if !lock(&self.busy).insert(marker.clone()) {
-            return Ok(json!({ "notify": format!("{marker}: still working") }));
+        if !self.begin(&marker, false) {
+            return Ok(json!({ "notify": still_working(&marker) }));
         }
+        let named = request.is_command();
         let (tx, mut rx) = oneshot::channel();
         let me = self.clone();
+        let title = marker.clone();
         tokio::spawn(async move {
             let answer = me.clone().answer(request).await;
-            lock(&me.busy).remove(&marker);
+            me.end(&marker);
             if let Err(late) = tx.send(answer) {
                 me.deliver(key, late);
             }
@@ -407,10 +412,44 @@ impl RemoteView {
                 rx.try_recv().ok()
             }
         };
-        match answer {
-            Some(answer) => answer,
-            None => Ok(Json::Null),
+        if answer.is_none() && named {
+            self.announce(&title);
         }
+        answer.unwrap_or(Ok(Json::Null))
+    }
+
+    /// Marks `title` as running; `false`: it already is. `told`: says so at once.
+    fn begin(&self, title: &str, told: bool) -> bool {
+        let mut busy = lock(&self.busy);
+        if busy.contains_key(title) {
+            return false;
+        }
+        busy.insert(title.to_owned(), told);
+        if told {
+            self.running(title, true);
+        }
+        true
+    }
+
+    /// Says that `title` runs, unless it ended meanwhile.
+    fn announce(&self, title: &str) {
+        // Sent under the lock, so that the end cannot overtake it.
+        if let Some(told) = lock(&self.busy).get_mut(title)
+            && !std::mem::replace(told, true)
+        {
+            self.running(title, true);
+        }
+    }
+
+    fn end(&self, title: &str) {
+        if lock(&self.busy).remove(title) == Some(true) {
+            self.running(title, false);
+        }
+    }
+
+    fn running(&self, title: &str, on: bool) {
+        let title = title.to_owned();
+        let _ = self.inner.events.send(ViewEvent::Running { title, on });
     }
 
     /// Passes a late answer on to the frontend.
@@ -466,10 +505,16 @@ impl RemoteView {
                 };
                 let me = self.clone();
                 let title = request.title();
+                let running = title.clone();
                 let confirm = Box::new(move || {
                     let request = request.confirmed();
+                    if !me.begin(&running, true) {
+                        me.deliver(None, Ok(json!({ "notify": still_working(&running) })));
+                        return;
+                    }
                     tokio::spawn(async move {
                         let answer = me.clone().answer(request).await;
+                        me.end(&running);
                         me.deliver(None, answer);
                     });
                 });
@@ -493,7 +538,16 @@ enum Request {
     Result(PackageActionResultReq),
 }
 
+fn still_working(title: &str) -> String {
+    format!("{title}: still working")
+}
+
 impl Request {
+    /// Whether its title names something the person ran.
+    fn is_command(&self) -> bool {
+        matches!(self, Request::Act(_) | Request::Command(_))
+    }
+
     fn view(&self) -> &ViewContext {
         match self {
             Request::Act(r) => &r.view,

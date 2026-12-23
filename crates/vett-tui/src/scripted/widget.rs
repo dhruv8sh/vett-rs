@@ -416,6 +416,20 @@ impl TuiWidget {
         out
     }
 
+    /// The forms in popups.
+    pub fn popup_forms(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        self.walk(&mut |w| {
+            if let TuiWidget::Overlay { top, .. } = w {
+                out.extend(top.0.forms().into_iter().filter_map(|f| match f {
+                    TuiWidget::Form { id, .. } => Some(id.as_str()),
+                    _ => None,
+                }));
+            }
+        });
+        out
+    }
+
     /// The keys the shown canvases take.
     pub fn captured_keys(&self) -> Vec<&str> {
         let mut out = Vec::new();

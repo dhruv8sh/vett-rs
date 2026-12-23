@@ -441,6 +441,17 @@ impl GuiWidget {
         out
     }
 
+    /// The forms in popups.
+    pub fn popup_forms(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        self.walk(&mut |w| {
+            if let GuiWidget::Overlay { top, .. } = w {
+                out.extend(top.0.forms().into_iter().map(|(id, _)| id));
+            }
+        });
+        out
+    }
+
     /// The keys the drawn canvases take.
     pub fn captured_keys(&self) -> Vec<String> {
         let mut out = Vec::new();

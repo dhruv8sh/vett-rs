@@ -278,6 +278,7 @@ impl Screen {
             values: &self.forms,
             ui: &ui,
             root: &widget,
+            busy: &std::collections::BTreeMap::new(),
             now: jiff::Timestamp::now(),
         };
         let mut buf = Buffer::empty(Rect::new(0, 0, WIDTH, HEIGHT));

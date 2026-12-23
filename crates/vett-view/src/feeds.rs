@@ -115,4 +115,34 @@ mod tests {
             [on("a"), on("b")]
         );
     }
+
+    #[test]
+    fn there_and_back_again_asks_for_nothing_twice() {
+        let mut f = started();
+        for page in ["a", "c", "a", "b"] {
+            assert_eq!(f.show(&page.into()), [], "{page} is still loading");
+        }
+        for page in ["a", "b", "c"] {
+            let out = f.has_loaded(&page.into());
+            assert_eq!(out, (page != "b").then(|| off(page)), "{page}");
+        }
+        assert_eq!(f.show(&"a".into()), [off("b"), on("a")]);
+        assert_eq!(f.show(&"b".into()), [off("a"), on("b")]);
+    }
+
+    #[test]
+    fn a_catalogue_without_the_page_that_loads_forgets_it() {
+        let mut f = started();
+        let out = f.restart(&"b".into(), ["b", "c"].map(TabId::from));
+        assert_eq!(out, [on("b"), on("c")]);
+        assert_eq!(f.has_loaded(&"a".into()), None, "a late answer");
+        assert_eq!(f.show(&"c".into()), []);
+    }
+
+    #[test]
+    fn the_active_page_loads_even_when_not_listed() {
+        let mut f = Feeds::default();
+        assert_eq!(f.restart(&"x".into(), ["a".into()]), [on("x"), on("a")]);
+        assert_eq!(Feeds::default().show(&"x".into()), [on("x")]);
+    }
 }

@@ -93,6 +93,12 @@ switcher (under the bar in the TUI, under the header in the desktop app): `[` an
 itself, and the switcher names the pair that works), and a digit picks one. `key` is pressed
 with `ctrl`. Tabs do not nest.
 
+While a form's action runs, vett shows `ACTION: in progress…` in place of its button and the
+form takes no input; in a popup nothing else does either, except `esc`, which hides the popup
+while the action goes on. A package's command that does not answer at once shows the same way
+in the status line (TUI) or a corner of the window. In the TUI, text too long for its pane
+scrolls with the wheel; the pane beside a table never moves the table's highlight.
+
 Without `tabs`, each package has one tab with all its pages; so has a package the list does
 not mention, at the end. A page the list leaves out of a package it does mention is hidden.
 That, an unknown page, a page placed twice and a `key` used twice are reported in the

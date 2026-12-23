@@ -49,6 +49,8 @@ pub enum Click {
     },
     /// Picks an option of the open select list.
     Pick(usize),
+    /// Nothing, but the wheel scrolls: text `key` that shows from row `at` of at most `max`.
+    Scroll { key: String, at: u16, max: u16 },
     /// Input on a canvas whose top left is at `x`, `y`.
     Canvas { x: u16, y: u16 },
 }
@@ -65,6 +67,22 @@ pub fn at(hits: &[Hit], column: u16, row: u16) -> Option<&Click> {
     hits.iter()
         .rev()
         .find(|h| h.area.contains(p))
+        .map(|h| &h.click)
+}
+
+/// What the wheel turns over at `column`, `row`: what can be clicked there does not matter,
+/// only what moves or scrolls.
+pub fn under_wheel(hits: &[Hit], column: u16, row: u16) -> Option<&Click> {
+    let p = Position::new(column, row);
+    let passes = |c: &Click| {
+        matches!(
+            c,
+            Click::Key(_) | Click::Shell(_) | Click::Effect(_) | Click::Page { .. }
+        )
+    };
+    hits.iter()
+        .rev()
+        .find(|h| h.area.contains(p) && !passes(&h.click))
         .map(|h| &h.click)
 }
 

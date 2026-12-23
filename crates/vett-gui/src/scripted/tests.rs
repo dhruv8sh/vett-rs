@@ -12,8 +12,8 @@ use vett_protocol::{
     ModelDelta, ModelSnapshot, RequestId, Row, RowOp, Schema, ServerMsg, Surface, TabId, TabInfo,
     ValueKind,
 };
-use vett_view::Launch;
 use vett_view::testing::{Fake, Views};
+use vett_view::{Launch, ViewEvent};
 
 use super::launch::{Launcher, Resolved, Spawn, Spawned, SystemLauncher};
 use super::shell::{Body, Command, HostFactory, Level, Overlay, Shell, UiEffect};
@@ -1791,4 +1791,102 @@ async fn a_page_is_drawn_once_loaded_before_anyone_goes_there() {
         .await;
     s.server(ServerMsg::Snapshot(snap("other", 1, &[]))).await;
     assert_eq!(DRAWN.load(Relaxed), 1);
+}
+
+/// A popup with a form and a button over a table; `esc` closes it.
+fn popup_view() -> Fake {
+    Fake::new(|i| {
+        let table = json!({ "type": "table" });
+        if i.state["open"] != json!(true) {
+            return Ok(table);
+        }
+        Ok(
+            json!({ "type": "overlay", "title": "Start a review", "child": table, "top":
+            { "type": "form", "id": "start",
+              "fields": [{ "key": "note", "label": "Note", "kind": "text" }],
+              "submit": { "label": "Start", "action": "review.start" } } }),
+        )
+    })
+    .keys(&[("o", ""), ("esc", ""), ("x", "")], |key, _| {
+        Ok(match key {
+            "o" => json!({ "state": { "open": true } }),
+            "esc" => json!({ "state": { "open": false } }),
+            _ => json!({ "action": "other" }),
+        })
+    })
+}
+
+async fn submitted() -> (Shell, RequestId) {
+    let mut s = shell_over(&[("items", popup_view())], FakeLauncher::new());
+    s.connected(catalogue(1, &[("items", 0)]), Vec::new()).await;
+    s.server(ServerMsg::Snapshot(snap("items", 1, &[("a", "p")])))
+        .await;
+    s.command(Command::Key("o".into())).await;
+    s.frame().await;
+    s.take_outbox();
+    s.command(submit()).await;
+    let id = action_id(&s.take_outbox());
+    (s, id)
+}
+
+fn submit() -> Command {
+    Command::FormSubmit {
+        form: "start".into(),
+        action: "review.start".into(),
+        args: Json::Null,
+    }
+}
+
+const STARTING: &str = "review.start: in progress…";
+
+#[tokio::test]
+async fn a_submitted_popup_takes_nothing_until_it_is_answered() {
+    let (mut s, id) = submitted().await;
+    let f = s.frame().await;
+    assert_eq!(f.busy_forms["start"], STARTING);
+    assert_eq!(f.progress.as_deref(), Some(STARTING));
+    let typed = Command::FormSet {
+        form: "start".into(),
+        key: "note".into(),
+        value: json!("late"),
+    };
+    let button = Command::Button(json!({ "action": "other" }));
+    for c in [submit(), typed, button, Command::Key("x".into())] {
+        s.command(c.clone()).await;
+        assert_eq!(s.take_outbox(), [], "{c:?}");
+    }
+    assert_eq!(s.frame().await.forms["start"].get("note"), None);
+    let error = vett_engine::PrimError::new(vett_engine::ErrKind::InvalidArgs, "no");
+    s.server(respond(id, ActionOutcome::Failed { error })).await;
+    let f = s.frame().await;
+    assert!(f.busy_forms.is_empty() && f.progress.is_none(), "{f:?}");
+    s.command(submit()).await;
+    action_id(&s.take_outbox());
+}
+
+#[tokio::test]
+async fn esc_hides_a_busy_popup_and_the_progress_stays() {
+    let (mut s, id) = submitted().await;
+    s.frame().await;
+    s.command(Command::Key("esc".into())).await;
+    let f = s.frame().await;
+    assert!(!body_text(&f).contains("Overlay"), "{f:?}");
+    assert_eq!(f.progress.as_deref(), Some(STARTING));
+    // The table under it works again.
+    s.command(Command::Key("x".into())).await;
+    action_id(&s.take_outbox());
+    s.server(respond(id, ActionOutcome::Done { result: Json::Null }))
+        .await;
+    let f = s.frame().await;
+    assert_eq!(f.progress.as_deref(), Some("other: in progress…"));
+}
+
+#[tokio::test]
+async fn a_packages_own_command_shows_while_it_runs() {
+    let mut s = shell().await;
+    for (on, wanted) in [(true, Some("task.finish: in progress…")), (false, None)] {
+        let title = "task.finish".into();
+        s.view_event(ViewEvent::Running { title, on }).await;
+        assert_eq!(s.frame().await.progress.as_deref(), wanted);
+    }
 }

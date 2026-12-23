@@ -40,6 +40,10 @@ pub struct FormUi {
     /// Option cursor of a `multi` per `(form, key)`.
     pub options: BTreeMap<(String, String), usize>,
     pub popup: Option<Popup>,
+    /// The first row shown of each text the wheel scrolled, by [`Click::Scroll`]'s key.
+    ///
+    /// [`Click::Scroll`]: super::mouse::Click::Scroll
+    pub scrolls: BTreeMap<String, u16>,
     /// The last refused value or submit, per form, shown under it.
     pub errors: BTreeMap<String, String>,
     /// Forms shown now (focus moves into a form when it appears).
