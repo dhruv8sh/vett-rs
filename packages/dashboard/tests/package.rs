@@ -379,3 +379,38 @@ fn a_narrow_terminal_stacks_the_side_panel_and_keeps_the_key_columns() {
     assert!(wide.contains(r#""dir":"h""#), "{wide}");
     assert!(!wide.contains("reviews_running\",\"cost_today"), "{wide}");
 }
+
+/// The health of a project whose builds, newest first, are in `states`.
+fn health(states: &'static [&'static str]) -> (Value, Value) {
+    let mut host = FakeHost::start(Dashboard, move |name, args| match name {
+        "project.list" => Ok(json!([project("p1", "site", "")])),
+        "build.list" => {
+            let unfinished = |s: &&&str| matches!(**s, "queued" | "running");
+            let all = args["all"] == json!(true);
+            let shown = states.iter().filter(|s| all || unfinished(s));
+            let build = |s: &&str| json!({ "short_id": "b", "project": "site", "state": s });
+            Ok(shown.map(build).collect())
+        }
+        "task.list" | "review.list" | "event.list" => Ok(json!([])),
+        _ => answer(name, args),
+    });
+    let rows = host.source("projects");
+    (rows[0]["health"].clone(), rows[0]["builds"].clone())
+}
+
+#[test]
+fn a_project_whose_last_build_failed_needs_attention() {
+    for (states, wanted, active) in [
+        (&["failed", "succeeded"][..], "attention", 0),
+        (&["succeeded", "failed"], "idle", 0),
+        // What has not finished, or was stopped, says nothing about the last result.
+        (&["running", "cancelled", "failed"], "attention", 1),
+        (&["queued", "succeeded", "failed"], "busy", 1),
+        (&["cancelled"], "idle", 0),
+        (&[], "idle", 0),
+    ] {
+        let (health, builds) = health(states);
+        assert_eq!(health, wanted, "{states:?}");
+        assert_eq!(builds.as_u64().unwrap_or(0), active, "{states:?}");
+    }
+}

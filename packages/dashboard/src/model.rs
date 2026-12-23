@@ -122,8 +122,16 @@ pub(crate) fn source(host: &Host) -> Result<Vec<Value>, Error> {
             bump(&mut counts, &t["project"], status);
         }
     }
-    for b in list(host, "build.list", json!({})) {
-        bump(&mut counts, &b["project"], "builds");
+    // Newest first: the first finished one of a project is its last result.
+    let mut results: HashMap<String, bool> = HashMap::new();
+    for b in list(host, "build.list", json!({ "all": true, "limit": 200 })) {
+        match b["state"].as_str() {
+            Some("queued" | "running") => bump(&mut counts, &b["project"], "builds"),
+            Some(state @ ("succeeded" | "failed")) => {
+                results.entry(s(&b["project"])).or_insert(state == "failed");
+            }
+            _ => {}
+        }
     }
     for r in list(host, "review.list", json!({ "limit": 200 })) {
         if open_review(&r) {
@@ -150,7 +158,7 @@ pub(crate) fn source(host: &Host) -> Result<Vec<Value>, Error> {
             let name = p["name"].as_str().unwrap_or("");
             let c = counts.get(name);
             let n = |k: &str| c.and_then(|c| c.get(k)).copied().unwrap_or(0);
-            let health = if n("blocked") > 0 || n("failed_builds") > 0 {
+            let health = if n("blocked") > 0 || results.get(name) == Some(&true) {
                 "attention"
             } else if n("builds") > 0 || n("running") > 0 || n("in_progress") > 0 {
                 "busy"
