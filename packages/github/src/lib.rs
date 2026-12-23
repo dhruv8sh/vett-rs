@@ -40,7 +40,7 @@ pub fn package() -> Parts {
         )
         .with(&["stacks"], &[], Stacks)
         .with(&["train"], &[], Train)
-        .with(&["issues"], &[], Issues)
+        .with(&["issues"], &[], Issues::default())
         .with(&["board"], &[], Board)
         .with(&["ci"], &[], Ci)
         .with(&["releases"], &[], Releases)

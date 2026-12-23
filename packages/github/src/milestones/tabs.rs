@@ -119,7 +119,7 @@ fn items_spec() -> Value {
 }
 
 /// Repository to registered project name.
-fn project_names(host: &Host) -> Result<HashMap<String, String>, Error> {
+pub(crate) fn project_names(host: &Host) -> Result<HashMap<String, String>, Error> {
     let projects = host.primitive("project.list", Value::Null)?;
     Ok(projects
         .as_array()

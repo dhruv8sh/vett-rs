@@ -3,6 +3,9 @@
 mod model;
 mod views;
 
+pub(crate) use model::action;
+pub(crate) use views::{assign_fields, comment_fields};
+
 use serde_json::{Map, Value};
 use vett_sdk::protocol::{Declaration, Error, ViewContext};
 use vett_sdk::{Host, Package};

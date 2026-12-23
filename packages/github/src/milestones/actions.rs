@@ -14,7 +14,7 @@ fn call(host: &Host, name: &str, args: Value) -> Result<Value, Error> {
 
 /// Form values arrive as text: `""` is absent, numbers may be text (`#12`), label lists
 /// may be `a, b` text, `edit = "+a -b"` adds and removes, and `due_on` may be a bare day.
-fn given(args: &Value) -> Result<Value, Error> {
+pub(crate) fn given(args: &Value) -> Result<Value, Error> {
     let mut out: Map<String, Value> = args.as_object().cloned().unwrap_or_default();
     out.retain(|_, v| v != "" && !v.is_null());
     for key in ["by", "parent", "number"] {
@@ -103,7 +103,7 @@ fn create_issue(host: &Host, a: &Value) -> Result<Value, Error> {
 
 /// Opens the issue when it has a title; else the agent drafts one from `description` and
 /// nothing is opened, so the text can be read first (see [`vett_ui::drafted`]).
-fn draft_or_create(host: &Host, a: &Value) -> Result<Value, Error> {
+pub(crate) fn draft_or_create(host: &Host, a: &Value) -> Result<Value, Error> {
     if !a["title"].is_null() {
         return create_issue(
             host,
@@ -242,7 +242,7 @@ fn milestone_action(
 }
 
 /// `None`: the tab has no such action.
-fn item_action(
+pub(crate) fn item_action(
     host: &Host,
     action: &str,
     rows: &[Value],
