@@ -103,6 +103,33 @@ Where several groups bind one key, the narrowest wins: `detail`, then `row` (whi
 highlighted), then `page`, then `global`. A package's key therefore overrides a shell key on
 its tab (the project list's `D` removes a project instead of showing diagnostics).
 
+#### The `kind:` spelling
+
+References may also start with the kind of thing they name, and groups with the kind of place:
+
+```ron
+{
+    "global": { "n": "shell:list:down" },
+    "page:prs:prs": {
+        "M": "action:prs:prs:merge",
+        "T": (action: "action:tasks:tasks:new_from_pr", params: {"title": "{row.title}"}),
+    },
+    "pane:prs:prs:detail": { "f": "action:prs:prs:failing_check" },
+}
+```
+
+| Reference | Names |
+|---|---|
+| `action:PACKAGE:PAGE:ACTION` | an action, on the tab (page) with that id |
+| `shell:list:VERB` | `up`, `down`, `top`, `bottom`, `page_up`, `page_down`, `select`, `select_all`, `clear`, `query` |
+| `shell:tab:VERB` | `next`, `prev` |
+| `shell:app:VERB` | `projects`, `diagnostics`, `refresh`, `help`, `quit` |
+
+A `page:` group holds the keys of the page and of its rows, and wins over the
+`package:context` groups for the same page. A `pane:` group applies while the detail pane is
+open. Both spellings work in one file. `accepts` takes `"page:prs:prs"` and `"page:prs:*"`
+too. `page`, `pane`, `action`, `shell`, `global` and `vett` cannot be package names.
+
 The file is created with vett's own keys, and each package's groups are added the first time
 it runs, unless the file already mentions that package (its defaults apply all the same). vett never changes a line that is there. An action you do not mention keeps its
 default keys; an action you list in its group has only the keys you gave it there.

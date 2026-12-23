@@ -15,6 +15,7 @@ pub mod first_party;
 mod host;
 pub mod install;
 mod process;
+mod reference;
 mod ron_edit;
 mod supervisor;
 pub mod trust;

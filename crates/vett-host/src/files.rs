@@ -20,6 +20,7 @@ use vett_paths::Paths;
 use vett_sdk::protocol::{Command, Param};
 
 use crate::bindings::KeyFile;
+use crate::reference::{self, Place, Target};
 use crate::ron_edit;
 
 /// A config file that cannot be read or used; the message names it.
@@ -310,6 +311,12 @@ impl Manifest {
         let m: Self = parse(&path, &text)?;
         let bad = |e: String| FileError::new(&path, e);
         check_name(&m.name).map_err(bad)?;
+        if reference::RESERVED.contains(&m.name.as_str()) {
+            return Err(bad(format!(
+                "the name `{}` is reserved: keymaps.ron uses it for something else",
+                m.name
+            )));
+        }
         if let Some(want) = name
             && m.name != want
         {
@@ -474,9 +481,11 @@ pub fn add_package_keys(path: &Path, package: &str, commands: &[Command]) -> Res
         return Ok(());
     };
     let keys = KeyFile::parse(&text).map_err(|e| FileError::new(path, e))?;
-    let prefix = format!("{package}:");
     let mentioned = keys.groups.iter().any(|(group, entries)| {
-        group.starts_with(&prefix) || entries.iter().any(|(_, b)| b.action.starts_with(&prefix))
+        reference::place(group).and_then(Place::package) == Some(package)
+            || entries.iter().any(|(_, b)| {
+                matches!(reference::target(&b.action), Ok(Target::Action { package: p, .. }) if p == package)
+            })
     });
     let groups = package_groups(package, commands);
     if mentioned || groups.is_empty() {
@@ -660,6 +669,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fs::read_to_string(&path).unwrap(), edited);
+    }
+
+    #[test]
+    fn a_package_bound_in_the_new_spelling_is_mentioned() {
+        let (_d, paths) = home();
+        let path = RootConfig::default().keymaps_path(&paths);
+        for text in [
+            r#"{"page:a:t": {"y": "none"}}"#,
+            r#"{"global": {"y": "action:a:t:go"}}"#,
+        ] {
+            write_atomic(&path, text.as_bytes()).unwrap();
+            add_package_keys(&path, "a", &[command("t", "go", &["x"])]).unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        }
+    }
+
+    #[test]
+    fn a_package_cannot_take_a_reserved_name() {
+        let d = tempfile::tempdir().unwrap();
+        for name in ["page", "pane", "action", "shell", "vett", "global"] {
+            let text = format!(r#"(name: "{name}", version: "1", binary: "a")"#);
+            fs::write(d.path().join(MANIFEST_FILE), text).unwrap();
+            let e = Manifest::load(d.path(), None).unwrap_err().to_string();
+            assert!(e.contains("reserved"), "{name}: {e}");
+        }
     }
 
     #[test]
