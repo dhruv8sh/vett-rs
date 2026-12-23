@@ -5928,6 +5928,7 @@ name = "vett-pkg-rust"
 version = "0.4.1"
 dependencies = [
  "jiff",
+ "quick-xml",
  "serde_json",
  "toml 0.9.12+spec-1.1.0",
  "vett-pkg-testkit",

@@ -1104,7 +1104,13 @@ fn local_target() -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubmitBuildReq {
+    /// Run with `sh -c`. Empty when `argv` is given.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
+    /// Instead of `command`: the program and its arguments, which no shell interprets. The
+    /// daemon quotes them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub argv: Vec<String>,
     /// Absolute directory to run in.
     pub cwd: String,
     /// `interactive` (default), `workflow` or `background`.
@@ -1130,6 +1136,7 @@ impl SubmitBuildReq {
         let remote = build.target.strip_prefix("remote:").map(str::to_string);
         Self {
             command: build.command.clone(),
+            argv: Vec::new(),
             cwd: build.cwd.clone(),
             priority: Some(build.priority.clone()),
             task: build.task.clone(),

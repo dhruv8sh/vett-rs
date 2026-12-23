@@ -52,6 +52,7 @@ pub async fn submit(
     State(s): State<AppState>,
     ApiJson(req): ApiJson<SubmitBuildReq>,
 ) -> Result<Json<BuildDto>, ApiError> {
+    let command = command_line(&req.command, &req.argv)?;
     let cwd = PathBuf::from(&req.cwd);
     if !cwd.is_absolute() {
         return Err(ApiError::invalid(format!(
@@ -118,7 +119,7 @@ pub async fn submit(
         .submit(NewBuild {
             project,
             task: task.map(|t| t.id),
-            command: req.command,
+            command,
             cwd,
             priority,
             requested_by,
@@ -128,6 +129,27 @@ pub async fn submit(
         .await?;
     s.pump_builds();
     one(&s, &job).await.map(Json)
+}
+
+/// The `sh -c` text of a request: its `command`, or its `argv` with every word quoted.
+fn command_line(command: &str, argv: &[String]) -> Result<String, ApiError> {
+    let Some(program) = argv.first() else {
+        return Ok(command.to_owned());
+    };
+    if !command.is_empty() {
+        return Err(ApiError::usage("`command` and `argv` cannot both be set"));
+    }
+    if program.is_empty() {
+        return Err(ApiError::invalid("`argv` must start with a program"));
+    }
+    if argv.iter().any(|a| a.contains('\0')) {
+        return Err(ApiError::invalid("`argv` cannot hold a NUL character"));
+    }
+    let words: Vec<String> = argv
+        .iter()
+        .map(|a| vett_core::settings::quote_word(a))
+        .collect();
+    Ok(words.join(" "))
 }
 
 /// `local`, else `remote`, else the project's default remote, else local. A default applies
@@ -312,7 +334,38 @@ async fn dtos(s: &AppState, jobs: &[BuildJob]) -> Result<Vec<BuildDto>, ApiError
 
 #[cfg(test)]
 mod tests {
-    use super::decode_chunk;
+    use super::{command_line, decode_chunk};
+
+    #[test]
+    fn an_argument_list_reaches_the_program_unchanged() {
+        let argv = [
+            "printf",
+            "%s|",
+            "a b",
+            "$(id)",
+            "it's; `x`",
+            "say \"hi\" $HOME \\",
+            "two\nlines",
+            "",
+            "A=1",
+            "~",
+            "binary_id(=a::b)",
+        ]
+        .map(str::to_owned);
+        let line = command_line("", &argv).unwrap();
+        let out = std::process::Command::new("sh")
+            .args(["-c", &line])
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(out.stdout).unwrap(),
+            "a b|$(id)|it's; `x`|say \"hi\" $HOME \\|two\nlines||A=1|~|binary_id(=a::b)|"
+        );
+        assert_eq!(command_line("make a; b", &[]).unwrap(), "make a; b");
+        assert!(command_line("make", &argv).is_err());
+        assert!(command_line("", &[String::new()]).is_err());
+        assert!(command_line("", &["a\0b".to_owned()]).is_err());
+    }
 
     #[test]
     fn log_chunks_end_on_char_boundaries() {

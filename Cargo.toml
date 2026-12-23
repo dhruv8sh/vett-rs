@@ -122,6 +122,7 @@ anyhow = "1"
 bitflags = { version = "2.13", features = ["serde"] }
 proc-macro2 = "1"
 proptest = "1.11"
+quick-xml = "0.41"
 quote = "1"
 stackfuture = "0.3"
 syn = { version = "2", features = ["full", "extra-traits"] }
