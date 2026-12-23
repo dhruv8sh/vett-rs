@@ -495,7 +495,9 @@ fn welcome(state: &ViewState) -> Value {
 fn body(view: &ViewContext, state: &ViewState) -> Value {
     let model = Model::of(view);
     let gui = view.surface == Surface::Gui;
-    if model.total() == 0 && model.query().is_empty() {
+    // Rows still loading, or that could not be loaded, are not no projects.
+    let known = !model.loading() && !model.failed();
+    if known && model.total() == 0 && model.query().is_empty() {
         return block(Some("Dashboard"), welcome(state), None);
     }
     let stacked = !gui && view.size.width < STACK_UNDER;
