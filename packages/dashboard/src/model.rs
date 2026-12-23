@@ -80,7 +80,7 @@ pub(crate) fn tab() -> Value {
 
 /// A primitive's result, or `None` when it fails: one unavailable source (GitHub down, no
 /// cost data yet) must not blank the whole dashboard.
-fn attempt(host: &Host, name: &str, args: Value) -> Option<Value> {
+pub(crate) fn attempt(host: &Host, name: &str, args: Value) -> Option<Value> {
     match host.primitive(name, args) {
         Ok(v) => Some(v).filter(|v| !v.is_null()),
         Err(e) => {

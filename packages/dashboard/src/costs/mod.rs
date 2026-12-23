@@ -1,46 +1,90 @@
-//! What agent calls cost, by project, action, day and model.
+//! What agent calls cost, by project, action, day and model. The page only reads.
+
+mod model;
+mod view;
 
 use serde_json::{Map, Value, json};
+use vett_sdk::egui;
 use vett_sdk::protocol::{Declaration, Error, ViewContext};
+use vett_sdk::ratatui::widgets::Widget;
+use vett_sdk::tui::Cells;
 use vett_sdk::{Host, Package};
-use vett_ui::{Model, TableOpts, block, column, field};
 
 const TAB: &str = "costs";
+/// Shown for the moment the table takes to follow the focus.
+const FOLLOWING: &str = "loading…";
 
 pub struct Costs;
 
-fn tab() -> Value {
-    json!({
-        "title": "Costs",
-        "position": 11,
-        "key": "id",
-        "fields": [field("id", "text", json!({ "text": true }))],
-        "columns": [column("id", "id", None)],
-    })
+/// The effect that turns the table to the projects in focus.
+fn follow(view: &ViewContext) -> Value {
+    view::follow(view).map_or(Value::Null, |query| json!({ "query": query }))
 }
 
 impl Package for Costs {
     fn declare(&self, _config: Value) -> Result<Declaration, Error> {
         Ok(Declaration {
-            tabs: Map::from_iter([(TAB.to_owned(), tab())]),
+            tabs: Map::from_iter([(TAB.to_owned(), model::tab())]),
+            commands: view::commands(),
             ..Declaration::default()
         })
     }
 
-    fn source(&self, _host: &Host, _tab: &str) -> Result<Vec<Value>, Error> {
-        Ok(Vec::new())
+    fn source(&self, host: &Host, _tab: &str) -> Result<Vec<Value>, Error> {
+        model::source(host)
+    }
+
+    fn summary(&self, host: &Host, _tab: &str, rows: Vec<Value>) -> Result<Value, Error> {
+        Ok(model::summary(host, &rows))
     }
 
     fn render(&self, _host: &Host, view: ViewContext) -> Result<Value, Error> {
-        let model = Model::of(&view);
-        let table = vett_ui::table(
-            &vett_ui::empty_text(model, "no agent calls yet"),
-            TableOpts::default(),
-        );
-        Ok(vett_ui::prune(block(
-            Some(&vett_ui::title(model, "")),
-            table,
-            None,
-        )))
+        Ok(view::render(&view))
+    }
+
+    fn component(
+        &self,
+        _host: &Host,
+        id: &str,
+        view: &ViewContext,
+        ui: &mut egui::Ui,
+    ) -> Result<Value, Error> {
+        match id {
+            view::DAYS => crate::gui::cost(ui, &view::days(view)),
+            view::FOLLOW => {
+                ui.weak(FOLLOWING);
+                return Ok(follow(view));
+            }
+            _ => return Err(crate::unknown_component(id)),
+        }
+        Ok(Value::Null)
+    }
+
+    fn cells(
+        &self,
+        _host: &Host,
+        id: &str,
+        view: &ViewContext,
+        cells: &mut Cells<'_>,
+    ) -> Result<Value, Error> {
+        match id {
+            view::DAYS => crate::tui::cost(cells, &view::days(view)),
+            view::FOLLOW => {
+                FOLLOWING.render(cells.area, cells.buf);
+                return Ok(follow(view));
+            }
+            _ => return Err(crate::unknown_component(id)),
+        }
+        Ok(Value::Null)
+    }
+
+    fn command(
+        &self,
+        _host: &Host,
+        command: &str,
+        _args: Value,
+        view: ViewContext,
+    ) -> Result<Value, Error> {
+        view::run_command(command, &view)
     }
 }

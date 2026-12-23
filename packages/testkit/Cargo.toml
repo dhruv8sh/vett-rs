@@ -21,6 +21,7 @@ vett-engine.workspace = true
 vett-gui.workspace = true
 vett-model.workspace = true
 vett-protocol.workspace = true
+vett-query.workspace = true
 vett-sdk.workspace = true
 vett-tui.workspace = true
 vett-view.workspace = true
