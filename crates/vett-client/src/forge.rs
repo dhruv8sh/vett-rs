@@ -4,10 +4,11 @@ use std::pin::Pin;
 
 use futures::Stream;
 use vett_api::{
-    BoardViewsDto, CreateLabelReq, EditLabelsReq, ForgeItemDto, ForgeMetaParams, IssueDto,
-    ItemKindDto, ItemUpdateDto, LabelDto, ListDto, ListParams, MilestoneDto, MilestoneItemsParams,
+    BoardViewsDto, CiJobsDto, CiJobsParams, CiLogDto, CiLogParams, CiRerunReq, CiRunsParams,
+    CreateLabelReq, EditLabelsReq, ForgeItemDto, ForgeMetaParams, IssueDto, ItemKindDto,
+    ItemUpdateDto, LabelDto, ListDto, ListParams, MilestoneDto, MilestoneItemsParams,
     PullRequestDto, SetBlockedByReq, SetDraftReq, SetMilestoneReq, SetParentReq, SetStatusReq,
-    StreamFrameDto, ViewItemsDto, ViewItemsParams, routes,
+    StreamFrameDto, ViewItemsDto, ViewItemsParams, WorkflowRunDto, routes,
 };
 
 use crate::{Client, ClientError};
@@ -121,6 +122,29 @@ impl Client {
     ) -> Result<ViewItemsDto, ClientError> {
         self.get_query(routes::FORGE_PROJECT_VIEW_ITEMS, params)
             .await
+    }
+
+    /// `GET /v1/forge/ci/runs`: the newest workflow runs of the repos in scope.
+    pub async fn ci_runs(
+        &self,
+        params: &CiRunsParams,
+    ) -> Result<ListDto<WorkflowRunDto>, ClientError> {
+        self.get_query(routes::FORGE_CI_RUNS, params).await
+    }
+
+    /// `GET /v1/forge/ci/jobs`: a run's jobs with their steps.
+    pub async fn ci_jobs(&self, params: &CiJobsParams) -> Result<CiJobsDto, ClientError> {
+        self.get_query(routes::FORGE_CI_JOBS, params).await
+    }
+
+    /// `GET /v1/forge/ci/log`: the end of a finished job's log.
+    pub async fn ci_log(&self, params: &CiLogParams) -> Result<CiLogDto, ClientError> {
+        self.get_query(routes::FORGE_CI_LOG, params).await
+    }
+
+    /// `POST /v1/forge/ci/rerun`: runs a run's failed jobs again.
+    pub async fn ci_rerun_failed(&self, req: &CiRerunReq) -> Result<CiRerunReq, ClientError> {
+        self.post(routes::FORGE_CI_RERUN, req).await
     }
 
     /// `GET /v1/forge/labels`: every label of the repos in scope.

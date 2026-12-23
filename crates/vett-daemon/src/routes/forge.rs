@@ -1,15 +1,17 @@
 use std::convert::Infallible;
 
-use axum::Json;
 use axum::extract::{Path, State};
 use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use futures::Stream;
 use futures::StreamExt;
 use vett_api::{
-    BoardViewsDto, CreateLabelReq, EditLabelsReq, ForgeItemDto, ForgeMetaParams, IssueDto,
-    ItemUpdateDto, LabelDto, ListDto, ListParams, MilestoneDto, MilestoneItemsParams,
-    PullRequestDto, SetBlockedByReq, SetDraftReq, SetMilestoneReq, SetParentReq, SetStatusReq,
-    StateParam, StreamFrameDto, ViewItemsDto, ViewItemsParams,
+    BoardViewsDto, CiJobsDto, CiJobsParams, CiLogDto, CiLogParams, CiRerunReq, CiRunsParams,
+    CreateLabelReq, EditLabelsReq, ForgeItemDto, ForgeMetaParams, IssueDto, ItemUpdateDto,
+    LabelDto, ListDto, ListParams, MilestoneDto, MilestoneItemsParams, PullRequestDto,
+    SetBlockedByReq, SetDraftReq, SetMilestoneReq, SetParentReq, SetStatusReq, StateParam,
+    StreamFrameDto, ViewItemsDto, ViewItemsParams, WorkflowRunDto, routes,
 };
 use vett_core::forge::{LabelEdit, ListQuery, NewLabel, StateFilter};
 use vett_core::project::{Project, RepoSlug};
@@ -195,6 +197,72 @@ pub async fn project_view_items(
     Ok(Json(ViewItemsDto {
         items: v.items.into_iter().map(convert::view_item).collect(),
     }))
+}
+
+/// The routes of GitHub Actions and project views.
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route(routes::FORGE_PROJECT_VIEWS, get(project_views))
+        .route(routes::FORGE_PROJECT_VIEW_ITEMS, get(project_view_items))
+        .route(routes::FORGE_CI_RUNS, get(ci_runs))
+        .route(routes::FORGE_CI_JOBS, get(ci_jobs))
+        .route(routes::FORGE_CI_LOG, get(ci_log))
+        .route(routes::FORGE_CI_RERUN, post(ci_rerun_failed))
+}
+
+/// `GET /v1/forge/ci/runs`: the newest workflow runs of the repos in scope, newest first.
+pub async fn ci_runs(
+    State(s): State<AppState>,
+    ApiQuery(p): ApiQuery<CiRunsParams>,
+) -> Result<Json<ListDto<WorkflowRunDto>>, ApiError> {
+    let repos = ForgeMetaParams {
+        scope: p.scope,
+        cwd: p.cwd,
+        project: p.project,
+        repo: p.repo,
+        projects: p.projects,
+    };
+    let scope = meta_scope(&s, &repos).await?;
+    let listing = s.ci.runs(scope, p.limit.clamp(1, 100), p.refresh).await?;
+    Ok(Json(convert::listing(listing, convert::workflow_run)))
+}
+
+/// `GET /v1/forge/ci/jobs?repo=&run=&refresh=`: a run's jobs with their steps.
+pub async fn ci_jobs(
+    State(s): State<AppState>,
+    ApiQuery(p): ApiQuery<CiJobsParams>,
+) -> Result<Json<CiJobsDto>, ApiError> {
+    let jobs = s.ci.jobs(&parse_repo(&p.repo)?, p.run, p.refresh).await?;
+    Ok(Json(CiJobsDto {
+        items: jobs.into_iter().map(convert::ci_job).collect(),
+    }))
+}
+
+/// How much of a log is answered unless the request says.
+const DEFAULT_LOG: u32 = 16 * 1024;
+
+/// `GET /v1/forge/ci/log?repo=&job=&max=`: the end of a finished job's log.
+pub async fn ci_log(
+    State(s): State<AppState>,
+    ApiQuery(p): ApiQuery<CiLogParams>,
+) -> Result<Json<CiLogDto>, ApiError> {
+    let max = usize::try_from(p.max.unwrap_or(DEFAULT_LOG))
+        .unwrap_or(usize::MAX)
+        .min(vett_core::services::ci::MAX_LOG);
+    let log = s.ci.log(&parse_repo(&p.repo)?, p.job, max).await?;
+    Ok(Json(CiLogDto {
+        text: log.text,
+        truncated: log.truncated,
+    }))
+}
+
+/// `POST /v1/forge/ci/rerun`: runs a run's failed jobs again.
+pub async fn ci_rerun_failed(
+    State(s): State<AppState>,
+    ApiJson(req): ApiJson<CiRerunReq>,
+) -> Result<Json<CiRerunReq>, ApiError> {
+    s.ci.rerun_failed(&parse_repo(&req.repo)?, req.run).await?;
+    Ok(Json(req))
 }
 
 /// `POST /v1/forge/items/{owner}/{name}/{number}/milestone`.

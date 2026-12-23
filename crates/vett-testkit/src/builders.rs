@@ -16,6 +16,27 @@ pub fn slug(s: &str) -> RepoSlug {
     s.parse().expect("owner/name")
 }
 
+/// A successful push run of workflow `CI` on `main`, created at `created`.
+pub fn workflow_run(repo: &str, id: u64, created: &str) -> vett_core::ci::WorkflowRun {
+    vett_core::ci::WorkflowRun {
+        repo: slug(repo),
+        id,
+        workflow: "CI".to_string(),
+        title: format!("Run {id}"),
+        branch: Some("main".to_string()),
+        event: "push".to_string(),
+        head_sha: "0123456789abcdef".to_string(),
+        status: "completed".to_string(),
+        conclusion: Some("success".to_string()),
+        attempt: 1,
+        pr: None,
+        url: format!("https://github.com/{repo}/actions/runs/{id}"),
+        created_at: ts(created),
+        started_at: ts(created),
+        updated_at: ts(created),
+    }
+}
+
 pub fn pr(repo: &str, number: u64, author: &str, state: ItemState, updated: &str) -> PullRequest {
     PullRequest {
         repo: slug(repo),

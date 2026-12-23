@@ -2362,6 +2362,94 @@ async fn client_review_guide_methods_work_against_the_daemon() {
     assert_eq!(info.remembered, None);
 }
 
+mod ci {
+    use vett_core::ci::{Job, JobStep};
+    use vett_testkit::builders::workflow_run;
+
+    use super::*;
+
+    async fn world() -> Harness {
+        let h = harness();
+        h.register("/src/widget", "acme/widget").await;
+        h.register("/src/gadget", "acme/gadget").await;
+        let mut failing = workflow_run("acme/widget", 50_298_346_094, "2026-11-26T10:00:00Z");
+        failing.conclusion = Some("failure".into());
+        failing.updated_at = "2026-11-26T10:01:00Z".parse().unwrap();
+        failing.pr = Some(7);
+        h.forge.add_run(failing);
+        h.forge
+            .add_run(workflow_run("acme/gadget", 2, "2026-11-26T11:00:00Z"));
+        let job = Job {
+            id: 9,
+            name: "test".into(),
+            status: "completed".into(),
+            conclusion: Some("failure".into()),
+            started_at: None,
+            completed_at: None,
+            url: "https://ci/9".into(),
+            steps: vec![JobStep {
+                number: 1,
+                name: "make".into(),
+                status: "completed".into(),
+                conclusion: Some("failure".into()),
+            }],
+        };
+        h.forge.set_jobs("acme/widget", 50_298_346_094, vec![job]);
+        h.forge.set_job_log(
+            "acme/widget",
+            9,
+            "2026-11-26T10:00:59Z \u{1b}[31mbad\u{1b}[0m\n2026-11-26T10:01:00Z ##[error]exit 2\nbye\n",
+        );
+        h
+    }
+
+    #[tokio::test]
+    async fn runs_across_projects_and_of_one() {
+        let h = world().await;
+        let (status, body) = call(&h.app, "GET", "/v1/forge/ci/runs", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["items"][0]["repo"], "acme/gadget");
+        let failing = &body["items"][1];
+        assert_eq!(failing["id"], 50_298_346_094_u64);
+        assert_eq!(
+            (&failing["failed"], &failing["duration_ms"], &failing["pr"]),
+            (&json!(true), &json!(60_000), &json!(7))
+        );
+        let one = "/v1/forge/ci/runs?project=widget&limit=5&refresh=true";
+        let (_, body) = call(&h.app, "GET", one, None).await;
+        assert_eq!(body["items"].as_array().unwrap().len(), 1);
+        let bad = "/v1/forge/ci/runs?repo=nobody%2Fhere";
+        let (status, _) = call(&h.app, "GET", bad, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn jobs_log_and_rerun() {
+        let h = world().await;
+        let jobs = "/v1/forge/ci/jobs?repo=acme%2Fwidget&run=50298346094";
+        let (status, body) = call(&h.app, "GET", jobs, None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["items"][0]["steps"][0]["failed"], true);
+        let log = "/v1/forge/ci/log?repo=acme%2Fwidget&job=9";
+        let (_, body) = call(&h.app, "GET", log, None).await;
+        assert_eq!(
+            body,
+            json!({"text": "bad\nerror: exit 2", "truncated": false})
+        );
+        let (_, body) = call(&h.app, "GET", &format!("{log}&max=15"), None).await;
+        assert_eq!(body, json!({"text": "error: exit 2", "truncated": true}));
+
+        let req = json!({"repo": "acme/widget", "run": 50_298_346_094_u64});
+        let (status, body) = call(&h.app, "POST", "/v1/forge/ci/rerun", Some(req.clone())).await;
+        assert_eq!((status, &body), (StatusCode::OK, &req));
+        assert_eq!(h.forge.reruns().len(), 1);
+        let req = json!({"repo": "nobody/here", "run": 1});
+        let (status, _) = call(&h.app, "POST", "/v1/forge/ci/rerun", Some(req)).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(h.forge.reruns().len(), 1);
+    }
+}
+
 mod milestones_and_labels {
     use vett_core::forge::{ItemKind, MilestoneState};
     use vett_core::project::RepoSlug;

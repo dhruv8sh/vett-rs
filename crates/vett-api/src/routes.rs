@@ -39,6 +39,12 @@ pub const FORGE_MILESTONE_NOTES: &str = "/v1/forge/milestones/notes";
 pub const FORGE_MILESTONE_RELEASE: &str = "/v1/forge/milestones/release";
 pub const FORGE_PROJECT_VIEWS: &str = "/v1/forge/project-views";
 pub const FORGE_PROJECT_VIEW_ITEMS: &str = "/v1/forge/project-views/items";
+/// GitHub Actions: recent workflow runs, a run's jobs, the end of a job's log, and running a
+/// run's failed jobs again.
+pub const FORGE_CI_RUNS: &str = "/v1/forge/ci/runs";
+pub const FORGE_CI_JOBS: &str = "/v1/forge/ci/jobs";
+pub const FORGE_CI_LOG: &str = "/v1/forge/ci/log";
+pub const FORGE_CI_RERUN: &str = "/v1/forge/ci/rerun";
 pub const FORGE_LABELS: &str = "/v1/forge/labels";
 /// axum route pattern; build concrete paths with [`forge_item_milestone`].
 pub const FORGE_ITEM_MILESTONE: &str = "/v1/forge/items/{owner}/{name}/{number}/milestone";

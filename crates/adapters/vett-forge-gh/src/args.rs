@@ -925,3 +925,52 @@ pub fn rest_issues_args(
     }
     vec!["api".into(), path]
 }
+
+fn actions(repo: &RepoSlug, path: &str) -> String {
+    format!("repos/{}/{}/actions/{path}", repo.owner, repo.name)
+}
+
+/// The newest workflow runs, at most `limit` (GitHub gives up to 100).
+pub fn workflow_runs_args(repo: &RepoSlug, limit: u32) -> Vec<String> {
+    let limit = limit.clamp(1, 100);
+    vec![
+        "api".into(),
+        actions(repo, &format!("runs?per_page={limit}")),
+    ]
+}
+
+/// Jobs in a page of [`run_jobs_args`].
+pub const JOBS_PAGE: usize = 100;
+
+/// Page `page` (from 1) of the jobs of a run's latest attempt.
+pub fn run_jobs_args(repo: &RepoSlug, run: u64, page: u32) -> Vec<String> {
+    vec![
+        "api".into(),
+        actions(
+            repo,
+            &format!("runs/{run}/jobs?per_page={JOBS_PAGE}&page={page}"),
+        ),
+    ]
+}
+
+/// Newer `gh` refuses to print a response with escape sequences, as most logs have, without
+/// this flag; older ones do not know it.
+pub const ALLOW_ESCAPES: &str = "--allow-escape-sequences";
+
+/// The log of a finished job.
+pub fn job_log_args(repo: &RepoSlug, job: u64, allow_escapes: bool) -> Vec<String> {
+    let mut args = vec!["api".into(), actions(repo, &format!("jobs/{job}/logs"))];
+    if allow_escapes {
+        args.push(ALLOW_ESCAPES.into());
+    }
+    args
+}
+
+pub fn rerun_failed_jobs_args(repo: &RepoSlug, run: u64) -> Vec<String> {
+    vec![
+        "api".into(),
+        actions(repo, &format!("runs/{run}/rerun-failed-jobs")),
+        "--method".into(),
+        "POST".into(),
+    ]
+}

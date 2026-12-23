@@ -1,0 +1,20 @@
+{
+  "total_count": 2,
+  "jobs": [
+    {
+      "id": 154207311706, "run_id": 50298346094, "name": "test (ubuntu-latest)",
+      "status": "completed", "conclusion": "failure",
+      "started_at": "2026-12-18T12:30:00Z", "completed_at": "2026-12-18T12:33:20Z",
+      "html_url": "https://github.com/acme/widget/actions/runs/50298346094/job/154207311706",
+      "steps": [
+        { "name": "Set up job", "status": "completed", "conclusion": "success", "number": 1 },
+        { "name": "Run tests", "status": "completed", "conclusion": "failure", "number": 2 },
+        { "name": "Upload", "status": "completed", "conclusion": "skipped", "number": 3 }
+      ]
+    },
+    {
+      "id": 5, "run_id": 50298346094, "name": "lint", "status": "queued", "conclusion": null,
+      "started_at": null, "completed_at": null, "html_url": null, "steps": []
+    }
+  ]
+}

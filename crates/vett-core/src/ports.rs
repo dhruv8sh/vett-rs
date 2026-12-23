@@ -12,6 +12,7 @@ use crate::agent::AgentProcess;
 use crate::authoring::{Comparison, Draft, DraftRequest, RepoFile};
 use crate::base::{BaseContext, BaseSuggestion};
 use crate::build::{BuildJob, BuildState, LoadSnapshot, StartedBuild};
+use crate::ci::{Job, RawLog, WorkflowRun};
 use crate::cost::{CostEntry, Metered};
 use crate::error::{PortError, PortErrorKind};
 use crate::event::{Event, NewEvent};
@@ -368,6 +369,20 @@ pub trait Forge: Send + Sync {
         board: &BoardRef,
         filter: Option<&str>,
     ) -> Result<ProjectSnapshot, PortError>;
+    /// The newest workflow runs of `repo`, at most `limit`, newest first.
+    async fn workflow_runs(
+        &self,
+        repo: &RepoSlug,
+        limit: u32,
+    ) -> Result<Vec<WorkflowRun>, PortError>;
+    /// The jobs of the latest attempt of workflow run `run`, with their steps.
+    async fn run_jobs(&self, repo: &RepoSlug, run: u64) -> Result<Vec<Job>, PortError>;
+    /// The end of finished job `job`'s log, as the forge has it: untrusted text (see
+    /// [`crate::ci::log_end`]). `NotFound` while the job runs and once the log has expired.
+    async fn job_log(&self, repo: &RepoSlug, job: u64) -> Result<RawLog, PortError>;
+    /// Runs the failed jobs of finished run `run` again, with the jobs that depend on them.
+    /// `Invalid` when the forge says it cannot.
+    async fn rerun_failed_jobs(&self, repo: &RepoSlug, run: u64) -> Result<(), PortError>;
     /// Both GitHub API budgets. `fresh` asks GitHub now; otherwise a recent reading may be
     /// returned. Reading them costs no budget.
     async fn rate_limits(&self, fresh: bool) -> Result<crate::ratelimit::RateLimits, PortError> {

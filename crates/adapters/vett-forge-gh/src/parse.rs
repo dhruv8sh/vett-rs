@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use vett_core::Timestamp;
+use vett_core::ci::{Job, JobStep, WorkflowRun, plain_line};
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::forge::{
     Blocker, BoardInfo, BoardRef, CiCheck, CiConclusion, CiStatus, Created, Dependent, ForgeItem,
@@ -2425,6 +2426,188 @@ pub fn parse_rest_issues(repo: &RepoSlug, json: &str) -> Result<(Vec<Issue>, usi
         })
         .collect();
     Ok((issues, count))
+}
+
+#[derive(Deserialize)]
+struct GhRuns {
+    workflow_runs: Vec<GhRun>,
+}
+
+#[derive(Deserialize)]
+struct GhRun {
+    id: u64,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    display_title: Option<String>,
+    #[serde(default)]
+    head_branch: Option<String>,
+    #[serde(default)]
+    head_sha: String,
+    event: String,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    run_attempt: Option<u32>,
+    #[serde(default)]
+    pull_requests: Option<Vec<GhRunPr>>,
+    html_url: String,
+    created_at: Timestamp,
+    #[serde(default)]
+    run_started_at: Option<Timestamp>,
+    updated_at: Timestamp,
+}
+
+#[derive(Deserialize)]
+struct GhRunPr {
+    number: u64,
+    base: GhRunPrBase,
+}
+
+#[derive(Deserialize)]
+struct GhRunPrBase {
+    repo: GhRunPrRepo,
+}
+
+#[derive(Deserialize)]
+struct GhRunPrRepo {
+    /// `https://api.github.com/repos/owner/name`.
+    url: String,
+}
+
+/// Output of `gh api repos/{repo}/actions/runs`. Names and titles are written by whoever
+/// opened the pull request: they come as plain lines.
+pub fn parse_workflow_runs(repo: &RepoSlug, json: &str) -> Result<Vec<WorkflowRun>, PortError> {
+    let raw: GhRuns = decode(json)?;
+    // The branch may also have pull requests in other repositories (a fork's).
+    let here = format!("/repos/{repo}").to_lowercase();
+    Ok(raw
+        .workflow_runs
+        .into_iter()
+        .map(|r| {
+            let workflow = r.name.as_deref().map(plain_line).filter(|n| !n.is_empty());
+            let file = r.path.rsplit('/').next().unwrap_or_default();
+            WorkflowRun {
+                repo: repo.clone(),
+                id: r.id,
+                workflow: workflow.unwrap_or_else(|| plain_line(file)),
+                title: plain_line(r.display_title.as_deref().unwrap_or_default()),
+                branch: r
+                    .head_branch
+                    .as_deref()
+                    .map(plain_line)
+                    .filter(|b| !b.is_empty()),
+                event: r.event,
+                head_sha: r.head_sha,
+                status: r.status.unwrap_or_default(),
+                conclusion: r.conclusion,
+                attempt: r.run_attempt.unwrap_or(1),
+                pr: r
+                    .pull_requests
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find(|p| p.base.repo.url.to_lowercase().ends_with(&here))
+                    .map(|p| p.number),
+                url: r.html_url,
+                created_at: r.created_at,
+                started_at: r.run_started_at.unwrap_or(r.created_at),
+                updated_at: r.updated_at,
+            }
+        })
+        .collect())
+}
+
+#[derive(Deserialize)]
+struct GhJobs {
+    jobs: Vec<GhJob>,
+}
+
+#[derive(Deserialize)]
+struct GhJob {
+    id: u64,
+    name: String,
+    status: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+    #[serde(default)]
+    started_at: Option<Timestamp>,
+    #[serde(default)]
+    completed_at: Option<Timestamp>,
+    #[serde(default)]
+    html_url: Option<String>,
+    #[serde(default)]
+    steps: Option<Vec<GhStep>>,
+}
+
+#[derive(Deserialize)]
+struct GhStep {
+    number: u32,
+    name: String,
+    status: String,
+    #[serde(default)]
+    conclusion: Option<String>,
+}
+
+/// A page of `gh api repos/{repo}/actions/runs/{run}/jobs`.
+pub fn parse_run_jobs(json: &str) -> Result<Vec<Job>, PortError> {
+    let raw: GhJobs = decode(json)?;
+    Ok(raw
+        .jobs
+        .into_iter()
+        .map(|j| Job {
+            id: j.id,
+            name: plain_line(&j.name),
+            status: j.status,
+            conclusion: j.conclusion,
+            started_at: j.started_at,
+            completed_at: j.completed_at,
+            url: j.html_url.unwrap_or_default(),
+            steps: j
+                .steps
+                .unwrap_or_default()
+                .into_iter()
+                .map(|s| JobStep {
+                    number: s.number,
+                    name: plain_line(&s.name),
+                    status: s.status,
+                    conclusion: s.conclusion,
+                })
+                .collect(),
+        })
+        .collect())
+}
+
+/// Why a job's log could not be read: GitHub has none while the job runs, and deletes it
+/// after a while (`410 Gone`).
+pub fn classify_log_failure(stderr: &str, stdout: &str) -> PortError {
+    let lower = stderr.to_lowercase();
+    if lower.contains("http 404") || lower.contains("http 410") {
+        return PortError::new(
+            PortErrorKind::NotFound,
+            "GitHub has no log for this job: it still runs, or its log has expired",
+        );
+    }
+    classify_output_failure(stderr, stdout)
+}
+
+/// Why failed jobs could not be run again: GitHub refuses a run that is still going or too
+/// old with `403` and an explanation.
+pub fn classify_rerun_failure(stderr: &str, stdout: &str) -> PortError {
+    let err = classify_output_failure(stderr, stdout);
+    if err.kind == PortErrorKind::Internal
+        && stderr.to_lowercase().contains("http 403")
+        && let Some(detail) = github_error_detail(stdout)
+    {
+        return PortError::new(
+            PortErrorKind::Invalid,
+            format!("GitHub will not run it again: {detail}"),
+        );
+    }
+    err
 }
 
 #[cfg(test)]

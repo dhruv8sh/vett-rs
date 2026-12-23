@@ -137,6 +137,51 @@ pub fn label(l: Label) -> LabelDto {
     }
 }
 
+pub fn workflow_run(r: vett_core::ci::WorkflowRun) -> vett_api::WorkflowRunDto {
+    vett_api::WorkflowRunDto {
+        failed: r.failed(),
+        duration_ms: r.duration_ms(),
+        repo: r.repo.to_string(),
+        id: r.id,
+        workflow: r.workflow,
+        title: r.title,
+        branch: r.branch,
+        event: r.event,
+        head_sha: r.head_sha,
+        status: r.status,
+        conclusion: r.conclusion,
+        attempt: r.attempt,
+        pr: r.pr,
+        url: r.url,
+        created_at: r.created_at.to_string(),
+        started_at: r.started_at.to_string(),
+        updated_at: r.updated_at.to_string(),
+    }
+}
+
+pub fn ci_job(j: vett_core::ci::Job) -> vett_api::CiJobDto {
+    vett_api::CiJobDto {
+        failed: j.failed(),
+        duration_ms: j.duration_ms(),
+        id: j.id,
+        name: j.name,
+        status: j.status,
+        conclusion: j.conclusion,
+        url: j.url,
+        steps: j
+            .steps
+            .into_iter()
+            .map(|s| vett_api::CiStepDto {
+                failed: vett_core::ci::is_failure(s.conclusion.as_deref()),
+                number: s.number,
+                name: s.name,
+                status: s.status,
+                conclusion: s.conclusion,
+            })
+            .collect(),
+    }
+}
+
 pub fn item_kind(k: ItemKind) -> ItemKindDto {
     match k {
         ItemKind::Issue => ItemKindDto::Issue,

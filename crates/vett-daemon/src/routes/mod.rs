@@ -35,6 +35,7 @@ pub fn app(state: AppState) -> Router {
         .merge(scripts::routes())
         .merge(packages::routes())
         .merge(focus_groups::routes())
+        .merge(forge::routes())
         .route(routes::STATUS, get(system::status))
         .route(routes::GITHUB_LIMITS, get(system::github_limits))
         .route(routes::SHUTDOWN, post(system::shutdown))
@@ -73,11 +74,6 @@ pub fn app(state: AppState) -> Router {
         .route(routes::FORGE_ISSUE_PLAN, get(issue_graph::plan))
         .route(routes::FORGE_MILESTONES, get(forge::milestones))
         .route(routes::FORGE_MILESTONE_ITEMS, get(forge::milestone_items))
-        .route(routes::FORGE_PROJECT_VIEWS, get(forge::project_views))
-        .route(
-            routes::FORGE_PROJECT_VIEW_ITEMS,
-            get(forge::project_view_items),
-        )
         .route(
             routes::FORGE_LABELS,
             get(forge::labels).post(forge::create_label),

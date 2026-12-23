@@ -16,6 +16,7 @@ use vett_core::services::authoring::AuthoringService;
 use vett_core::services::base::BaseService;
 use vett_core::services::boards::BoardPrefs;
 use vett_core::services::builds::{BuildService, Pumped, RemoteHost};
+use vett_core::services::ci::CiService;
 use vett_core::services::costs::CostService;
 use vett_core::services::events::EventLog;
 use vett_core::services::focus_groups::FocusGroupService;
@@ -99,6 +100,7 @@ pub struct Inner {
     pub focus_groups: FocusGroupService,
     pub forge_query: ForgeQueryService,
     pub forge_meta: ForgeMetaService,
+    pub ci: CiService,
     pub milestones: MilestoneService,
     pub project_views: ProjectViewsService,
     pub worktrees: WorktreeService,
@@ -279,6 +281,14 @@ fn forge_services(
     .with_board_prefs(boards.clone())
     .with_priority_fields(config.priority_fields()?);
     Ok((forge_query, forge_meta, project_views))
+}
+
+fn ci_service(ports: &Ports) -> CiService {
+    CiService::new(
+        ports.store.clone(),
+        ports.forge.clone(),
+        ports.clock.clone(),
+    )
 }
 
 /// The runner and limits of each configured `[remote.NAME]`.
@@ -506,6 +516,7 @@ impl AppState {
             focus_groups,
             forge_query,
             forge_meta,
+            ci: ci_service(&ports),
             milestones: milestone_service(&ports, &events, &settings),
             project_views,
             worktrees,

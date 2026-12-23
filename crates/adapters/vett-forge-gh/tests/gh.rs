@@ -2168,3 +2168,136 @@ mod merging {
         assert_eq!(err.kind, vett_core::error::PortErrorKind::NotFound);
     }
 }
+
+mod workflow_runs {
+    use vett_core::ci::is_failure;
+    use vett_forge_gh::args::{rerun_failed_jobs_args, run_jobs_args, workflow_runs_args};
+    use vett_forge_gh::parse::{parse_run_jobs, parse_workflow_runs};
+
+    use super::*;
+
+    fn read(name: &str) -> String {
+        std::fs::read_to_string(fixture(name)).unwrap()
+    }
+
+    /// A `gh` that writes each call's arguments to a file, one call a line, and runs `body`.
+    fn recording(dir: &Path, body: &str) -> (GhForge, PathBuf) {
+        let calls = dir.join("calls");
+        let script = format!("echo \"$*\" >> '{}'\n{body}", calls.display());
+        (GhForge::new(fake_gh(dir, &script)), calls)
+    }
+
+    #[test]
+    fn args() {
+        assert_eq!(
+            workflow_runs_args(&repo(), 500),
+            ["api", "repos/acme/widget/actions/runs?per_page=100"]
+        );
+        assert_eq!(
+            run_jobs_args(&repo(), 7, 2),
+            [
+                "api",
+                "repos/acme/widget/actions/runs/7/jobs?per_page=100&page=2"
+            ]
+        );
+        assert_eq!(
+            rerun_failed_jobs_args(&repo(), 7),
+            [
+                "api",
+                "repos/acme/widget/actions/runs/7/rerun-failed-jobs",
+                "--method",
+                "POST"
+            ]
+        );
+    }
+
+    #[test]
+    fn parses_runs() {
+        let runs = parse_workflow_runs(&repo(), &read("workflow_runs.json")).unwrap();
+        let r = &runs[0];
+        assert_eq!((r.id, r.workflow.as_str()), (50_298_346_094, "CI"));
+        assert_eq!(r.title, "Fix login", "escape sequences are dropped");
+        assert_eq!(r.branch.as_deref(), Some("fix/login"));
+        assert_eq!(r.pr, Some(12), "not another repository's pull request");
+        assert_eq!(r.attempt, 2);
+        assert!(r.failed());
+        assert_eq!(r.duration_ms(), Some(245_000), "of the latest attempt");
+        let r = &runs[1];
+        assert_eq!(r.workflow, "nightly.yml", "a workflow without a name");
+        assert_eq!((&r.branch, r.pr, r.attempt), (&None, None, 1));
+        assert!(!r.failed());
+        assert_eq!(r.duration_ms(), None, "it still runs");
+        assert_eq!(r.started_at, r.created_at);
+    }
+
+    #[test]
+    fn parses_jobs() {
+        let jobs = parse_run_jobs(&read("run_jobs.json")).unwrap();
+        assert!(jobs[0].failed());
+        assert_eq!(jobs[0].duration_ms(), Some(200_000));
+        let failing: Vec<&str> = jobs[0]
+            .steps
+            .iter()
+            .filter(|s| is_failure(s.conclusion.as_deref()))
+            .map(|s| s.name.as_str())
+            .collect();
+        assert_eq!(failing, ["Run tests"]);
+        assert!(!jobs[1].failed());
+        assert_eq!((jobs[1].duration_ms(), jobs[1].url.as_str()), (None, ""));
+    }
+
+    #[tokio::test]
+    async fn a_short_page_of_jobs_is_the_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let body = format!("cat '{}'", fixture("run_jobs.json").display());
+        let (forge, calls) = recording(dir.path(), &body);
+        assert_eq!(forge.run_jobs(&repo(), 7).await.unwrap().len(), 2);
+        assert_eq!(std::fs::read_to_string(calls).unwrap().lines().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn logs_are_read_with_older_gh_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (forge, calls) = recording(
+            dir.path(),
+            "case \"$*\" in *--allow*) echo 'unknown flag: --allow-escape-sequences' >&2; exit 1;; esac\nprintf 'a\\033[31mb\\n'",
+        );
+        let log = forge.job_log(&repo(), 9).await.unwrap();
+        assert_eq!((log.text.as_str(), log.cut), ("a\u{1b}[31mb\n", false));
+        assert_eq!(
+            std::fs::read_to_string(calls).unwrap(),
+            "api repos/acme/widget/actions/jobs/9/logs --allow-escape-sequences\n\
+             api repos/acme/widget/actions/jobs/9/logs\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_the_end_of_a_huge_log_is_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let (forge, _) = recording(
+            dir.path(),
+            "dd if=/dev/zero bs=1024 count=3000 2>/dev/null | tr '\\0' 'x'; echo end",
+        );
+        let log = forge.job_log(&repo(), 9).await.unwrap();
+        assert!(log.cut && log.text.ends_with("xend\n"));
+        assert_eq!(log.text.len(), 1024 * 1024);
+    }
+
+    #[tokio::test]
+    async fn missing_logs_and_refused_reruns_say_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let (forge, _) = recording(dir.path(), "echo 'gh: Gone (HTTP 410)' >&2; exit 1");
+        let err = forge.job_log(&repo(), 9).await.unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::NotFound);
+        assert!(err.message.contains("expired"), "{}", err.message);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (forge, _) = recording(
+            dir.path(),
+            "echo '{\"message\":\"This workflow run cannot be retried\"}'; echo 'gh: This workflow run cannot be retried (HTTP 403)' >&2; exit 1",
+        );
+        let err = forge.rerun_failed_jobs(&repo(), 7).await.unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::Invalid);
+        assert!(err.message.contains("cannot be retried"), "{}", err.message);
+    }
+}

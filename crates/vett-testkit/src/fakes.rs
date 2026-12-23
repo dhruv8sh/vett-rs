@@ -12,6 +12,7 @@ use vett_core::agent::AgentProcess;
 use vett_core::authoring::{Comparison, Draft, DraftRequest, RepoFile};
 use vett_core::base::{BaseContext, BaseSuggestion};
 use vett_core::build::{BuildJob, BuildOutcome, BuildState, LoadSnapshot, StartedBuild};
+use vett_core::ci::{Job, RawLog, WorkflowRun};
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::event::{Event, NewEvent};
 use vett_core::forge::{
@@ -374,6 +375,12 @@ struct ForgeData {
     /// Per pull request: unknown answers left, and the mergeability to restore after.
     recomputing: HashMap<(RepoSlug, u64), (u32, vett_core::forge::MergeState)>,
     rate_limits: Option<vett_core::ratelimit::RateLimits>,
+    runs: Vec<WorkflowRun>,
+    jobs: HashMap<(RepoSlug, u64), Vec<Job>>,
+    job_logs: HashMap<(RepoSlug, u64), RawLog>,
+    reruns: Vec<(RepoSlug, u64)>,
+    /// The Actions reads made, in order: `runs`, `jobs` or `log`, and what of.
+    ci_calls: Vec<(&'static str, RepoSlug, u64)>,
     linked_boards: HashMap<RepoSlug, Vec<(u64, String)>>,
     views: HashMap<(RepoSlug, u64), Vec<ProjectView>>,
     snapshots: HashMap<(RepoSlug, u64), ProjectSnapshot>,
@@ -507,6 +514,38 @@ impl FakeForge {
     /// The pull requests `merge_pr` merged, in order.
     pub fn merges(&self) -> Vec<(RepoSlug, u64, MergeMethod)> {
         self.0.lock().unwrap().merges.clone()
+    }
+    /// A workflow run, listed in the order added.
+    pub fn add_run(&self, run: WorkflowRun) {
+        self.0.lock().unwrap().runs.push(run);
+    }
+    /// The jobs of `repo`'s run `run`.
+    pub fn set_jobs(&self, repo: &str, run: u64, jobs: Vec<Job>) {
+        self.0.lock().unwrap().jobs.insert((slug(repo), run), jobs);
+    }
+    /// The log of `repo`'s job `job` (without one: `NotFound`).
+    pub fn set_job_log(&self, repo: &str, job: u64, text: &str) {
+        let log = RawLog {
+            text: text.to_string(),
+            cut: false,
+        };
+        self.0
+            .lock()
+            .unwrap()
+            .job_logs
+            .insert((slug(repo), job), log);
+    }
+    /// The runs `rerun_failed_jobs` ran again, in order.
+    pub fn reruns(&self) -> Vec<(RepoSlug, u64)> {
+        self.0.lock().unwrap().reruns.clone()
+    }
+    /// The Actions reads so far: `runs` (with the limit), `jobs` (the run) or `log` (the job).
+    pub fn ci_calls(&self) -> Vec<(&'static str, RepoSlug, u64)> {
+        self.0.lock().unwrap().ci_calls.clone()
+    }
+    /// Lets calls for `repo` succeed again after `fail_repo`.
+    pub fn restore_repo(&self, repo: &str) {
+        self.0.lock().unwrap().failures.remove(&slug(repo));
     }
     pub fn add_pr(&self, pr: PullRequest) {
         self.0.lock().unwrap().prs.push(pr);
@@ -881,6 +920,60 @@ impl Forge for FakeForge {
             .take(usize::try_from(query.limit).unwrap_or(usize::MAX))
             .cloned()
             .collect())
+    }
+
+    async fn workflow_runs(
+        &self,
+        repo: &RepoSlug,
+        limit: u32,
+    ) -> Result<Vec<WorkflowRun>, PortError> {
+        let mut data = self.0.lock().unwrap();
+        data.ci_calls.push(("runs", repo.clone(), limit.into()));
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        Ok(data
+            .runs
+            .iter()
+            .filter(|r| &r.repo == repo)
+            .take(usize::try_from(limit).unwrap_or(usize::MAX))
+            .cloned()
+            .collect())
+    }
+
+    async fn run_jobs(&self, repo: &RepoSlug, run: u64) -> Result<Vec<Job>, PortError> {
+        let mut data = self.0.lock().unwrap();
+        data.ci_calls.push(("jobs", repo.clone(), run));
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        data.jobs.get(&(repo.clone(), run)).cloned().ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::NotFound,
+                format!("run {run} of {repo} not found"),
+            )
+        })
+    }
+
+    async fn job_log(&self, repo: &RepoSlug, job: u64) -> Result<RawLog, PortError> {
+        let mut data = self.0.lock().unwrap();
+        data.ci_calls.push(("log", repo.clone(), job));
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        data.job_logs
+            .get(&(repo.clone(), job))
+            .cloned()
+            .ok_or_else(|| PortError::new(PortErrorKind::NotFound, format!("no log of job {job}")))
+    }
+
+    async fn rerun_failed_jobs(&self, repo: &RepoSlug, run: u64) -> Result<(), PortError> {
+        let mut data = self.0.lock().unwrap();
+        if let Some(err) = data.failures.get(repo) {
+            return Err(err.clone());
+        }
+        data.reruns.push((repo.clone(), run));
+        Ok(())
     }
 
     async fn rate_limits(
