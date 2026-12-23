@@ -1,9 +1,9 @@
-//! The two tabs' specifications.
+//! The pages' specifications.
 
 use serde_json::{Map, Value, json};
 use vett_ui::{column, declared_action, field, rule};
 
-use super::{REQUESTS, RUNS};
+use super::{DRAFTS, REQUESTS, RUNS};
 
 const RUN_STATES: [&str; 6] = [
     "queued",
@@ -158,6 +158,63 @@ fn runs() -> Value {
     })
 }
 
+fn drafts() -> Value {
+    json!({
+        "title": "Drafts",
+        "icon": "review",
+        "position": 32,
+        "key": "id",
+        "fields": [
+            text("short_id"),
+            searched("pr"),
+            searched("project"),
+            text("repo"),
+            field("number", "number", json!({})),
+            searched("title"),
+            field("author", "text", json!({ "aliases": ["by"] })),
+            text("state"),
+            text("effort"),
+            text("model"),
+            text("guide"),
+            field("verdict", "enum", json!({ "values": ["approve", "request_changes"] })),
+            field("comments", "number", json!({})),
+            unsorted("posting"),
+            field("summary", "text", json!({ "text": true, "sortable": false })),
+            field("draft_comments", "tags", json!({ "sortable": false })),
+            field("included", "tags", json!({ "sortable": false })),
+            field("marked_comments", "tags", json!({ "sortable": false })),
+            field("cost", "number", json!({})),
+            unsorted("draft_json"),
+            field("when", "time", json!({ "aliases": ["age"] })),
+            unsorted("url"),
+        ],
+        "columns": [
+            column("pr", "PR", Some(22)),
+            column("title", "title", None),
+            column("author", "author", Some(14)),
+            column("verdict", "verdict", Some(15)),
+            column("posting", "comments", Some(8)),
+            column("when", "age", Some(5)),
+            column("cost", "cost", Some(6)),
+        ],
+        "rules": [
+            rule("changes", "Requests changes", "warning", "verdict:request_changes"),
+            rule("approves", "Approves", "success", "verdict:approve"),
+        ],
+        "actions": {
+            "post": declared_action("Post", "P", "many", false),
+            "delete": declared_action("Delete", "x", "many", false),
+            // The draft editor's save, for the run named by `args.for`.
+            "edit_draft": declared_action("Save draft", "w", "any", false),
+        },
+        "refresh_on": ["review.*"],
+    })
+}
+
 pub(crate) fn tabs() -> Map<String, Value> {
-    Map::from_iter([(REQUESTS.to_owned(), requests()), (RUNS.to_owned(), runs())])
+    Map::from_iter([
+        (REQUESTS.to_owned(), requests()),
+        (RUNS.to_owned(), runs()),
+        (DRAFTS.to_owned(), drafts()),
+    ])
 }

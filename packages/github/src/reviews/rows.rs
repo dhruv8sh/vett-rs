@@ -9,6 +9,8 @@ use vett_ui::prune;
 
 /// How many runs are listed; an older run a request still names is fetched by itself.
 const RUN_LIMIT: u32 = 100;
+/// The most the daemon lists at once.
+const DRAFT_LIMIT: u32 = 500;
 
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or("")
@@ -253,4 +255,34 @@ fn run_row(r: &Value) -> Value {
 
 pub(crate) fn runs(host: &Host) -> Result<Vec<Value>, Error> {
     Ok(run_list(host)?.iter().map(run_row).collect())
+}
+
+/// Every run waiting to be posted, also those too old for the runs' list.
+pub(crate) fn drafts(host: &Host) -> Result<Vec<Value>, Error> {
+    let list = host.primitive(
+        "review.list",
+        json!({ "state": "drafted", "limit": DRAFT_LIMIT }),
+    )?;
+    Ok(list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(draft_row)
+        .collect())
+}
+
+/// The run's row, with what posting it sends.
+fn draft_row(run: &Value) -> Value {
+    let mut row = run_row(run);
+    let (all, included) = comment_lines(run);
+    row["posting"] = if all.is_empty() {
+        "none".into()
+    } else {
+        format!("{} of {}", included.len(), all.len()).into()
+    };
+    let marked = marked_comments(run);
+    if !marked.is_empty() {
+        row["marked_comments"] = marked.into();
+    }
+    row
 }

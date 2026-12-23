@@ -8,7 +8,7 @@ use vett_sdk::protocol::Error;
 use vett_ui::{prune, words};
 
 use super::rows::comment_line;
-use super::{REQUESTS, RUNS, unknown};
+use super::{DRAFTS, REQUESTS, RUNS, unknown};
 
 /// The start options a person picked, passed through to `review.start`.
 const START_OPTIONS: [&str; 11] = [
@@ -176,7 +176,7 @@ pub(crate) fn run(
         (REQUESTS, "start") => host.primitive("review.start", start_args(&prs(rows), &given(args))),
         (REQUESTS, "post") => post_requests(host, rows, args),
         // The editor names its run: the cursor may have moved since it opened.
-        (REQUESTS, "edit_draft") => edit_draft(host, &args["for"], args),
+        (_, "edit_draft") => edit_draft(host, &args["for"], args),
         (REQUESTS, "milestone") => {
             let milestone = match &args["milestone"] {
                 v if v == "" => Value::Null,
@@ -198,20 +198,16 @@ pub(crate) fn run(
                 forge_edit(host, "forge.edit_labels", r, edit.clone())
             })
         }
-        (RUNS, "post") => each(rows, |r| post(host, &r["id"], r, args)),
+        (RUNS | DRAFTS, "post") => each(rows, |r| post(host, &r["id"], r, args)),
         (RUNS, "cancel") => each(rows, |r| {
             host.primitive(
                 "review.cancel",
                 prune(json!({ "key": r["id"], "reason": args["reason"] })),
             )
         }),
-        (RUNS, "delete") => each(rows, |r| {
+        (RUNS | DRAFTS, "delete") => each(rows, |r| {
             host.primitive("review.delete", json!({ "key": r["id"] }))
         }),
-        (RUNS, "edit_draft") => {
-            let key = rows.first().map_or(&Value::Null, |r| &r["id"]);
-            edit_draft(host, key, args)
-        }
         (RUNS, "retry") => {
             let mut a = given(args);
             if !a.contains_key("effort")

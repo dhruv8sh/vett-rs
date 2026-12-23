@@ -2,7 +2,7 @@
 //! real renderers.
 
 use serde_json::{Value, json};
-use vett_pkg_github::{REQUESTS, RUNS, Reviews};
+use vett_pkg_github::{DRAFTS, REQUESTS, RUNS, Reviews};
 use vett_pkg_testkit::{FakeHost, Screen, check_every_state};
 use vett_sdk::protocol::{Error, Surface};
 
@@ -33,6 +33,12 @@ fn drafted() -> Value {
             comment("b.rs", 9, "nit", "y", false),
         ],
     });
+    r
+}
+
+fn second_draft() -> Value {
+    let mut r = run("r303aaaa", 11, "drafted");
+    r["draft"] = json!({ "verdict": "approve", "summary": "Good to go", "comments": [] });
     r
 }
 
@@ -73,7 +79,20 @@ fn primitives(name: &str, args: &Value) -> Result<Value, Error> {
             // Older than the list: fetched by itself.
             request(8, Some(("r100aaaa", "posted"))),
         ] }),
-        "review.list" => json!([drafted(), failed(), run("r302aaaa", 9, "running")]),
+        "review.list" => {
+            let mut all = vec![
+                drafted(),
+                failed(),
+                run("r302aaaa", 9, "running"),
+                second_draft(),
+            ];
+            match args["state"].as_str() {
+                Some(state) => all.retain(|r| r["state"] == state),
+                // Too old for the runs' list.
+                None => all.truncate(3),
+            }
+            all.into()
+        }
         "review.get" => match args["key"].as_str() {
             Some("r100aaaa") => {
                 let mut r = drafted();
@@ -560,7 +579,135 @@ fn a_draft_that_was_not_shown_is_not_posted() {
 
 #[test]
 fn every_state_draws_on_both_surfaces() {
-    for page in [REQUESTS, RUNS] {
+    for page in [REQUESTS, RUNS, DRAFTS] {
         check_every_state(&mut FakeHost::start(Reviews, primitives), page);
+    }
+}
+
+#[test]
+fn drafts_lists_only_what_waits_to_be_posted() {
+    let mut host = start();
+    let rows = host.source(DRAFTS);
+    assert_eq!(
+        calls(&mut host),
+        [(
+            "review.list".to_owned(),
+            json!({ "state": "drafted", "limit": 500 })
+        )]
+    );
+    let ids: Vec<_> = rows.iter().map(|r| &r["id"]).collect();
+    assert_eq!(
+        ids,
+        ["r300aaaa", "r303aaaa"],
+        "also one too old for the runs"
+    );
+    assert_eq!(rows[0]["posting"], "1 of 2");
+    assert_eq!(rows[1]["posting"], "none");
+
+    let s = Screen::open(&mut host, DRAFTS, Surface::Tui);
+    has(
+        &s.text(&mut host),
+        &["Drafts (2)", "o/demo#5", "request_changes", "1 of 2"],
+    );
+    let mut none = Screen::with_rows(&host, DRAFTS, Surface::Tui, &[]);
+    has(&none.text(&mut host), &["no drafts to post"]);
+    assert_eq!(none.press(&mut host, "P")["notify"], "no draft selected");
+}
+
+#[test]
+fn a_draft_is_read_in_full_beside_the_list() {
+    for surface in [Surface::Tui, Surface::Gui] {
+        let mut host = start();
+        let mut s = Screen::open(&mut host, DRAFTS, surface);
+        if surface == Surface::Tui {
+            assert!(!s.render(&mut host).to_string().contains("Review r300"));
+            s.press(&mut host, "enter");
+        }
+        has(
+            &s.render(&mut host).to_string(),
+            &[
+                "Review r300 · o/demo#5",
+                "Needs a test",
+                "**will post** · a.rs:3 major: x",
+                "**skipped** · b.rs:9 nit: y",
+            ],
+        );
+        s.press(&mut host, "enter");
+        assert!(!s.render(&mut host).to_string().contains("Review r300"));
+    }
+}
+
+#[test]
+fn keys_and_buttons_of_a_draft() {
+    let mut host = start();
+    let mut s = Screen::open(&mut host, DRAFTS, Surface::Tui);
+    for (key, action) in [("P", "post"), ("x", "delete")] {
+        let e = s.press(&mut host, key);
+        assert_eq!(
+            (&e["action"], &e["rows"]),
+            (&json!(action), &json!(["r300aaaa"]))
+        );
+    }
+    assert_eq!(
+        s.press(&mut host, "o")["open_url"],
+        "https://github.com/o/demo/pull/5"
+    );
+    assert_eq!(s.press(&mut host, "J")["open_tab"], "page:github:runs");
+    assert_eq!(s.press(&mut host, "K")["open_tab"], "page:github:requests");
+
+    calls(&mut host);
+    let rows = s.action_input(&["r300aaaa".into(), "r303aaaa".into()]);
+    host.action(DRAFTS, "post", rows.clone(), Value::Null)
+        .unwrap();
+    host.action(DRAFTS, "delete", rows, Value::Null).unwrap();
+    assert_eq!(
+        calls(&mut host),
+        [
+            (
+                "review.post".to_owned(),
+                json!({ "key": "r300aaaa", "expected_draft": drafted()["draft"] })
+            ),
+            (
+                "review.post".to_owned(),
+                json!({ "key": "r303aaaa", "expected_draft": second_draft()["draft"] })
+            ),
+            ("review.delete".to_owned(), json!({ "key": "r300aaaa" })),
+            ("review.delete".to_owned(), json!({ "key": "r303aaaa" })),
+        ]
+    );
+
+    let gui = Screen::open(&mut host, DRAFTS, Surface::Gui);
+    assert_eq!(
+        buttons(&gui.render(&mut host)),
+        ["Edit draft", "Post", "Delete"]
+    );
+}
+
+/// What is typed for one review never reaches another: once a draft is posted its row goes,
+/// and the cursor is on the next one.
+#[test]
+fn the_draft_editor_stays_with_its_run() {
+    for (page, key, other) in [(DRAFTS, "e", "r303aaaa"), (RUNS, "enter", "r301aaaa")] {
+        for surface in [Surface::Tui, Surface::Gui] {
+            let mut host = start();
+            let mut s = Screen::open(&mut host, page, surface);
+            s.press(&mut host, key);
+            has(
+                &s.render(&mut host).to_string(),
+                &["Draft of r300", "a.rs:3 major: x", "Save draft"],
+            );
+            let sub = s.submit(&mut host, "draft", json!({ "summary": "Looks fine" }));
+            s.focus(other);
+            let tree = s.render(&mut host).to_string();
+            assert!(!tree.contains("Save draft"), "{page}: {tree}");
+
+            calls(&mut host);
+            let rows = s.action_input(&[other.into()]);
+            host.action(page, &sub.action, rows, sub.args).unwrap();
+            let made = calls(&mut host);
+            assert_eq!(made[1].0, "review.edit_draft");
+            assert_eq!(made[1].1["key"], "r300aaaa", "{page}");
+            assert_eq!(made[1].1["summary"], "Looks fine");
+        }
     }
 }

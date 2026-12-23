@@ -7,7 +7,7 @@ use vett_ui::{
     open_tab, open_url, pass, s,
 };
 
-use super::{REQUESTS, RUNS};
+use super::{DRAFTS, REQUESTS, RUNS};
 
 #[allow(clippy::too_many_lines, reason = "a table of keys")]
 pub(crate) fn commands() -> Vec<Command> {
@@ -16,6 +16,13 @@ pub(crate) fn commands() -> Vec<Command> {
     };
     let n = |name: &str, key: &str, short: &str, help: &str, on_item: bool| {
         command(RUNS, name, key, short, help, on_item).in_context(if on_item {
+            "run"
+        } else {
+            "runs"
+        })
+    };
+    let d = |name: &str, key: &str, short: &str, help: &str, on_item: bool| {
+        command(DRAFTS, name, key, short, help, on_item).in_context(if on_item {
             "run"
         } else {
             "runs"
@@ -153,6 +160,50 @@ pub(crate) fn commands() -> Vec<Command> {
             "go to the review requests",
             false,
         ),
+        d(
+            "inspect",
+            "enter",
+            "read",
+            "show or hide the whole draft: summary and comments",
+            true,
+        ),
+        d(
+            "edit",
+            "e",
+            "edit",
+            "edit the draft: verdict, summary and which comments are posted",
+            true,
+        ),
+        d(
+            "post",
+            "P",
+            "post",
+            "post the selected (or highlighted) drafts (asks first)",
+            true,
+        ),
+        d(
+            "delete",
+            "x",
+            "delete",
+            "delete the draft and its run; nothing is posted",
+            true,
+        ),
+        d("open", "o", "open", "open the PR in the browser", true),
+        d(
+            "close",
+            "esc",
+            "close",
+            "close the open form or detail pane",
+            false,
+        ),
+        d("runs", "J", "runs", "go to the review runs", false),
+        d(
+            "requests",
+            "K",
+            "requests",
+            "go to the review requests",
+            false,
+        ),
     ]
 }
 
@@ -248,23 +299,46 @@ pub(crate) fn edit_request_draft(view: &ViewContext, r: &Value) -> Value {
             state => format!("no draft to edit: the review of {pr} is {state}"),
         });
     }
-    let included = vett_ui::v(&r["included"]);
-    let included = if included.is_null() {
-        json!([])
-    } else {
-        included
+    open_editor(
+        view,
+        &r["run_key"],
+        &r["run_verdict"],
+        &r["run_summary"],
+        &r["included"],
+    )
+}
+
+/// Opens the draft editor on run `r`.
+pub(crate) fn edit_run_draft(view: &ViewContext, r: &Value) -> Value {
+    open_editor(view, &r["id"], &r["verdict"], &r["summary"], &r["included"])
+}
+
+/// The editor belongs to the run it was opened on (`draft_for`): the cursor moving on must
+/// not put what was typed on another review.
+fn open_editor(
+    view: &ViewContext,
+    run: &Value,
+    verdict: &Value,
+    summary: &Value,
+    included: &Value,
+) -> Value {
+    let included = match vett_ui::v(included) {
+        Value::Null => json!([]),
+        lines => lines,
     };
     let mut out = open(
         view,
         "draft",
-        json!({
-            "verdict": s(&r["run_verdict"]),
-            "summary": s(&r["run_summary"]),
-            "include": included,
-        }),
+        json!({ "verdict": s(verdict), "summary": s(summary), "include": included }),
     );
-    out["state"]["draft_for"] = json!(s(&r["run_key"]));
+    out["state"]["draft_for"] = json!(s(run));
     out
+}
+
+/// Whether the draft editor is open on run `r`.
+pub(crate) fn editing(view: &ViewContext, r: &Value) -> bool {
+    let state = ViewState::of(view);
+    state.mode() == Some("draft") && state.str("draft_for") == Some(s(&r["id"]).as_str())
 }
 
 fn requests(name: &str, view: &ViewContext) -> Option<Value> {
@@ -318,26 +392,11 @@ fn run_action(view: &ViewContext, action: &str, states: &[&str]) -> Value {
 
 fn runs(name: &str, view: &ViewContext) -> Option<Value> {
     let state = ViewState::of(view);
-    let drafting = state.mode() == Some("draft");
     let ended = ["drafted", "posted", "failed", "cancelled"];
     Some(match name {
         "edit" => on_row(view, "run", |r| {
-            if s(&r["state"]) == "drafted" && !drafting {
-                let included = vett_ui::v(&r["included"]);
-                let included = if included.is_null() {
-                    json!([])
-                } else {
-                    included
-                };
-                return open(
-                    view,
-                    "draft",
-                    json!({
-                        "verdict": s(&r["verdict"]),
-                        "summary": s(&r["summary"]),
-                        "include": included,
-                    }),
-                );
+            if s(&r["state"]) == "drafted" && !editing(view, r) {
+                return edit_run_draft(view, r);
             }
             state.set(json!({ "detail": !detail_open(view) }))
         }),
@@ -347,7 +406,7 @@ fn runs(name: &str, view: &ViewContext) -> Option<Value> {
         "delete" => run_action(view, "delete", &ended),
         "retry" => run_action(view, "retry", &["failed", "cancelled"]),
         "discard" => on_row(view, "run", |r| {
-            if !drafting {
+            if !editing(view, r) {
                 return notify("enter opens the draft first");
             }
             merge(
@@ -356,7 +415,7 @@ fn runs(name: &str, view: &ViewContext) -> Option<Value> {
             )
         }),
         "verdict" => on_row(view, "run", |r| {
-            if !drafting {
+            if !editing(view, r) {
                 return notify("enter opens the draft first");
             }
             let current = state.form("draft")["verdict"]
@@ -375,10 +434,26 @@ fn runs(name: &str, view: &ViewContext) -> Option<Value> {
     })
 }
 
+fn drafts(name: &str, view: &ViewContext) -> Option<Value> {
+    Some(match name {
+        "inspect" => on_row(view, "draft", |_| {
+            ViewState::of(view).set(json!({ "detail": !detail_open(view) }))
+        }),
+        "edit" => on_row(view, "draft", |r| edit_run_draft(view, r)),
+        "post" | "delete" => on_row(view, "draft", |_| json!({ "action": name })),
+        "open" => on_row(view, "draft", open_link),
+        "close" => dismiss(view, detail_open(view)),
+        "runs" => open_tab("page:github:runs"),
+        "requests" => open_tab("page:github:requests"),
+        _ => return None,
+    })
+}
+
 pub(crate) fn run(name: &str, view: &ViewContext) -> Option<Value> {
     match view.tab.as_str() {
         REQUESTS => requests(name, view),
         RUNS => runs(name, view),
+        DRAFTS => drafts(name, view),
         _ => None,
     }
 }

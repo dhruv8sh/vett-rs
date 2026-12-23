@@ -1,4 +1,4 @@
-//! Both tabs on both surfaces: a table, a detail pane, wizards, and on the desktop buttons.
+//! The pages on both surfaces: a table, a detail pane, wizards, and on the desktop buttons.
 
 use serde_json::{Value, json};
 use vett_sdk::protocol::{Surface, ViewContext};
@@ -8,7 +8,7 @@ use vett_ui::{
     toolbar, truthy, v,
 };
 
-use super::keys::{edit_request_draft, postable};
+use super::keys::{edit_request_draft, edit_run_draft, editing, postable};
 
 const EFFORTS: [&str; 5] = ["", "low", "medium", "high", "max"];
 const PRIORITIES: [&str; 5] = ["", "urgent", "high", "normal", "low"];
@@ -25,6 +25,11 @@ const RUN_RULES: [(&str, &str, &str); 3] = [
     ("failed", "Failed", "danger"),
     ("drafted", "Ready to post", "info"),
     ("running", "Running", "warning"),
+];
+
+const DRAFT_RULES: [(&str, &str, &str); 2] = [
+    ("changes", "Requests changes", "warning"),
+    ("approves", "Approves", "success"),
 ];
 
 fn run_tone(state: &str) -> Option<&'static str> {
@@ -127,6 +132,16 @@ fn status_detail(r: &Value, surface: Surface) -> Value {
 
 /// The request's review run, in place.
 fn request_run_detail(r: &Value, surface: Surface) -> Value {
+    let keys = if s(&r["run"]) == "drafted" {
+        "e edit draft · P post · v PR status · J runs · o open"
+    } else {
+        "v PR status · J runs · o open"
+    };
+    run_in_full(r, surface, keys)
+}
+
+/// A run with its whole draft: the summary and every comment.
+fn run_in_full(r: &Value, surface: Surface, keys: &str) -> Value {
     let state = s(&r["run"]);
     let verdict = s(&r["run_verdict"]);
     let pairs = kv(vec![
@@ -165,11 +180,6 @@ fn request_run_detail(r: &Value, surface: Surface) -> Value {
         parts.push((nothing(waiting), fill(1)));
     }
     if surface == Surface::Tui {
-        let keys = if state == "drafted" {
-            "e edit draft · P post · v PR status · J runs · o open"
-        } else {
-            "v PR status · J runs · o open"
-        };
         parts.push((text(keys, Some("muted")), len(1)));
     }
     let heading = format!("Review {} · {}", s(&r["run_id"]), s(&r["pr"]));
@@ -400,12 +410,19 @@ fn request_draft_editor(r: &Value, run_key: &str) -> Option<Value> {
             "draft_comments": r["draft_comments"],
             "included": r["included"],
         });
-        draft_editor(&run, Some(json!({ "for": run_key })), "P post")
+        draft_editor(&run, run_key, "P post")
     })
 }
 
-/// The draft editor: verdict, summary, and which comments are posted.
-fn draft_editor(r: &Value, args: Option<Value>, keys: &str) -> Value {
+/// The draft editor of the highlighted run, while it is open on that run.
+fn run_draft_editor(view: &ViewContext, keys: &str) -> Option<Value> {
+    let r = Model::of(view).focused().filter(|r| editing(view, r))?;
+    Some(draft_editor(r, &s(&r["id"]), keys))
+}
+
+/// The draft editor: verdict, summary, and which comments are posted. Its save names the
+/// run: the cursor may have moved since it opened.
+fn draft_editor(r: &Value, run_key: &str, keys: &str) -> Value {
     let list = |cell: &Value| match v(cell) {
         Value::Array(a) => a,
         _ => Vec::new(),
@@ -440,7 +457,13 @@ fn draft_editor(r: &Value, args: Option<Value>, keys: &str) -> Value {
             s(&r["short_id"]),
             s(&r["pr"])
         )),
-        form("draft", fields, "Save draft", "edit_draft", args),
+        form(
+            "draft",
+            fields,
+            "Save draft",
+            "edit_draft",
+            Some(json!({ "for": run_key })),
+        ),
         Some("info"),
     )
 }
@@ -452,12 +475,7 @@ fn run_actions(view: &ViewContext) -> Option<Value> {
         |label: &str, action: &str| button(label, json!({ "action": action, "rows": [r["id"]] }));
     let mut items = Vec::new();
     if state == "drafted" {
-        let mut edit = ViewState::of(view).set(json!({ "mode": "draft" }));
-        edit["form"] = json!({
-            "id": "draft",
-            "values": { "verdict": s(&r["verdict"]), "summary": s(&r["summary"]) },
-        });
-        items.push(button("Edit draft", edit));
+        items.push(button("Edit draft", edit_run_draft(view, r)));
         items.push(act("Post", "post"));
     }
     if matches!(state.as_str(), "queued" | "running") {
@@ -476,10 +494,7 @@ fn run_actions(view: &ViewContext) -> Option<Value> {
 pub(crate) fn runs(view: &ViewContext) -> Value {
     let model = Model::of(view);
     let focused = model.focused();
-    let wizard = match (ViewState::of(view).mode(), focused) {
-        (Some("draft"), Some(r)) => Some(draft_editor(r, None, "P post · d discard")),
-        _ => None,
-    };
+    let wizard = run_draft_editor(view, "P post · d discard");
     layout(
         view,
         Page {
@@ -492,6 +507,48 @@ pub(crate) fn runs(view: &ViewContext) -> Value {
             actions: run_actions(view),
             detail: detail_open(view).then(|| run_detail(focused, view.surface)),
             wizard,
+            ..Page::default()
+        },
+    )
+}
+
+// ---------------------------------------------------------------- drafts
+
+fn draft_detail(view: &ViewContext) -> Value {
+    let Some(r) = Model::of(view).focused() else {
+        return block(Some("Draft"), nothing("no draft selected"), None);
+    };
+    let run = json!({
+        "title": r["title"],
+        "pr": r["pr"],
+        "run": r["state"],
+        "run_id": r["short_id"],
+        "run_verdict": r["verdict"],
+        "run_summary": r["summary"],
+        "run_comments": r["marked_comments"],
+        "run_cost": r["cost"],
+    });
+    run_in_full(
+        &run,
+        view.surface,
+        "e edit · P post · x delete · o open · J runs",
+    )
+}
+
+pub(crate) fn drafts(view: &ViewContext) -> Value {
+    let model = Model::of(view);
+    layout(
+        view,
+        Page {
+            header: Some(counts(model, &DRAFT_RULES)),
+            main: table_of(
+                view,
+                "no drafts to post: a review waits here once its agent is done",
+                &["pr", "verdict"],
+            ),
+            actions: run_actions(view),
+            detail: detail_open(view).then(|| draft_detail(view)),
+            wizard: run_draft_editor(view, "P post"),
             ..Page::default()
         },
     )

@@ -1,5 +1,5 @@
-//! Reviews: pull requests waiting for your review (`reviews`), and the review agents' runs
-//! (`review_runs`) with their drafts to post.
+//! Reviews: pull requests waiting for your review (`requests`), the review agents' runs
+//! (`runs`), and the drafts they left for you to post (`drafts`).
 
 mod actions;
 mod keys;
@@ -13,6 +13,7 @@ use vett_sdk::{Host, Package};
 
 pub const REQUESTS: &str = "requests";
 pub const RUNS: &str = "runs";
+pub const DRAFTS: &str = "drafts";
 
 pub struct Reviews;
 
@@ -29,6 +30,7 @@ impl Package for Reviews {
         match tab {
             REQUESTS => rows::requests(host),
             RUNS => rows::runs(host),
+            DRAFTS => rows::drafts(host),
             other => Err(unknown(format!("no tab `{other}`"))),
         }
     }
@@ -49,6 +51,7 @@ impl Package for Reviews {
         match view.tab.as_str() {
             REQUESTS => Ok(view::requests(&view)),
             RUNS => Ok(view::runs(&view)),
+            DRAFTS => Ok(view::drafts(&view)),
             other => Err(unknown(format!("no tab `{other}`"))),
         }
     }

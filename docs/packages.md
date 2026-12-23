@@ -83,7 +83,7 @@ A package has one or more *pages*. `tabs` in `vett.ron` says which tab each show
 ```ron
 tabs: [
     "page:dashboard:projects",
-    (title: "Reviews", key: "r", pages: ["page:github:requests", "page:github:runs"]),
+    (title: "Reviews", key: "r", pages: ["page:github:requests", "page:github:runs", "page:github:drafts"]),
     (title: "Work", key: "w", pages: ["page:tasks:tasks", "page:git:worktrees"]),
 ],
 ```
