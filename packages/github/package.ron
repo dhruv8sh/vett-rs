@@ -3,6 +3,8 @@
     version: "1.0.0",
     binary: "vett-pkg-github",
     permissions: ["forge_read", "forge_write", "store_read", "store_write", "agent"],
+    // An agent writing release notes or an issue is given five minutes; what it wrote is paid for.
+    timeout_secs: 330,
     exports: [
         "start_reviews", "set_review_guide", "forget_review_guide",
         "new_milestone", "new_issue", "draft_issue",
@@ -127,5 +129,13 @@
         (id: "items:parent"),
         (id: "items:blocker"),
         (id: "items:back"),
+        (id: "releases:inspect"),
+        (id: "releases:esc"),
+        (id: "releases:notes"),
+        (id: "releases:release"),
+        (id: "releases:discard"),
+        (id: "releases:items"),
+        (id: "releases:open"),
+        (id: "releases:copy_url"),
     ],
 )

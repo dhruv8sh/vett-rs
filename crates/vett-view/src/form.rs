@@ -17,6 +17,8 @@ use serde_json::{Map, Value as Json};
 pub enum FieldKind {
     /// A string.
     Text,
+    /// A string of several lines.
+    Area,
     /// A string, shown masked.
     Secret,
     /// One of `options`, a string.
@@ -30,7 +32,9 @@ pub enum FieldKind {
 impl FieldKind {
     fn accepts(self, v: &Json) -> bool {
         match self {
-            FieldKind::Text | FieldKind::Secret | FieldKind::Select => v.is_string(),
+            FieldKind::Text | FieldKind::Area | FieldKind::Secret | FieldKind::Select => {
+                v.is_string()
+            }
             FieldKind::Check => v.is_boolean(),
             FieldKind::Multi => is_string_list(v),
         }
@@ -38,7 +42,7 @@ impl FieldKind {
 
     fn expected(self) -> &'static str {
         match self {
-            FieldKind::Text | FieldKind::Secret | FieldKind::Select => "a string",
+            FieldKind::Text | FieldKind::Area | FieldKind::Secret | FieldKind::Select => "a string",
             FieldKind::Check => "a boolean",
             FieldKind::Multi => "a list of strings",
         }

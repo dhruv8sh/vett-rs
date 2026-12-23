@@ -1,46 +1,72 @@
-//! Releases: what a milestone still needs, its notes and its draft release.
+//! Releases: what a milestone still needs, its notes and its draft release (`releases`).
 
-use serde_json::{Map, Value, json};
+mod actions;
+mod commands;
+mod rows;
+mod view;
+
+use serde_json::{Map, Value};
 use vett_sdk::protocol::{Declaration, Error, ViewContext};
 use vett_sdk::{Host, Package};
-use vett_ui::{Model, TableOpts, block, column, field};
 
 const TAB: &str = "releases";
 
 pub struct Releases;
 
-fn tab() -> Value {
-    json!({
-        "title": "Releases",
-        "position": 62,
-        "key": "id",
-        "fields": [field("id", "text", json!({ "text": true }))],
-        "columns": [column("id", "id", None)],
-    })
-}
-
 impl Package for Releases {
     fn declare(&self, _config: Value) -> Result<Declaration, Error> {
         Ok(Declaration {
-            tabs: Map::from_iter([(TAB.to_owned(), tab())]),
+            tabs: Map::from_iter([(TAB.to_owned(), rows::tab())]),
+            commands: commands::declared(),
             ..Declaration::default()
         })
     }
 
-    fn source(&self, _host: &Host, _tab: &str) -> Result<Vec<Value>, Error> {
-        Ok(Vec::new())
+    fn source(&self, host: &Host, _tab: &str) -> Result<Vec<Value>, Error> {
+        rows::source(host)
+    }
+
+    fn summary(&self, host: &Host, _tab: &str, rows: Vec<Value>) -> Result<Value, Error> {
+        Ok(rows::summary(host, &rows))
+    }
+
+    fn action(
+        &self,
+        host: &Host,
+        _tab: &str,
+        action: &str,
+        rows: Vec<Value>,
+        args: Value,
+        _dry_run: bool,
+    ) -> Result<Value, Error> {
+        actions::run(host, action, &rows, &args)
+    }
+
+    fn action_result(
+        &self,
+        _host: &Host,
+        view: ViewContext,
+        result: Value,
+    ) -> Result<Value, Error> {
+        Ok(actions::ended(&view, &result))
     }
 
     fn render(&self, _host: &Host, view: ViewContext) -> Result<Value, Error> {
-        let model = Model::of(&view);
-        let table = vett_ui::table(
-            &vett_ui::empty_text(model, "no milestones to release"),
-            TableOpts::default(),
-        );
-        Ok(vett_ui::prune(block(
-            Some(&vett_ui::title(model, "")),
-            table,
-            None,
-        )))
+        Ok(view::render(&view))
     }
+
+    fn command(
+        &self,
+        _host: &Host,
+        command: &str,
+        _args: Value,
+        view: ViewContext,
+    ) -> Result<Value, Error> {
+        commands::run(&view, command)
+            .ok_or_else(|| unknown(format!("no command `{command}` on `{TAB}`")))
+    }
+}
+
+fn unknown(message: String) -> Error {
+    Error::new("unknown_method", message)
 }

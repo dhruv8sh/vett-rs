@@ -3,6 +3,7 @@
 //! ([`vett_view::TabView::form_set`]).
 
 use std::collections::BTreeMap;
+use std::ops::Range;
 
 use serde_json::{Map, Value as Json};
 
@@ -133,6 +134,12 @@ impl FormUi {
             .min(text.chars().count())
     }
 
+    /// [`FormUi::cursor`] of an `area`, which starts at the top so that its text shows.
+    pub fn area_cursor(&self, form: &str, key: &str, text: &str) -> usize {
+        let at = self.cursors.get(&(form.to_owned(), key.to_owned()));
+        at.copied().unwrap_or(0).min(text.chars().count())
+    }
+
     pub fn set_cursor(&mut self, form: &str, key: &str, at: usize) {
         self.cursors.insert((form.to_owned(), key.to_owned()), at);
     }
@@ -162,11 +169,32 @@ pub fn field_value(values: &Map<String, Json>, f: &FormFieldSpec) -> Json {
         return v.clone();
     }
     match f.kind {
-        FieldKind::Text | FieldKind::Secret => Json::String(String::new()),
+        FieldKind::Text | FieldKind::Area | FieldKind::Secret => Json::String(String::new()),
         FieldKind::Select => Json::String(f.options.first().cloned().unwrap_or_default()),
         FieldKind::Check => Json::Bool(false),
         FieldKind::Multi => Json::Array(Vec::new()),
     }
+}
+
+/// The chars of the line of `text` that char `at` is in, without its line break.
+pub fn line_of(text: &str, at: usize) -> Range<usize> {
+    let chars: Vec<char> = text.chars().collect();
+    let at = at.min(chars.len());
+    let start = chars[..at].iter().rposition(|c| *c == '\n');
+    let end = chars[at..].iter().position(|c| *c == '\n');
+    start.map_or(0, |i| i + 1)..end.map_or(chars.len(), |i| at + i)
+}
+
+/// Char `at`'s place on the line below (`down`) or above; `None`: there is no such line.
+pub fn next_line(text: &str, at: usize, down: bool) -> Option<usize> {
+    let here = line_of(text, at);
+    let to = if down {
+        (here.end < text.chars().count()).then_some(here.end + 1)
+    } else {
+        here.start.checked_sub(1)
+    }?;
+    let line = line_of(text, to);
+    Some((line.start + at - here.start).min(line.end))
 }
 
 /// Inserts `c` at char index `at`.

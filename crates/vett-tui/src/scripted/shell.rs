@@ -32,8 +32,8 @@ use vett_view::{
 };
 
 use super::form::{
-    Focusable, FormUi, Popup, Target, field_value, focusables, form_fields, insert_char,
-    remove_char,
+    Focusable, FormUi, Popup, Target, field_value, focusables, form_fields, insert_char, line_of,
+    next_line, remove_char,
 };
 use super::keys::key_name;
 use super::mouse::{self, Click, Hit};
@@ -1338,12 +1338,18 @@ impl ScriptedApp {
             return Vec::new();
         };
         match field {
-            Some(f) if matches!(f.kind, FieldKind::Text | FieldKind::Secret) => {
+            Some(f)
+                if matches!(
+                    f.kind,
+                    FieldKind::Text | FieldKind::Area | FieldKind::Secret
+                ) =>
+            {
                 if let Some(cell) = cell {
                     let v = field_value(&tab.view.form_values(form), &f);
                     let text = v.as_str().unwrap_or_default();
                     let secret = f.kind == FieldKind::Secret;
-                    let shown: String = text.chars().skip(from).collect();
+                    let shown = text.chars().skip(from);
+                    let shown: String = shown.take_while(|c| *c != '\n').collect();
                     let at = char_at(&shown, usize::from(cell), secret);
                     tab.ui.set_cursor(form, &f.key, from + at);
                 }
@@ -1617,10 +1623,16 @@ impl ScriptedApp {
         let v = field_value(&values, f);
         let up_down = |tab: &mut Tab, fwd: bool| tab.ui.cycle(&tree, fwd);
         match f.kind {
-            FieldKind::Text | FieldKind::Secret => {
+            FieldKind::Text | FieldKind::Area | FieldKind::Secret => {
                 let text = v.as_str().unwrap_or_default().to_owned();
-                let at = tab.ui.cursor(&form, &f.key, &text);
                 let len = text.chars().count();
+                let area = f.kind == FieldKind::Area;
+                let (at, line) = if area {
+                    let at = tab.ui.area_cursor(&form, &f.key, &text);
+                    (at, line_of(&text, at))
+                } else {
+                    (tab.ui.cursor(&form, &f.key, &text), 0..len)
+                };
                 match ev.code {
                     KeyCode::Char(c) if !ev.modifiers.contains(KeyModifiers::CONTROL) => {
                         set(tab, &form, &f.key, Json::String(insert_char(&text, at, c)));
@@ -1635,8 +1647,24 @@ impl ScriptedApp {
                     }
                     KeyCode::Left => tab.ui.set_cursor(&form, &f.key, at.saturating_sub(1)),
                     KeyCode::Right => tab.ui.set_cursor(&form, &f.key, (at + 1).min(len)),
-                    KeyCode::Home => tab.ui.set_cursor(&form, &f.key, 0),
-                    KeyCode::End => tab.ui.set_cursor(&form, &f.key, len),
+                    KeyCode::Home => tab.ui.set_cursor(&form, &f.key, line.start),
+                    KeyCode::End => tab.ui.set_cursor(&form, &f.key, line.end),
+                    KeyCode::Enter if area => {
+                        set(
+                            tab,
+                            &form,
+                            &f.key,
+                            Json::String(insert_char(&text, at, '\n')),
+                        );
+                        tab.ui.set_cursor(&form, &f.key, at + 1);
+                    }
+                    KeyCode::Up | KeyCode::Down if area => {
+                        let down = ev.code == KeyCode::Down;
+                        match next_line(&text, at, down) {
+                            Some(at) => tab.ui.set_cursor(&form, &f.key, at),
+                            None => up_down(tab, down),
+                        }
+                    }
                     KeyCode::Enter | KeyCode::Down => up_down(tab, true),
                     KeyCode::Up => up_down(tab, false),
                     _ => {}

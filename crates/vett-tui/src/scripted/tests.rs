@@ -3834,3 +3834,80 @@ async fn a_click_in_scrolled_text_puts_the_cursor_there() {
     let title = h.app.active_tab().unwrap().view.form_values("new")["title"].clone();
     assert!(title.as_str().unwrap().ends_with("W_XYZ"), "{title}");
 }
+
+/// Every line of a text of several is kept, shown, and edited in place.
+#[tokio::test]
+async fn an_area_takes_several_lines() {
+    let view = Fake::new(|_| {
+        Ok(json!({ "type": "form", "id": "f", "fields": [
+            { "key": "title", "label": "title", "kind": "text", "value": "v1" },
+            { "key": "body", "label": "notes", "kind": "area", "value": "## Fixes\n- one\n\n- three",
+              "required": true },
+        ], "submit": { "label": "Go", "action": "go" } }))
+    });
+    let mut app = app_over(tui(&[("items", view)])).await.app;
+    app.connect(catalogue(1, vec![info("items", 0)]), Vec::new())
+        .await;
+    app.server(ServerMsg::Snapshot(snap("items", 1, vec![row("a", "p")])))
+        .await;
+    let shown = screen(&app_screen(&app, 40, 16).0);
+    for line in ["## Fixes", "- one", "- three", "enter new line"] {
+        assert!(shown.contains(line), "`{line}`:\n{shown}");
+    }
+    let mut press = async |codes: &[KeyCode]| {
+        let mut out = Vec::new();
+        for c in codes {
+            out = app.key(code(*c)).await;
+        }
+        out
+    };
+    // Down the lines from the top; `enter` breaks one.
+    press(&[KeyCode::Tab, KeyCode::Down, KeyCode::End, KeyCode::Enter]).await;
+    press(&[KeyCode::Char('-'), KeyCode::Char('q'), KeyCode::Home]).await;
+    press(&[KeyCode::Char('>'), KeyCode::Up, KeyCode::Up]).await;
+    press(&[KeyCode::End, KeyCode::Backspace]).await;
+    let shown = screen(&app_screen(&app, 40, 16).0);
+    assert!(
+        shown.contains(">-q") && shown.contains("## Fixe"),
+        "{shown}"
+    );
+
+    // A click puts the cursor on the line it is on, at its end when beyond.
+    let mut terminal = Terminal::new(TestBackend::new(40, 16)).unwrap();
+    let mut drawn = Drawn::default();
+    terminal.draw(|f| drawn = app.draw(f)).unwrap();
+    let (x, y) = find_text(terminal.backend().buffer(), "- one").unwrap();
+    let click = crossterm::event::MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: x + 12,
+        row: y,
+        modifiers: KeyModifiers::NONE,
+    };
+    app.mouse(click, &drawn.hits).await;
+    app.key(key('!')).await;
+    let out = app.key(sends()[0]).await;
+    let [ClientMsg::Action(req)] = sent(&out)[..] else {
+        panic!("{out:?}")
+    };
+    assert_eq!(
+        req.args,
+        json!({ "title": "v1", "body": "## Fixe\n- one!\n>-q\n\n- three" })
+    );
+}
+
+#[tokio::test]
+async fn an_area_wraps_and_scrolls_to_its_cursor() {
+    let v = instance(snap("t", 1, vec![])).await;
+    let long = format!("{}\nthe end", "some words ".repeat(60));
+    let tree = popup_of(&json!([
+        { "key": "body", "label": "notes", "kind": "area", "value": long },
+    ]));
+    let (buf, _) = draw_tree(&tree, &v, &focused_on(0), 60, 16);
+    let s = screen(&buf);
+    assert!(s.contains("more ↓") && s.contains("[ Start ]"), "{s}");
+    assert!(!s.contains("the end"), "{s}");
+    let mut ui = focused_on(0);
+    ui.set_cursor("f", "body", usize::MAX);
+    let s = screen(&draw_tree(&tree, &v, &ui, 60, 16).0);
+    assert!(s.contains("the end") && s.contains("more ↑"), "{s}");
+}
