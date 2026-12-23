@@ -865,7 +865,12 @@ fn restart_leaves_the_daemon_running_when_this_build_cannot_open_the_database() 
     // `--force` stops it anyway; this build then cannot start one.
     let (code, body) = env.json(&["daemon", "restart", "--force"]);
     assert_ne!(code, 0, "{body}");
-    assert!(env.daemon_pids().is_empty(), "{:?}", env.daemon_pids());
+    // It is stopped once it lets go of its lock; the process ends a moment later.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !env.daemon_pids().is_empty() {
+        assert!(Instant::now() < deadline, "{:?}", env.daemon_pids());
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]

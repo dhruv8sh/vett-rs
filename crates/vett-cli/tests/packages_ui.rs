@@ -83,6 +83,28 @@ impl Ui {
         ui
     }
 
+    /// Connects again after the daemon went away, as the event loop does.
+    async fn reconnect(&mut self, paths: &Paths) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        self.session = loop {
+            let info = ClientInfo {
+                surface: Surface::Tui,
+                version: env!("CARGO_PKG_VERSION").to_owned(),
+            };
+            match vett_client::models::connect(&paths.models_socket(), info).await {
+                Ok(session) => break session,
+                Err(e) => assert!(Instant::now() < deadline, "{e}"),
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let (catalogue, diagnostics) = (
+            self.session.catalogue.clone(),
+            self.session.diagnostics.clone(),
+        );
+        let out = self.app.connect(catalogue, diagnostics).await;
+        self.send(out).await;
+    }
+
     async fn send(&self, out: Vec<Out>) {
         for o in out {
             let Out::Send(m) = o else { continue };
@@ -508,4 +530,142 @@ async fn a_wedged_package_never_blocks_the_ui() {
     ui.until(&["view error", "did not answer within 8s"]).await;
     assert!(started.elapsed() < Duration::from_secs(25));
     runtime.stop().await;
+}
+
+/// `vett.ron` with `tabs` as its list of tabs.
+fn write_tabs(paths: &Paths, plain: &str, tabs: &str) {
+    let end = plain.rfind(')').unwrap();
+    let text = format!("{}tabs: {tabs},\n)\n", &plain[..end]);
+    std::fs::write(paths.config_dir.join("vett.ron"), text).unwrap();
+}
+
+/// The bar of an open UI follows `vett.ron`, and a mistake there leaves it as it was.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_ui_follows_vett_ron() {
+    let home = tempfile::Builder::new()
+        .prefix("vett")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let paths = Paths::from_home(&std::fs::canonicalize(home.path()).unwrap());
+    vett_host::files::scaffold(&paths).unwrap();
+    let ports = fakes("/nowhere").ports;
+    let host = ExecutableHost::new(paths.clone()).with_first_party(shipped());
+    let runtime = serve(ports, &paths, host).await;
+    let mut ui = Ui::open(&paths, vett_client::Client::new(paths.socket())).await;
+    ui.until(&["Settings", "Builds", "Worktrees"]).await;
+    let out = ui.app.switch(&TabId::from("settings:settings")).await;
+    ui.send(out).await;
+    ui.until(&["apps.editor"]).await;
+
+    let plain = std::fs::read_to_string(paths.config_dir.join("vett.ron")).unwrap();
+    let together =
+        r#"[(title: "Mine", key: "u", pages: ["page:builds:builds", "page:settings:settings"])]"#;
+    write_tabs(&paths, &plain, together);
+    let screen = ui
+        .until(&["Mine ▾", "1 Builds", "2 Settings", "apps.editor"])
+        .await;
+    assert!(screen.contains("switch page"), "{screen}");
+    assert_eq!(
+        ui.app.active(),
+        Some(&TabId::from("settings:settings")),
+        "stays on its page"
+    );
+    ui.type_key('[').await;
+    assert_eq!(ui.app.active(), Some(&TabId::from("builds:builds")));
+
+    // Half an edit saved: the tabs go on as they were.
+    std::fs::write(paths.config_dir.join("vett.ron"), "(tabs: [").unwrap();
+    let client = vett_client::Client::new(paths.socket());
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let now = client.packages().await.unwrap();
+        if now.diagnostics.iter().any(|d| d.contains("vett.ron")) {
+            let settings = now.packages.iter().find(|p| p.name == "settings").unwrap();
+            assert_eq!(
+                settings.tabs["settings:settings"]["parent"],
+                "builds:builds"
+            );
+            break;
+        }
+        assert!(Instant::now() < deadline, "{:?}", now.diagnostics);
+        ui.pump().await;
+    }
+    ui.until(&["Mine ▾", "1 Builds", "2 Settings"]).await;
+
+    write_tabs(&paths, &plain, r#"["page:settings:settings"]"#);
+    ui.until(&["1 Settings"]).await;
+    let screen = ui.screen().await;
+    assert!(!screen.contains("Mine"), "{screen}");
+    runtime.stop().await;
+}
+
+/// Runs the built `vett` for the home at `root`.
+fn vett(root: &Path, args: &[&str]) {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_vett"))
+        .args(args)
+        .env("VETT_HOME", root)
+        .env_remove("VETT_RUNTIME_DIR")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "vett {args:?}: {stderr}");
+}
+
+/// Stops the daemon of a home, whatever became of the test.
+struct StopDaemon<'a>(&'a Path);
+
+impl Drop for StopDaemon<'_> {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new(env!("CARGO_BIN_EXE_vett"))
+            .args(["daemon", "stop"])
+            .env("VETT_HOME", self.0)
+            .env_remove("VETT_RUNTIME_DIR")
+            .output();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_ui_survives_a_daemon_restart() {
+    let home = tempfile::Builder::new()
+        .prefix("vett")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let root = std::fs::canonicalize(home.path()).unwrap();
+    let paths = Paths::from_home(&root);
+    let _stop = StopDaemon(&root);
+    vett(&root, &["daemon", "--detach"]);
+    let mut ui = Ui::open(&paths, vett_client::Client::new(paths.socket())).await;
+    ui.until(&["Settings", "Builds"]).await;
+    let out = ui.app.switch(&TabId::from("settings:settings")).await;
+    ui.send(out).await;
+    ui.until(&["apps.editor", "apps.browser"]).await;
+    for c in "/editor".chars() {
+        ui.type_key(c).await;
+    }
+    ui.press(KeyCode::Enter).await;
+    assert!(!ui.screen().await.contains("apps.browser"));
+
+    vett(&root, &["daemon", "stop"]);
+    while ui.session.messages.recv().await.is_some() {}
+    ui.app.disconnect();
+    let screen = ui.until(&["offline"]).await;
+    assert!(
+        screen.contains("apps.editor"),
+        "what it had stays: {screen}"
+    );
+
+    vett(&root, &["daemon", "--detach"]);
+    ui.reconnect(&paths).await;
+    let deadline = Instant::now() + Duration::from_secs(20);
+    // The packages start again; the page comes back with its search.
+    loop {
+        let screen = ui.until(&["Settings"]).await;
+        if screen.contains("apps.editor") && !screen.contains("offline") {
+            assert!(!screen.contains("apps.browser"), "{screen}");
+            break;
+        }
+        assert!(Instant::now() < deadline, "{screen}");
+        ui.pump().await;
+    }
+    assert_eq!(ui.app.active(), Some(&TabId::from("settings:settings")));
 }
