@@ -1416,10 +1416,14 @@ fn form(ui: &mut Ui, id: &str, fields: &[Field], submit: &Submit, cx: &mut Cx<'_
                     });
                 };
                 match f.kind {
-                    FieldKind::Text | FieldKind::Secret => {
+                    FieldKind::Text | FieldKind::Area | FieldKind::Secret => {
                         let buf = cx.forms.text.entry(k).or_default();
                         let w = ui.available_width();
-                        let field = c::text_field(ui, buf, "", f.kind == FieldKind::Secret, w);
+                        let field = if f.kind == FieldKind::Area {
+                            c::text_area(ui, buf)
+                        } else {
+                            c::text_field(ui, buf, "", f.kind == FieldKind::Secret, w)
+                        };
                         typing |= field.has_focus() || field.lost_focus();
                         if field.changed() {
                             let v = Json::String(buf.clone());
@@ -2063,6 +2067,21 @@ mod tests {
         f.busy_forms.clear();
         f.overlay = Some(crate::scripted::shell::Overlay::Help(Vec::new()));
         assert_eq!(draw(&f, ctrl_enter()).1, []);
+    }
+
+    #[test]
+    fn an_area_shows_its_lines() {
+        let mut f = frame_with(&json!({ "type": "form", "id": "f", "fields": [
+            { "key": "body", "label": "Notes", "kind": "area" }],
+            "submit": { "label": "Go", "action": "go" } }));
+        let body = json!("## Fixes\n- one");
+        f.forms.insert(
+            "f".into(),
+            serde_json::Map::from_iter([("body".to_owned(), body)]),
+        );
+        let (texts, out, _) = draw(&f, egui::RawInput::default());
+        assert!(has(&texts, "## Fixes\n- one"), "{texts:?}");
+        assert_eq!(out, []);
     }
 
     /// Review comments are sentences: each has its own line, inside the dialog.

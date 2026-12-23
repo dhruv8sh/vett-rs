@@ -711,6 +711,33 @@ pub fn text_field(
     )
 }
 
+/// The most of a [`text_area`] that shows at once, in points; the rest scrolls.
+const AREA_HEIGHT: f32 = 280.0;
+
+/// A text field of several lines, as wide as there is room.
+pub fn text_area(ui: &mut Ui, buf: &mut String) -> Response {
+    egui::Frame::new()
+        .fill(theme::bg1())
+        .stroke(Stroke::new(1.0, theme::line_hi()))
+        .corner_radius(theme::R_WIDGET)
+        .inner_margin(egui::Margin::symmetric(10, 8))
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("text-area")
+                .max_height(AREA_HEIGHT)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(buf)
+                            .frame(egui::Frame::NONE)
+                            .desired_rows(8)
+                            .desired_width(f32::INFINITY),
+                    )
+                })
+                .inner
+        })
+        .inner
+}
+
 /// How long the mark of the chosen tab glides; what it shows changes at once.
 pub const GLIDE_SECS: f32 = 0.08;
 

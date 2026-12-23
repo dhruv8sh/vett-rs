@@ -96,6 +96,33 @@ fn text_field(text: &str, at: Option<usize>, room: usize) -> (Vec<Span<'static>>
     )
 }
 
+/// `chars` in lines of `room` cells, broken after a space where there is one: where each
+/// starts and ends. A line break is in neither line.
+fn wrapped(chars: &[char], room: usize) -> Vec<(usize, usize)> {
+    let width = |c: char| text_width(c.encode_utf8(&mut [0; 4]));
+    let (mut out, mut start, mut used, mut space) = (Vec::new(), 0, 0, None);
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '\n' {
+            out.push((start, i));
+            (start, used, space) = (i + 1, 0, None);
+            continue;
+        }
+        if used + width(c) > room && i > start {
+            let cut = space.unwrap_or(i);
+            out.push((start, cut));
+            start = cut;
+            used = chars[cut..i].iter().copied().map(width).sum();
+            space = None;
+        }
+        used += width(c);
+        if c == ' ' {
+            space = Some(i + 1);
+        }
+    }
+    out.push((start, chars.len()));
+    out
+}
+
 impl<'a> Form<'a> {
     fn values<'v>(self, cx: &'v Ctx<'_>) -> Option<&'v Map<String, Json>> {
         cx.values.get(self.id)
@@ -134,9 +161,17 @@ impl<'a> Form<'a> {
                     Span::from("  ")
                 }
             };
+            if f.kind == FieldKind::Area {
+                let mut line = vec![mark()];
+                line.extend(label(f, 0, focused));
+                out.lines.push(Line::from(line));
+                let text = v.as_str().unwrap_or_default();
+                self.area(i, f, text, focused, area, cx, &mut out);
+                continue;
+            }
             let mut from = 0;
             let value = match f.kind {
-                FieldKind::Text | FieldKind::Secret => {
+                FieldKind::Text | FieldKind::Area | FieldKind::Secret => {
                     let text = v.as_str().unwrap_or_default();
                     let shown = if f.kind == FieldKind::Secret {
                         "•".repeat(text.chars().count())
@@ -192,6 +227,66 @@ impl<'a> Form<'a> {
             }
         }
         out
+    }
+
+    /// The text of an `area`, in as many lines as it takes.
+    #[allow(clippy::too_many_arguments, reason = "one per part of the field")]
+    fn area(
+        self,
+        field: usize,
+        f: &FormFieldSpec,
+        text: &str,
+        focused: bool,
+        area: Rect,
+        cx: &Ctx<'_>,
+        out: &mut Fields<'_>,
+    ) {
+        let chars: Vec<char> = text.chars().collect();
+        // The cursor may stand after the last char of a line.
+        let room = usize::from(area.width).saturating_sub(MARK + 1).max(1);
+        let lines = wrapped(&chars, room);
+        let at = focused.then(|| cx.ui.area_cursor(self.id, &f.key, text));
+        let part = |from: usize, to: usize| -> String {
+            let shown = chars[from..to].iter();
+            shown
+                .map(|c| if c.is_control() { ' ' } else { *c })
+                .collect()
+        };
+        for (n, &(start, end)) in lines.iter().enumerate() {
+            let next = lines.get(n + 1).map_or(usize::MAX, |l| l.0);
+            let mut line = vec![if focused {
+                Span::styled("▌ ", key_style())
+            } else {
+                Span::from("  ")
+            }];
+            match at.filter(|at| (start..next).contains(at)) {
+                Some(at) => {
+                    out.at = Some(out.lines.len());
+                    let after = (at + 1).min(end);
+                    let under = if at < end {
+                        part(at, after)
+                    } else {
+                        " ".to_owned()
+                    };
+                    line.push(Span::from(part(start, at)));
+                    line.push(Span::styled(under, CURSOR));
+                    line.push(Span::from(part(after, end)));
+                }
+                // An empty field shows too.
+                None if chars.is_empty() => {
+                    line.push(Span::from(" ".repeat(room)).underlined().dim());
+                }
+                None => line.push(Span::from(part(start, end))),
+            }
+            let click = Click::Form {
+                form: self.id.to_owned(),
+                target: Target::Field(field),
+                text_x: area.x.saturating_add(cells(MARK)),
+                from: start,
+            };
+            out.hits.push((out.lines.len(), click));
+            out.lines.push(Line::from(line));
+        }
     }
 
     /// The options of a `multi`, a line each.
@@ -276,6 +371,9 @@ impl<'a> Form<'a> {
         }
         let has = |kind: FieldKind| self.fields.iter().any(|f| f.kind == kind);
         let mut keys = vec![("tab", "next")];
+        if has(FieldKind::Area) {
+            keys.push(("enter", "new line"));
+        }
         if has(FieldKind::Select) {
             keys.push(("←/→", "choose"));
         }

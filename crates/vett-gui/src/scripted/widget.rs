@@ -118,6 +118,8 @@ pub struct KvPair {
 #[serde(rename_all = "snake_case")]
 pub enum FieldKind {
     Text,
+    /// Several lines: `enter` starts a new one.
+    Area,
     Secret,
     Select,
     Check,
@@ -145,6 +147,7 @@ impl Field {
             key: self.key.clone(),
             kind: match self.kind {
                 FieldKind::Text => FormFieldKind::Text,
+                FieldKind::Area => FormFieldKind::Area,
                 FieldKind::Secret => FormFieldKind::Secret,
                 FieldKind::Select => FormFieldKind::Select,
                 FieldKind::Check => FormFieldKind::Check,

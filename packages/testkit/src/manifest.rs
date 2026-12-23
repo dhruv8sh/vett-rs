@@ -23,6 +23,8 @@ pub struct Manifest {
     pub depends: Vec<String>,
     #[serde(default)]
     pub adds: Vec<vett_host::files::AddEntry>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 /// Checks `package.ron` against the running package: the binary's name, known capability

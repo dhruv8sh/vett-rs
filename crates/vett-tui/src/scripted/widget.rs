@@ -106,6 +106,8 @@ pub struct Pair {
 #[serde(rename_all = "snake_case")]
 pub enum FieldKind {
     Text,
+    /// Several lines: `enter` starts a new one.
+    Area,
     Secret,
     Select,
     Check,
@@ -116,6 +118,7 @@ impl From<FieldKind> for vett_view::FormFieldKind {
     fn from(k: FieldKind) -> Self {
         match k {
             FieldKind::Text => vett_view::FormFieldKind::Text,
+            FieldKind::Area => vett_view::FormFieldKind::Area,
             FieldKind::Secret => vett_view::FormFieldKind::Secret,
             FieldKind::Select => vett_view::FormFieldKind::Select,
             FieldKind::Check => vett_view::FormFieldKind::Check,
