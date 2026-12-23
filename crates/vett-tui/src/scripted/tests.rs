@@ -5,7 +5,9 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use std::time::Duration;
+
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::buffer::Buffer;
@@ -3344,4 +3346,127 @@ async fn the_same_keys_lead_to_the_same_page_as_in_the_desktop_app() {
         }
         assert_eq!(h.app.active(), Some(&TabId::from(*page)), "{keys:?}");
     }
+}
+
+// ------------------------------------------------------------------ a wheel turned fast
+
+fn wheel_event(kind: MouseEventKind, column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind,
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+#[test]
+fn turns_of_the_wheel_that_wait_are_one_move() {
+    use MouseEventKind::{Moved, ScrollDown, ScrollUp};
+    let at = |kind| Event::Mouse(wheel_event(kind, 5, 5));
+    let gathered = |waiting: Vec<Event>| {
+        let mut waiting = waiting.into_iter();
+        let (turns, next) = super::turns(wheel_event(ScrollDown, 5, 5), || waiting.next().map(Ok));
+        (turns, next.map(Result::unwrap), waiting.count())
+    };
+    let space = Event::Key(key(' '));
+    assert_eq!(gathered(vec![]), (1, None, 0));
+    let burst = vec![at(ScrollDown), at(Moved), at(ScrollDown), at(ScrollUp)];
+    assert_eq!(gathered(burst), (2, None, 0));
+    // What comes after the burst is next, and nothing after it is touched.
+    let then = vec![at(ScrollDown), space.clone(), at(ScrollDown)];
+    assert_eq!(gathered(then), (2, Some(space), 1));
+    // Over something else it is another move.
+    let elsewhere = Event::Mouse(wheel_event(ScrollDown, 90, 5));
+    assert_eq!(gathered(vec![elsewhere.clone()]), (1, Some(elsewhere), 0));
+}
+
+/// A page that never answers again once `stuck`.
+#[derive(Debug, Default)]
+struct Stuck {
+    keys: BTreeMap<String, vett_view::KeyText>,
+    stuck: std::sync::atomic::AtomicBool,
+}
+
+impl vett_view::View for Stuck {
+    fn name(&self) -> &'static str {
+        "stuck"
+    }
+    fn keys(&self) -> &BTreeMap<String, vett_view::KeyText> {
+        &self.keys
+    }
+    fn init<'a>(&'a self, _: &'a TabInfo) -> vett_view::ViewFuture<'a> {
+        Box::pin(std::future::ready(Ok(Json::Null)))
+    }
+    fn render<'a>(&'a self, _: vett_view::ViewInput<'a>) -> vett_view::ViewFuture<'a> {
+        if self.stuck.load(std::sync::atomic::Ordering::SeqCst) {
+            return Box::pin(std::future::pending());
+        }
+        Box::pin(std::future::ready(Ok(json!({ "type": "table" }))))
+    }
+    fn key<'a>(&'a self, _: &'a str, _: vett_view::ViewInput<'a>) -> vett_view::ViewFuture<'a> {
+        Box::pin(std::future::pending())
+    }
+    fn on_result<'a>(
+        &'a self,
+        _: vett_view::ViewInput<'a>,
+        _: &'a Json,
+    ) -> vett_view::ViewFuture<'a> {
+        Box::pin(std::future::pending())
+    }
+}
+
+#[derive(Debug)]
+struct Only(Arc<Stuck>);
+
+impl vett_view::ViewSource for Only {
+    fn view(&self, _: &TabId, _: &Surface) -> Option<Arc<dyn vett_view::View>> {
+        Some(self.0.clone())
+    }
+}
+
+#[tokio::test]
+async fn moving_the_highlight_does_not_wait_for_the_package() {
+    let view = Arc::new(Stuck::default());
+    let of_host = view.clone();
+    let host: super::HostFactory = Arc::new(move || {
+        let source = Arc::new(Only(of_host.clone()));
+        Box::pin(async move { vett_view::ViewHost::with_source(Surface::Tui, source) })
+    });
+    let moving = async {
+        let mut app = ScriptedApp::new(host).await;
+        app.connect(catalogue(1, vec![info("items", 0)]), Vec::new())
+            .await;
+        let rows = (0..9).map(|i| row(&format!("r{i}"), "p")).collect();
+        app.server(ServerMsg::Snapshot(snap("items", 1, rows)))
+            .await;
+        let (_, drawn) = app_screen(&app, 80, 24);
+        app.set_table_height(drawn.table_height).await;
+        view.stuck.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        let over = drawn.hits.iter().find(|h| matches!(h.click, Click::Row(1)));
+        let over = over.unwrap().area;
+        let ev = wheel_event(MouseEventKind::ScrollDown, over.x + 5, over.y);
+        app.turn(ev, 4, &drawn.hits).await;
+        assert_eq!(cursor(&app), Some(4));
+        app.key(key('j')).await;
+        assert_eq!(cursor(&app), Some(5));
+        app.turn(ev, 100, &drawn.hits).await;
+        assert_eq!(cursor(&app), Some(8), "stops at the end");
+    };
+    tokio::time::timeout(Duration::from_secs(5), moving)
+        .await
+        .expect("waited for the package");
+}
+
+#[tokio::test]
+async fn several_turns_scroll_a_pane_as_far_as_one_by_one() {
+    let (mut one, mut all) = (reviewing().await, reviewing().await);
+    for _ in 0..4 {
+        wheel(&mut one, true, "the title").await;
+    }
+    let (buf, drawn) = app_screen(&all.app, 100, 24);
+    let (x, y) = find_text(&buf, "the title").unwrap();
+    let ev = wheel_event(MouseEventKind::ScrollDown, x, y);
+    all.app.turn(ev, 4, &drawn.hits).await;
+    assert_eq!(text_of(&one), text_of(&all));
 }

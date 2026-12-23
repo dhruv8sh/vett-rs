@@ -23,7 +23,7 @@ use std::io::Write as _;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crossterm::event::{Event, EventStream, KeyEventKind};
+use crossterm::event::{Event, EventStream, KeyEventKind, MouseEvent, MouseEventKind};
 use futures::{FutureExt, StreamExt};
 use tokio::signal::unix::{Signal, SignalKind, signal};
 use tokio::sync::mpsc;
@@ -176,6 +176,52 @@ async fn projects(client: &Client) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The next input: what was read ahead, else what arrives.
+async fn next(
+    keys: &mut EventStream,
+    held: &mut Option<std::io::Result<Event>>,
+) -> Option<std::io::Result<Event>> {
+    match held.take() {
+        Some(e) => Some(e),
+        None => keys.next().await,
+    }
+}
+
+fn is_wheel(kind: MouseEventKind) -> bool {
+    matches!(kind, MouseEventKind::ScrollUp | MouseEventKind::ScrollDown)
+}
+
+/// How far the wheel turned with `first` and everything `waiting` behind it (down is
+/// positive), and the input after that. Drawing takes longer than the wheel takes to turn on:
+/// one by one the screen would go on scrolling long after it stopped. Anything but the wheel
+/// is one turn.
+fn turns(
+    first: MouseEvent,
+    mut waiting: impl FnMut() -> Option<std::io::Result<Event>>,
+) -> (i32, Option<std::io::Result<Event>>) {
+    let step = |kind| match kind {
+        MouseEventKind::ScrollUp => -1,
+        _ => 1,
+    };
+    let mut sum = step(first.kind);
+    if !is_wheel(first.kind) {
+        return (sum, None);
+    }
+    loop {
+        match waiting() {
+            Some(Ok(Event::Mouse(m)))
+                if (m.column, m.row, m.modifiers) == (first.column, first.row, first.modifiers)
+                    && (is_wheel(m.kind) || m.kind == MouseEventKind::Moved) =>
+            {
+                if is_wheel(m.kind) {
+                    sum += step(m.kind);
+                }
+            }
+            other => return (sum, other),
+        }
+    }
+}
+
 #[allow(clippy::too_many_lines, reason = "one select loop")]
 async fn event_loop(
     guard: &mut TerminalGuard,
@@ -188,6 +234,8 @@ async fn event_loop(
 ) -> anyhow::Result<()> {
     let mut follower: Option<tokio::task::JoinHandle<()>> = None;
     let mut keys = EventStream::new();
+    // Read ahead with a burst of the wheel, and next in line.
+    let mut held: Option<std::io::Result<Event>> = None;
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let (tx, mut rx) = mpsc::channel::<Input>(1024);
@@ -210,9 +258,21 @@ async fn event_loop(
             guard.terminal.draw(|f| learned = app.draw(f))?;
         }
         let outs = tokio::select! {
-            input = keys.next() => match input {
+            input = next(&mut keys, &mut held) => match input {
                 Some(Ok(Event::Key(k))) if k.kind != KeyEventKind::Release => app.key(k).await,
-                Some(Ok(Event::Mouse(m))) => app.mouse(m, &learned.hits).await,
+                Some(Ok(Event::Mouse(m))) => {
+                    let (turns, after) = turns(m, || keys.next().now_or_never().flatten());
+                    held = after;
+                    let kind = match turns {
+                        // As far back as forth.
+                        0 => continue,
+                        n if n < 0 => MouseEventKind::ScrollUp,
+                        _ if is_wheel(m.kind) => MouseEventKind::ScrollDown,
+                        _ => m.kind,
+                    };
+                    let turns = u16::try_from(turns.unsigned_abs()).unwrap_or(u16::MAX);
+                    app.turn(MouseEvent { kind, ..m }, turns, &learned.hits).await
+                }
                 // A resize (and the like) just redraws: the loop draws every turn.
                 Some(Ok(_)) => Vec::new(),
                 Some(Err(e)) => return Err(anyhow::anyhow!("cannot read the terminal: {e}")),

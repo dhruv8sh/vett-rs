@@ -61,6 +61,20 @@ pub fn restore() {
     }
 }
 
+/// Adds a crash to the file at `log`.
+fn note_crash(log: &std::path::Path, what: &str) -> io::Result<()> {
+    use std::io::Write as _;
+    if let Some(dir) = log.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(log)?;
+    let version = env!("CARGO_PKG_VERSION");
+    writeln!(file, "{} vett {version}\n{what}\n", jiff::Timestamp::now())
+}
+
 /// On the TUI's own thread: restores the terminal before the previous panic hook prints the
 /// message. On other threads while the TUI is up: stays silent (printing would garble the
 /// screen); the runtime reports such panics in the status line.
@@ -73,6 +87,14 @@ fn install_panic_hook() {
             }
             restore();
             previous(info);
+            // The message is easily lost with the terminal's screen.
+            let trace = std::backtrace::Backtrace::force_capture();
+            if let Ok(paths) = vett_paths::Paths::resolve() {
+                let log = paths.log_dir().join("tui-crash.log");
+                if note_crash(&log, &format!("{info}\n{trace}")).is_ok() {
+                    eprintln!("vett: written to {}", log.display());
+                }
+            }
         }));
     });
 }
@@ -119,5 +141,19 @@ impl Drop for TerminalGuard {
         *OWNER
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn crashes_add_up_in_their_log() {
+        let home = tempfile::tempdir().unwrap();
+        let log = home.path().join("logs/tui-crash.log");
+        for what in ["first at a.rs:1", "second at b.rs:2"] {
+            super::note_crash(&log, what).unwrap();
+        }
+        let text = std::fs::read_to_string(log).unwrap();
+        assert!(text.contains("first at a.rs:1") && text.contains("second at b.rs:2"));
     }
 }

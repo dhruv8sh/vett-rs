@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use futures::FutureExt as _;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Style, Stylize};
@@ -459,6 +460,12 @@ impl ScriptedApp {
         };
         self.refresh().await;
         out
+    }
+
+    /// Asks for the active tab's tree and goes on with the one there is, for a highlight that
+    /// only moved: the table shows that by itself. A late answer comes as a redraw.
+    fn refresh_soon(&mut self) {
+        let _ = self.refresh().now_or_never();
     }
 
     /// Re-renders the active tab and declares its forms.
@@ -916,10 +923,18 @@ impl ScriptedApp {
             return Vec::new();
         };
         tab.key_error = None;
+        let before = (tab.view.cursor(), tab.view.state().clone());
         match tab.view.key(name).await {
             Ok(Some(effects)) => {
+                let moved = effects.is_empty()
+                    && tab.view.cursor() != before.0
+                    && *tab.view.state() == before.1;
                 let out = self.effects(&id, effects).await;
-                self.refresh().await;
+                if moved {
+                    self.refresh_soon();
+                } else {
+                    self.refresh().await;
+                }
                 out
             }
             Ok(None) => self.shell_key(name).await,
@@ -983,6 +998,11 @@ impl ScriptedApp {
 
     /// A mouse event, over what the last draw said can be clicked.
     pub async fn mouse(&mut self, ev: MouseEvent, hits: &[Hit]) -> Vec<Out> {
+        self.turn(ev, 1, hits).await
+    }
+
+    /// As [`Self::mouse`]; a turn of the wheel counts `turns` times.
+    pub async fn turn(&mut self, ev: MouseEvent, turns: u16, hits: &[Hit]) -> Vec<Out> {
         let on = mouse::at(hits, ev.column, ev.row);
         match ev.kind {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
@@ -999,7 +1019,7 @@ impl ScriptedApp {
                 self.canvas_input(Input::Scroll {
                     x: f32::from(ev.column.saturating_sub(x)),
                     y: f32::from(ev.row.saturating_sub(y)),
-                    delta,
+                    delta: delta * f32::from(turns),
                 })
                 .await
             }
@@ -1019,7 +1039,7 @@ impl ScriptedApp {
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let on = mouse::under_wheel(hits, ev.column, ev.row);
                 let up = ev.kind == MouseEventKind::ScrollUp;
-                self.wheel(if up { KeyCode::Up } else { KeyCode::Down }, on)
+                self.wheel(if up { KeyCode::Up } else { KeyCode::Down }, turns, on)
                     .await
             }
             MouseEventKind::Down(MouseButton::Left) => {
@@ -1032,7 +1052,7 @@ impl ScriptedApp {
 
     /// The wheel moves like the arrow keys: over the table always its cursor, even while a
     /// form has focus. Over a pane beside it, it scrolls the pane.
-    async fn wheel(&mut self, code: KeyCode, on: Option<&Click>) -> Vec<Out> {
+    async fn wheel(&mut self, code: KeyCode, turns: u16, on: Option<&Click>) -> Vec<Out> {
         match (&self.mode, on) {
             // Any key answers or closes these; scrolling must not.
             (
@@ -1040,10 +1060,11 @@ impl ScriptedApp {
                 _,
             ) => Vec::new(),
             (Mode::Normal | Mode::Query { .. }, Some(Click::Scroll { key, at, max })) => {
+                let rows = WHEEL_ROWS.saturating_mul(turns);
                 let to = if code == KeyCode::Up {
-                    at.saturating_sub(WHEEL_ROWS)
+                    at.saturating_sub(rows)
                 } else {
-                    at.saturating_add(WHEEL_ROWS).min(*max)
+                    at.saturating_add(rows).min(*max)
                 };
                 if let Some(tab) = self.active.as_ref().and_then(|a| self.tabs.get_mut(a))
                     && *max > 0
@@ -1057,10 +1078,27 @@ impl ScriptedApp {
                 Vec::new()
             }
             (Mode::Normal, Some(Click::Row(_) | Click::Check(_))) => {
-                let name = if code == KeyCode::Up { "up" } else { "down" };
-                self.plain_key(name).await
+                let step = if code == KeyCode::Up {
+                    Move::Up
+                } else {
+                    Move::Down
+                };
+                if let Some(tab) = self.active.as_ref().and_then(|a| self.tabs.get_mut(a)) {
+                    tab.key_error = None;
+                    for _ in 0..usize::from(turns).min(tab.view.rows().len()) {
+                        tab.view.move_cursor(step);
+                    }
+                }
+                self.refresh_soon();
+                Vec::new()
             }
-            _ => self.key(KeyEvent::new(code, KeyModifiers::NONE)).await,
+            _ => {
+                let mut out = Vec::new();
+                for _ in 0..turns {
+                    out.extend(self.key(KeyEvent::new(code, KeyModifiers::NONE)).await);
+                }
+                out
+            }
         }
     }
 
