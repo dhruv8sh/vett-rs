@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 
-use crate::protocol::{Declaration, Error, Input, ViewContext};
+use crate::protocol::{Declaration, Error, ViewContext};
 use crate::{Host, Package};
 
 struct Part {
@@ -102,10 +102,6 @@ impl Package for Parts {
 
     fn action_result(&self, host: &Host, view: ViewContext, result: Value) -> Result<Value, Error> {
         self.of(&view.tab)?.action_result(host, view, result)
-    }
-
-    fn input(&self, host: &Host, view: ViewContext, input: Input) -> Result<Value, Error> {
-        self.of(&view.tab)?.input(host, view, input)
     }
 
     #[cfg(feature = "egui")]

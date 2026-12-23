@@ -478,7 +478,7 @@ while IFS= read -r line; do
   id=${line#*\"id\":}; id=${id%%,*}
   case $line in
     *'"method":"init"'*)
-      respond "$id" '"ok":{"protocol":1,"tabs":{"slow":{"title":"Slowpoke","fields":[{"key":"id","kind":"text"}],"columns":[{"key":"id"}]}}}' ;;
+      respond "$id" '"ok":{"protocol":2,"tabs":{"slow":{"title":"Slowpoke","fields":[{"key":"id","kind":"text"}],"columns":[{"key":"id"}]}}}' ;;
     *'"method":"source"'*) respond "$id" '"ok":[{"id":"one"}]' ;;
     *'"method":"summary"'*) respond "$id" '"ok":{}' ;;
     *'"method":"render"'*) ;;

@@ -412,7 +412,7 @@ Rules the daemon applies:
 ### Views
 
 The TUI and the desktop app draw a package's tab with its `render`, send keys as `command`
-and canvas input as `input`, all through the daemon. Drawing never waits for the package: the
+and ask for its components, all through the daemon. Drawing never waits for the package: the
 last tree (or `loading…`) is shown until the answer arrives, and a package that does not
 answer shows its error in the tab. The view context carries the rows, cursor, selection,
 query, focused projects, form values, extras and the drawing area's size.
@@ -425,7 +425,7 @@ succeeds, and takes the keys when it appears.
 `vett-ui` (`crates/vett-ui`) is what vett's own packages are built from, and is public API for
 yours: widgets (tables, forms, lists, layout, badges, overlays), view state and wizards,
 effects (notify, open a tab or URL, copy), draft-then-confirm, tab specifications and
-declared actions, components and the canvas. Widgets take colour **roles** (`Role::Danger`), never
+declared actions and components. Widgets take colour **roles** (`Role::Danger`), never
 colours. See the crate's documentation.
 
 ### Components
@@ -461,31 +461,17 @@ fn cells(&self, _: &Host, id: &str, view: &ViewContext, cells: &mut tui::Cells<'
   where the component is; the rest of the page keeps working.
 - To test one, use `vett_sdk::testing::Local`.
 
-### Canvas
+### Moving a package to protocol 2
 
-For what no widget can show:
+vett refuses a package built for protocol 1 and says to rebuild it. These went, because
+packages draw components now:
 
-```rust
-canvas(
-    vec![draw_rect(0.0, 0.0, 20.0, 4.0, Some(Role::Muted), false),
-         draw_text(2.0, 1.0, "load", Some(Role::Accent))],
-    &["+", "-"],
-)
-```
-
-Coordinates are cells in the terminal and points on the desktop, and drawing is clipped to
-the widget. The listed keys, clicks and scrolling arrive as `input`. A canvas holds at most
-2048 operations, texts of 1024 characters without control characters, 64 keys and numbers
-within ±100 000; more is a render error.
-
-### Drawing with ratatui
-
-With the `ratatui` feature of `vett-sdk`, `render` can return `vett_sdk::tui::draw(&view,
-keys, |area, buf| ...)` and draw the whole tab with any ratatui widget, using the re-exported
-`vett_sdk::ratatui`. The package never touches the terminal: the finished cells travel to the
-frontend as canvas `cells` operations. The desktop app shows them on a fixed-width grid. The
-tab's cursor and rows still come from vett (`view.model`); clicks and scrolling arrive as
-`input`.
+| Gone | Use |
+|---|---|
+| `card`, `progress`, `canvas`, `Package::input`, `tui::draw` | a component |
+| `grid`, `dashboard` | a component, or `row` and `col` |
+| `sidebar` | `split` |
+| `tree` | `list`, or a component |
 
 ## The daemon API for frontends
 
@@ -502,7 +488,6 @@ so any number of frontends can share one process.
 | `POST /v1/packages/command` | `{command, args, view, confirmed}` | outcome |
 | `POST /v1/packages/act` | `{action, context, params, view, confirmed}` | outcome: a bound key was pressed |
 | `POST /v1/packages/action_result` | `{view, result, confirmed}` | outcome |
-| `POST /v1/packages/input` | `{view, input, confirmed}` | outcome |
 | `POST /v1/packages/action` | `{tab, action, rows, args, dry_run, confirmed}` | outcome |
 | `GET /v1/packages/events` | | SSE of `PackageNotice` |
 | `GET /v1/ui` | | `UiDto`: built-in and global keys, theme |

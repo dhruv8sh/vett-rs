@@ -14,7 +14,6 @@ use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use serde_json::Value as Json;
-use vett_api::Input;
 use vett_engine::PrimError;
 use vett_protocol::{Diagnostic, Surface, TabId, TabInfo};
 
@@ -63,11 +62,6 @@ pub trait View: fmt::Debug + Send + Sync {
     /// The effects of the command `name`, asked for without a key (a package opened the
     /// tab).
     fn command<'a>(&'a self, _name: &'a str, _args: Json, _input: ViewInput<'a>) -> ViewFuture<'a> {
-        null()
-    }
-
-    /// The effects of input on a canvas widget.
-    fn input<'a>(&'a self, _event: &'a Input, _input: ViewInput<'a>) -> ViewFuture<'a> {
         null()
     }
 

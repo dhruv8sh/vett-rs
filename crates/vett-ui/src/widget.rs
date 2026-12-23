@@ -171,16 +171,6 @@ pub fn counts(model: Model<'_>, rules: &[(&str, &str, &str)]) -> Value {
     spans(out)
 }
 
-/// Children left to right, top to bottom, in `columns` equal cells.
-pub fn grid(
-    children: Vec<Value>,
-    columns: usize,
-    gap: Option<u16>,
-    row_height: Option<u16>,
-) -> Value {
-    json!({ "type": "grid", "children": children, "columns": columns, "gap": gap, "row_height": row_height })
-}
-
 /// One sub-page of [`tabs`].
 #[derive(Debug, Clone)]
 pub struct TabPage {
@@ -243,16 +233,6 @@ pub fn scroll(child: Value, offset: Option<u16>, max_height: Option<u16>) -> Val
     json!({ "type": "scroll", "child": child, "offset": offset, "max_height": max_height })
 }
 
-/// A stat tile: `opts` adds `value`, `subtitle`, `tone`, `child`.
-pub fn card(title: &str, opts: Value) -> Value {
-    crate::merge(json!({ "type": "card", "title": title }), opts)
-}
-
-/// A fixed-width `side` panel beside `main`; `position` is `left` (default) or `right`.
-pub fn sidebar(side: Value, main: Value, width: Option<u16>, position: Option<&str>) -> Value {
-    json!({ "type": "sidebar", "side": side, "main": main, "width": width, "position": position })
-}
-
 /// Empty space inside a `col` or `row`.
 pub fn spacer(size: Option<u16>) -> Value {
     json!({ "type": "spacer", "size": size })
@@ -273,54 +253,12 @@ pub fn toolbar(items: Vec<Value>) -> Option<Value> {
     (!items.is_empty()).then(|| row(items, Vec::new()))
 }
 
-/// A progress bar for the terminal, drawn as text: the terminal's `progress` widget paints
-/// its background. `value` is 0..1.
-pub fn progress_bar(value: f64, width: usize, tone: Option<&str>) -> Value {
-    let value = if value.is_finite() {
-        value.clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss,
-        reason = "within 0..=width"
-    )]
-    let done = (value * width as f64).round() as usize;
-    spans(vec![
-        span("█".repeat(done), tone),
-        json!({ "text": "░".repeat(width - done.min(width)), "dim": true }),
-        span(format!(" {:.0}%", value * 100.0), None),
-    ])
-}
-
 /// `main` beside (`dir = "h"`) or above (`"v"`) `detail`, if there is one.
 pub fn master_detail(main: Value, detail: Option<Value>, dir: &str, ratio: f64) -> Value {
     match detail {
         Some(d) => split(dir, ratio, main, d),
         None => main,
     }
-}
-
-/// A grid of `cards` above `body`.
-pub fn dashboard(
-    cards: Vec<Value>,
-    body: Value,
-    columns: usize,
-    height: Option<u16>,
-    gap: Option<u16>,
-) -> Value {
-    if cards.is_empty() {
-        return body;
-    }
-    let columns = columns.max(1);
-    let rows = u16::try_from(cards.len().div_ceil(columns)).unwrap_or(u16::MAX);
-    let height = height.unwrap_or_else(|| rows.saturating_mul(4));
-    col(
-        vec![grid(cards, columns, gap, None), body],
-        vec![len(height), fill(1)],
-    )
 }
 
 /// `pane` with the highlighted item's `actions` (a [`toolbar`]) inside it: under its title,

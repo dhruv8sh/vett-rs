@@ -38,7 +38,7 @@ while IFS= read -r line; do
   id=${line#*\"id\":}; id=${id%%,*}
   case $line in
     *'"method":"init"'*)
-      respond "$id" '"ok":{"protocol":1,"tabs":{"sh":{"title":"Sh","fields":[{"key":"id","kind":"text"}],"columns":[{"key":"id"}],"actions":{"run":{"rows":"none"}}}},"commands":[{"tab":"sh","name":"go","short":"go","help":"Go","keys":["g"]}],"events":["task.*"]}' ;;
+      respond "$id" '"ok":{"protocol":2,"tabs":{"sh":{"title":"Sh","fields":[{"key":"id","kind":"text"}],"columns":[{"key":"id"}],"actions":{"run":{"rows":"none"}}}},"commands":[{"tab":"sh","name":"go","short":"go","help":"Go","keys":["g"]}],"events":["task.*"]}' ;;
     *'"method":"source"'*) respond "$id" '"ok":[{"id":"one"}]' ;;
     *'"method":"summary"'*) respond "$id" '"ok":{"total":1}' ;;
     *'"method":"action_result"'*) respond "$id" '"ok":{"notify":"seen"}' ;;

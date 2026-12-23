@@ -3,9 +3,9 @@
 use serde_json::{Value, json};
 use vett_sdk::protocol::{Surface, ViewContext};
 use vett_ui::{
-    Model, Page, TableOpts, ViewState, block, button, card, col, counts, detail_open, draft_wizard,
-    empty, field_spec, fill, form, grid, kv, len, link, markdown, nothing, num, open, page, pair,
-    progress_bar, prune, s, table, text, title, toolbar, with_toolbar,
+    Model, Page, TableOpts, ViewState, block, button, col, component, counts, detail_open,
+    draft_wizard, empty, field_spec, fill, form, kv, len, link, markdown, nothing, num, open, page,
+    pair, prune, s, table, text, title, toolbar, with_toolbar,
 };
 
 use super::commands::edit_values;
@@ -22,8 +22,8 @@ const ITEM_RULES: [(&str, &str, &str); 2] = [
     ("no_pr", "No PR", "muted"),
 ];
 
-/// Cells of the terminal's progress bar, fitting a quarter of the detail pane.
-const BAR: usize = 7;
+/// The component with how far the highlighted milestone is.
+pub(crate) const PROGRESS: &str = "progress";
 
 /// The wizard showing a drafted issue.
 pub(crate) const CONFIRM: &str = "issue_confirm";
@@ -87,61 +87,86 @@ fn prefixed(prefix: &str, cell: &Value) -> String {
     }
 }
 
-fn milestone_detail(r: Option<&Value>, surface: Surface) -> Value {
-    let Some(r) = r else {
-        return block(Some("Milestone"), nothing("no milestone selected"), None);
-    };
-    let open_count = num(&r["open"]).unwrap_or(0.0);
-    let percent = num(&r["progress"]).unwrap_or(0.0);
-    let fraction = (percent / 100.0).clamp(0.0, 1.0);
+/// One count of a milestone.
+pub(crate) struct Number {
+    pub title: &'static str,
+    pub value: String,
+    pub about: String,
+    pub tone: Option<&'static str>,
+}
+
+/// How far a milestone is.
+pub(crate) struct Progress {
+    pub numbers: Vec<Number>,
+    /// 0 to 1.
+    pub done: f64,
+}
+
+impl Progress {
+    pub fn percent(&self) -> String {
+        format!("{:.0}%", self.done * 100.0)
+    }
+}
+
+/// Whether `r` is overdue, and when it is due.
+fn due(r: &Value) -> (bool, String) {
     let due = day(&r["due"]);
-    let overdue = r["tag"]["rule"] == "overdue";
-    let due_text = if due.is_empty() {
+    let due = if due.is_empty() {
         "no due date".to_owned()
     } else {
         due
     };
+    (r["tag"]["rule"] == "overdue", due)
+}
+
+pub(crate) fn progress(r: &Value) -> Progress {
     let count = |cell: &Value| {
         Some(s(cell))
             .filter(|c| !c.is_empty())
             .unwrap_or("0".into())
     };
-    let bar = match surface {
-        // The terminal's `progress` widget paints its background.
-        Surface::Tui => progress_bar(fraction, BAR, None),
-        Surface::Gui => json!({ "type": "progress", "value": fraction, "label": "" }),
+    let open = num(&r["open"]).unwrap_or(0.0) > 0.0;
+    let (overdue, due) = due(r);
+    let number = |title, value, about, tone| Number {
+        title,
+        value,
+        about,
+        tone,
     };
-    let cards = grid(
-        vec![
-            card(
+    Progress {
+        numbers: vec![
+            number(
                 "open",
-                json!({ "value": count(&r["open"]), "tone": (open_count > 0.0).then_some("info") }),
+                count(&r["open"]),
+                String::new(),
+                open.then_some("info"),
             ),
-            card(
+            number(
                 "closed",
-                json!({ "value": count(&r["closed"]), "tone": "success" }),
+                count(&r["closed"]),
+                String::new(),
+                Some("success"),
             ),
-            card(
+            number(
                 "overdue",
-                json!({
-                    "value": if overdue { "yes" } else { "no" },
-                    "subtitle": due_text,
-                    "tone": overdue.then_some("danger"),
-                }),
-            ),
-            card(
-                "progress",
-                json!({ "value": format!("{percent:.0}%"), "child": bar }),
+                if overdue { "yes" } else { "no" }.to_owned(),
+                due,
+                overdue.then_some("danger"),
             ),
         ],
-        4,
-        Some(1),
-        None,
-    );
+        done: (num(&r["progress"]).unwrap_or(0.0) / 100.0).clamp(0.0, 1.0),
+    }
+}
+
+fn milestone_detail(r: Option<&Value>, surface: Surface) -> Value {
+    let Some(r) = r else {
+        return block(Some("Milestone"), nothing("no milestone selected"), None);
+    };
+    let (overdue, due_text) = due(r);
     let state = s(&r["state"]);
     let high = num(&r["high"]).unwrap_or(0.0);
     let mut children = vec![
-        cards,
+        component(PROGRESS, &[]),
         kv(vec![
             pair("repo", s(&r["repo"]), None),
             pair("project", s(&r["project"]), None),
@@ -152,7 +177,11 @@ fn milestone_detail(r: Option<&Value>, surface: Surface) -> Value {
             pair("url", s(&r["url"]), None),
         ]),
     ];
-    let mut sizes = vec![len(5), fill(1)];
+    let height = match surface {
+        Surface::Tui => super::tui::HEIGHT,
+        Surface::Gui => super::gui::HEIGHT,
+    };
+    let mut sizes = vec![len(height), fill(1)];
     if !empty(&r["description"]) {
         children.push(block(
             Some("description"),

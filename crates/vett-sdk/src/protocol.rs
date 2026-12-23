@@ -11,7 +11,7 @@ use serde_json::Value;
 
 /// Bumped on any incompatible change. The host refuses a package that answers `init` with
 /// another version.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 /// The largest message either side accepts.
 pub const MAX_MESSAGE: u64 = 16 * 1024 * 1024;
@@ -140,11 +140,6 @@ pub enum Call {
         view: ViewContext,
         result: Value,
     },
-    /// Input on a canvas widget, answered with an effects object.
-    Input {
-        view: ViewContext,
-        input: Input,
-    },
     /// An exported function, called by another package or vett itself.
     Invoke {
         function: String,
@@ -178,14 +173,6 @@ pub enum Call {
     Invalidate {
         tab: String,
     },
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum Input {
-    Key { key: String },
-    Click { x: f32, y: f32, button: u8 },
-    Scroll { x: f32, y: f32, delta: f32 },
 }
 
 /// The modifier keys held.

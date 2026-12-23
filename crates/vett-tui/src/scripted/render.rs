@@ -7,21 +7,24 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style, Stylize};
 use ratatui::text::{Line, Span as RSpan, Text};
 use ratatui::widgets::{
-    Block, Borders, Cell, Clear, LineGauge, List, ListItem as RItem, Paragraph, Row as RRow,
-    Scrollbar, ScrollbarOrientation, ScrollbarState, Table, Widget, Wrap,
+    Block, Borders, Cell, Clear, List, ListItem as RItem, Paragraph, Row as RRow, Scrollbar,
+    ScrollbarOrientation, ScrollbarState, Table, Widget, Wrap,
 };
 use serde_json::{Map, Value as Json};
 use vett_api::drawing::Picture;
 use vett_protocol::{Column, Value, ValueKind};
-use vett_view::{Components, KeyHelp, Place, Scope, ViewModel};
+use vett_view::{KeyHelp, Place, Scope, Shown, ViewModel};
 
 use super::form::{FormUi, Target, field_value};
 use super::mouse::{Click, Hit};
 use super::widget::{
-    Align, Dir, FieldKind, FormFieldSpec, ListItem, Node, Page, Pair, Side, Size, Tone, TreeNode,
-    TuiWidget, selected_page,
+    Align, Dir, FieldKind, FormFieldSpec, ListItem, Node, Page, Pair, Size, Tone, TuiWidget,
+    selected_page,
 };
 use crate::theme::{badge_style, key_style, tone_style};
+
+/// The picture of a component, by its id and place.
+pub type Pictures<'a> = dyn Fn(&str, Place) -> Shown + 'a;
 
 /// What a tree is drawn from besides itself.
 pub struct Ctx<'a> {
@@ -35,8 +38,8 @@ pub struct Ctx<'a> {
     /// Forms whose action runs, and what to say in place of their button.
     pub busy: &'a BTreeMap<String, String>,
     pub now: jiff::Timestamp,
-    /// What the packages draw themselves, and the page shown.
-    pub components: Option<(&'a Components, &'a str)>,
+    /// The pictures of the page's components, which its package draws.
+    pub components: Option<&'a Pictures<'a>>,
     /// The component the keyboard goes to.
     pub component: Option<&'a str>,
 }
@@ -250,25 +253,6 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
             scroll(w, None, area, buf, cx, out);
         }
         TuiWidget::Kv { pairs } => kv(pairs, area, buf),
-        TuiWidget::Progress { value, label } => {
-            let mut g = LineGauge::default()
-                .ratio(value.clamp(0.0, 1.0))
-                .filled_style(Style::new().green().on_green())
-                .unfilled_style(Style::new().black());
-            g = g.label(
-                label
-                    .clone()
-                    .unwrap_or_else(|| format!("{:.0}%", value.clamp(0.0, 1.0) * 100.0)),
-            );
-            g.render(area, buf);
-        }
-        TuiWidget::Tree { nodes, cursor } => {
-            let mut lines = Vec::new();
-            let roots: Vec<&TreeNode> = nodes.iter().collect();
-            tree_lines(&roots, "", &mut lines);
-            let items: Vec<RItem> = lines.into_iter().map(RItem::new).collect();
-            scrolled_list(items, cursor.and_then(|c| c.checked_sub(1)), area, buf);
-        }
         TuiWidget::Form { id, fields, submit } => {
             form(id, fields, &submit.label, area, buf, cx, out);
         }
@@ -282,25 +266,9 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
             area.height = height.map_or(area.height, |h| h.min(area.height));
             component(id, area, buf, cx, out);
         }
-        TuiWidget::Canvas { ops, .. } => {
-            out.hit(
-                area,
-                Click::Canvas {
-                    x: area.x,
-                    y: area.y,
-                },
-            );
-            super::canvas::draw(ops, area, buf);
-        }
         TuiWidget::Empty { text } => Paragraph::new(loading_or(cx, text).to_owned().dim())
             .centered()
             .render(area, buf),
-        TuiWidget::Grid {
-            children,
-            columns,
-            gap,
-            row_height,
-        } => grid(children, *columns, *gap, *row_height, area, buf, cx, out),
         TuiWidget::Tabs {
             pages,
             selected,
@@ -319,54 +287,6 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
                 ..area
             };
             scroll(&child.0, *offset, area, buf, cx, out);
-        }
-        TuiWidget::Card {
-            title,
-            value,
-            subtitle,
-            tone,
-            child,
-        } => {
-            let b = Block::bordered()
-                .border_style(tone_style(*tone))
-                .title(RSpan::styled(
-                    format!(" {title} "),
-                    tone_style(*tone).bold(),
-                ));
-            let inner = b.inner(area);
-            b.render(area, buf);
-            let [v, sub, rest] = Layout::vertical([
-                Constraint::Length(u16::from(value.is_some())),
-                Constraint::Length(u16::from(subtitle.is_some())),
-                Constraint::Fill(1),
-            ])
-            .areas(inner);
-            if let Some(t) = value {
-                Line::from(RSpan::styled(t.clone(), tone_style(*tone).bold())).render(v, buf);
-            }
-            if let Some(t) = subtitle {
-                Line::from(RSpan::from(t.clone()).dim()).render(sub, buf);
-            }
-            if let Some(c) = child {
-                render(&c.0, rest, buf, cx, out);
-            }
-        }
-        TuiWidget::Sidebar {
-            side,
-            main,
-            width,
-            position,
-        } => {
-            let w = Constraint::Length(width.unwrap_or(SIDEBAR_WIDTH));
-            if position.unwrap_or_default() == Side::Left {
-                let [s, m] = Layout::horizontal([w, Constraint::Fill(1)]).areas(area);
-                render(&side.0, s, buf, cx, out);
-                render(&main.0, m, buf, cx, out);
-            } else {
-                let [m, s] = Layout::horizontal([Constraint::Fill(1), w]).areas(area);
-                render(&main.0, m, buf, cx, out);
-                render(&side.0, s, buf, cx, out);
-            }
         }
         TuiWidget::Overlay {
             child,
@@ -393,9 +313,6 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
         TuiWidget::Spacer { .. } => {}
     }
 }
-
-/// A sidebar's width when the view gives none.
-pub const SIDEBAR_WIDTH: u16 = 24;
 
 /// What a table column wants: the width its view asks for, and the width of its widest text.
 #[derive(Debug, Clone, Copy)]
@@ -476,35 +393,6 @@ pub fn centred(area: Rect, pct_w: u16, pct_h: u16) -> Rect {
         w.max(1),
         h.max(1),
     )
-}
-
-#[allow(clippy::too_many_arguments, reason = "one layout call")]
-fn grid(
-    children: &[Node],
-    columns: u16,
-    gap: Option<u16>,
-    row_height: Option<u16>,
-    area: Rect,
-    buf: &mut Buffer,
-    cx: &Ctx<'_>,
-    out: &mut Drawn,
-) {
-    let cols = usize::from(columns.max(1));
-    let rows = children.len().div_ceil(cols);
-    if rows == 0 {
-        return;
-    }
-    let gap = gap.unwrap_or(1);
-    let heights = (0..rows).map(|_| row_height.map_or(Constraint::Fill(1), Constraint::Length));
-    let lines = Layout::vertical(heights).spacing(gap).split(area);
-    for (r, line) in children.chunks(cols).zip(lines.iter()) {
-        let cells = Layout::horizontal((0..cols).map(|_| Constraint::Fill(1)))
-            .spacing(gap)
-            .split(*line);
-        for (c, a) in r.iter().zip(cells.iter()) {
-            render(&c.0, *a, buf, cx, out);
-        }
-    }
 }
 
 fn tabs(
@@ -992,21 +880,6 @@ fn scrolled_list(items: Vec<RItem<'_>>, cursor: Option<usize>, area: Rect, buf: 
         })
         .collect();
     Widget::render(List::new(items), area, buf);
-}
-
-fn tree_lines(nodes: &[&TreeNode], prefix: &str, out: &mut Vec<Line<'static>>) {
-    let len = nodes.len();
-    for (i, n) in nodes.iter().enumerate() {
-        let last = i + 1 == len;
-        let branch = if last { "└─ " } else { "├─ " };
-        out.push(Line::from(vec![
-            RSpan::from(format!("{prefix}{branch}")).dim(),
-            RSpan::styled(n.text.clone(), tone_style(n.tone)),
-        ]));
-        let next = format!("{prefix}{}", if last { "   " } else { "│  " });
-        let kids: Vec<&TreeNode> = n.children.iter().map(|c| &c.0).collect();
-        tree_lines(&kids, &next, out);
-    }
 }
 
 /// Minimal markdown: headings, bullets, code fences and `**bold**`/`` `code` `` inline.
@@ -1605,9 +1478,6 @@ fn form(
 }
 /// The last picture of a component; an error in place of it.
 fn component(id: &str, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &mut Drawn) {
-    let Some((components, tab)) = cx.components else {
-        return;
-    };
     out.hit(
         area,
         Click::Component {
@@ -1616,6 +1486,9 @@ fn component(id: &str, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &mut Dra
             y: area.y,
         },
     );
+    let Some(picture) = cx.components else {
+        return;
+    };
     let place = Place {
         size: vett_api::Size {
             width: f32::from(area.width),
@@ -1624,12 +1497,12 @@ fn component(id: &str, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &mut Dra
         scale: 1.0,
         focused: cx.component == Some(id),
     };
-    let shown = components.show(tab, id, place);
+    let shown = picture(id, place);
     if let Some(why) = &shown.error {
         Paragraph::new(why.clone().red())
             .wrap(Wrap { trim: true })
             .render(area, buf);
     } else if let Some(Picture::Cells(rows)) = shown.picture.as_deref() {
-        super::canvas::rows(rows, area, buf);
+        super::cells::rows(rows, area, buf);
     }
 }

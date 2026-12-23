@@ -27,8 +27,8 @@ use vett_protocol::{
 };
 use vett_view::{
     Components, Confirmation, Effect, Feeds, Focus, FocusAsk, FocusDialog, FocusItem, FocusStep,
-    FormField, GroupChange, Input, Move, Pages, Progress, Scope, TabView, UiConfig, ViewError,
-    ViewEvent, ViewHost, in_progress,
+    FormField, GroupChange, Move, Pages, Place, Progress, Scope, Shown, TabView, UiConfig,
+    ViewError, ViewEvent, ViewHost, in_progress,
 };
 
 use super::form::{
@@ -702,27 +702,6 @@ impl ScriptedApp {
         }
     }
 
-    /// Passes canvas input to the active view and runs what it answers.
-    async fn canvas_input(&mut self, input: Input) -> Vec<Out> {
-        let Some(id) = self.active.clone() else {
-            return Vec::new();
-        };
-        let Some(tab) = self.tabs.get_mut(&id) else {
-            return Vec::new();
-        };
-        match tab.view.input(&input).await {
-            Ok(effects) => {
-                let out = self.effects(&id, effects).await;
-                self.refresh().await;
-                out
-            }
-            Err(e) => {
-                tab.key_error = Some(e);
-                Vec::new()
-            }
-        }
-    }
-
     /// Whether a component takes `key`: the one being typed in takes every one but `ctrl+c`.
     fn component_key(&mut self, key: &str) -> bool {
         let (Some(components), Some(tab)) = (&self.components, &self.active) else {
@@ -780,12 +759,6 @@ impl ScriptedApp {
     /// What the packages draw themselves.
     pub fn set_components(&mut self, components: Components) {
         self.components = Some(components);
-    }
-
-    fn captures(&self, key: &str) -> bool {
-        self.active_tab()
-            .and_then(|t| t.shown().ok())
-            .is_some_and(|tree| tree.captured_keys().contains(&key))
     }
 
     async fn refresh_if_active(&mut self, id: &TabId) {
@@ -967,9 +940,6 @@ impl ScriptedApp {
         if self.component_key(&name) {
             return Vec::new();
         }
-        if self.captures(&name) {
-            return self.canvas_input(Input::Key { key: name }).await;
-        }
         // Multi-key tab shortcuts ("g p"): wait for the next key.
         let seq = match self.prefix.take() {
             Some(p) => format!("{p} {name}"),
@@ -1104,37 +1074,6 @@ impl ScriptedApp {
                 self.component_press(id, x, y, button);
                 Vec::new()
             }
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                if matches!(on, Some(Click::Canvas { .. })) && self.mode == Mode::Normal =>
-            {
-                let Some(&Click::Canvas { x, y }) = on else {
-                    return Vec::new();
-                };
-                let delta = if ev.kind == MouseEventKind::ScrollUp {
-                    -1.0
-                } else {
-                    1.0
-                };
-                self.canvas_input(Input::Scroll {
-                    x: f32::from(ev.column.saturating_sub(x)),
-                    y: f32::from(ev.row.saturating_sub(y)),
-                    delta: delta * f32::from(turns),
-                })
-                .await
-            }
-            MouseEventKind::Down(button @ (MouseButton::Right | MouseButton::Middle))
-                if matches!(on, Some(Click::Canvas { .. })) && self.mode == Mode::Normal =>
-            {
-                let Some(&Click::Canvas { x, y }) = on else {
-                    return Vec::new();
-                };
-                self.canvas_input(Input::Click {
-                    x: f32::from(ev.column.saturating_sub(x)),
-                    y: f32::from(ev.row.saturating_sub(y)),
-                    button: if button == MouseButton::Right { 2 } else { 3 },
-                })
-                .await
-            }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
                 let on = mouse::under_wheel(hits, ev.column, ev.row);
                 let up = ev.kind == MouseEventKind::ScrollUp;
@@ -1264,15 +1203,6 @@ impl ScriptedApp {
             }
             Click::Check(i) => self.click_row(i, KeyModifiers::CONTROL).await,
             Click::Effect(e) => return self.run_table("list", &e).await,
-            Click::Canvas { x, y } => {
-                return self
-                    .canvas_input(Input::Click {
-                        x: f32::from(ev.column.saturating_sub(x)),
-                        y: f32::from(ev.row.saturating_sub(y)),
-                        button: 1,
-                    })
-                    .await;
-            }
             Click::Page { state_key, index } => {
                 let Some(tab) = self.active_tab() else {
                     return Vec::new();
@@ -2143,6 +2073,10 @@ impl ScriptedApp {
                         _ => None,
                     })
                     .collect();
+                let pictures = |id: &str, place: Place| match (&self.components, &self.active) {
+                    (Some(all), Some(tab)) => all.show(&tab.0, id, place),
+                    _ => Shown::default(),
+                };
                 let cx = Ctx {
                     model: &model,
                     keys: &keys,
@@ -2155,10 +2089,7 @@ impl ScriptedApp {
                         .map(|t| self.busy_forms(t))
                         .unwrap_or_default(),
                     now: self.now,
-                    components: self
-                        .components
-                        .as_ref()
-                        .zip(self.active.as_ref().map(|t| t.0.as_str())),
+                    components: self.components.is_some().then_some(&pictures),
                     component: self
                         .component
                         .as_ref()

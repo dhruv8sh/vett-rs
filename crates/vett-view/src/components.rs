@@ -7,6 +7,7 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value as Json, json};
 use tokio::sync::mpsc::UnboundedSender;
 use vett_api::drawing::Picture;
@@ -389,6 +390,20 @@ impl Components {
             });
         }
     }
+}
+
+/// Keys one component may take.
+const MAX_KEYS: usize = 64;
+
+/// Deserializes the keys a component takes.
+pub fn component_keys<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    let keys = Vec::<String>::deserialize(d)?;
+    if keys.len() > MAX_KEYS {
+        return Err(serde::de::Error::custom(format!(
+            "a component takes at most {MAX_KEYS} keys"
+        )));
+    }
+    Ok(keys)
 }
 
 #[cfg(test)]

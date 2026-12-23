@@ -323,7 +323,7 @@ fn desktop_view() {
         "Sync tasks",
         "Repository",
         "Remove…",
-        "\"columns\":6",
+        "\"id\":\"cards\"",
     ] {
         assert!(tree.contains(wanted), "{wanted}: {tree}");
     }
@@ -418,4 +418,29 @@ fn a_project_whose_last_build_failed_needs_attention() {
 #[test]
 fn every_state_draws_on_both_surfaces() {
     check_every_state(&mut host(), "projects");
+}
+
+#[test]
+fn the_desktop_draws_the_cards_and_the_cost_of_each_day() {
+    let mut host = host();
+    let mut screen = open(&mut host, Surface::Gui);
+    let texts = |s: &Screen, h: &mut FakeHost, id: &str| -> Vec<String> {
+        s.texts(h, id).into_iter().map(|t| t.0).collect()
+    };
+    let cards = texts(&screen, &mut host, "cards");
+    for wanted in ["Projects", "Cost today", "$2.50", "4200"] {
+        assert!(cards.iter().any(|t| t == wanted), "`{wanted}`: {cards:?}");
+    }
+    let tree = screen.render(&mut host).to_string();
+    assert!(!tree.contains(r#""id":"cost""#), "only on its page");
+    screen.state = json!({ "page": 3 });
+    assert!(
+        screen
+            .render(&mut host)
+            .to_string()
+            .contains(r#""id":"cost""#)
+    );
+    let cost = texts(&screen, &mut host, "cost");
+    // The highest day has its amount.
+    assert_eq!(cost, ["12-18", "$4.00", "12-19"]);
 }

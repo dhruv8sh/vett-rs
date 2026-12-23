@@ -113,20 +113,6 @@ pub struct KvPair {
     pub tone: Option<Tone>,
 }
 
-/// A tree node's children.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(transparent)]
-pub struct TreeChildren(pub Vec<TreeNode>);
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TreeNode {
-    pub text: String,
-    pub tone: Option<Tone>,
-    pub children: Option<TreeChildren>,
-    pub id: Option<String>,
-}
-
 /// A form field's kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -194,15 +180,6 @@ pub struct Page {
 #[serde(deny_unknown_fields)]
 pub struct TabSelect {
     pub state_key: String,
-}
-
-/// Which side a `sidebar`'s panel is on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Side {
-    #[default]
-    Left,
-    Right,
 }
 
 /// Every widget a GUI view can return.
@@ -280,17 +257,6 @@ pub enum GuiWidget {
     Kv {
         pairs: Vec<KvPair>,
     },
-    Progress {
-        /// 0..1.
-        value: f32,
-        label: Option<String>,
-    },
-    Tree {
-        nodes: Vec<TreeNode>,
-        /// 1-based, counting visible nodes depth first.
-        #[serde(default, deserialize_with = "de_index")]
-        cursor: Option<usize>,
-    },
     Form {
         id: String,
         fields: Vec<Field>,
@@ -315,16 +281,6 @@ pub enum GuiWidget {
         text: String,
         url: String,
     },
-    /// Children left to right, top to bottom, in `columns` equal-width cells.
-    Grid {
-        children: Vec<Node>,
-        #[serde(deserialize_with = "de_count")]
-        columns: usize,
-        /// Points.
-        gap: Option<f32>,
-        /// Points; default each row's natural height.
-        row_height: Option<f32>,
-    },
     /// Page titles and the selected page; the view's state says which page shows.
     Tabs {
         pages: Vec<Page>,
@@ -340,23 +296,6 @@ pub enum GuiWidget {
         offset: Option<f32>,
         /// Points.
         max_height: Option<f32>,
-    },
-    /// A stat or summary tile.
-    Card {
-        title: String,
-        /// The big text.
-        value: Option<String>,
-        subtitle: Option<String>,
-        tone: Option<Tone>,
-        child: Option<Node>,
-    },
-    /// A fixed-width side panel beside a flexible main area.
-    Sidebar {
-        side: Node,
-        main: Node,
-        /// Points; default 200.
-        width: Option<f32>,
-        position: Option<Side>,
     },
     /// `top` in a panel centred over `child`.
     Overlay {
@@ -377,15 +316,7 @@ pub enum GuiWidget {
         /// In points; else what the space has.
         height: Option<f32>,
         /// Keys that go to it while it shows and nothing is typed in.
-        #[serde(default, deserialize_with = "vett_view::canvas_keys")]
-        keys: Vec<String>,
-    },
-    /// Direct drawing, in points; see [`vett_view::CanvasOp`].
-    Canvas {
-        #[serde(deserialize_with = "vett_view::canvas_ops")]
-        ops: Vec<vett_view::CanvasOp>,
-        /// Keys that go to the view as input while the canvas shows.
-        #[serde(default, deserialize_with = "vett_view::canvas_keys")]
+        #[serde(default, deserialize_with = "vett_view::component_keys")]
         keys: Vec<String>,
     },
 }
@@ -461,17 +392,6 @@ impl GuiWidget {
         out
     }
 
-    /// The keys the drawn canvases take.
-    pub fn captured_keys(&self) -> Vec<String> {
-        let mut out = Vec::new();
-        self.walk(&mut |w| {
-            if let GuiWidget::Canvas { keys, .. } = w {
-                out.extend(keys.iter().cloned());
-            }
-        });
-        out
-    }
-
     /// The keys the drawn components take, each with its component.
     pub fn component_keys(&self) -> Vec<(String, String)> {
         let mut out = Vec::new();
@@ -487,18 +407,12 @@ impl GuiWidget {
     pub fn walk<'a>(&'a self, f: &mut impl FnMut(&'a GuiWidget)) {
         f(self);
         match self {
-            GuiWidget::Col { children, .. }
-            | GuiWidget::Row { children, .. }
-            | GuiWidget::Grid { children, .. } => {
+            GuiWidget::Col { children, .. } | GuiWidget::Row { children, .. } => {
                 for c in children {
                     c.0.walk(f);
                 }
             }
-            GuiWidget::Block { child, .. }
-            | GuiWidget::Scroll { child, .. }
-            | GuiWidget::Card {
-                child: Some(child), ..
-            } => child.0.walk(f),
+            GuiWidget::Block { child, .. } | GuiWidget::Scroll { child, .. } => child.0.walk(f),
             GuiWidget::Split { a, b, .. } => {
                 a.0.walk(f);
                 b.0.walk(f);
@@ -509,20 +423,6 @@ impl GuiWidget {
             } => {
                 if let Some(p) = selected_page(pages, *selected) {
                     p.child.0.walk(f);
-                }
-            }
-            GuiWidget::Sidebar {
-                side,
-                main,
-                position,
-                ..
-            } => {
-                if position.unwrap_or_default() == Side::Left {
-                    side.0.walk(f);
-                    main.0.walk(f);
-                } else {
-                    main.0.walk(f);
-                    side.0.walk(f);
                 }
             }
             GuiWidget::Overlay { child, top, .. } => {
@@ -558,8 +458,6 @@ mod tests {
             json!({ "type": "markdown", "text": "# h" }),
             json!({ "type": "badge", "text": "b", "tone": "warning" }),
             json!({ "type": "kv", "pairs": [{ "key": "k", "value": "v", "tone": "info" }] }),
-            json!({ "type": "progress", "value": 0.5, "label": "half" }),
-            json!({ "type": "tree", "nodes": [{ "text": "a", "children": [{ "text": "b" }], "id": "a" }], "cursor": 2 }),
             json!({ "type": "form", "id": "f", "fields": [
                 { "key": "a", "label": "A", "kind": "text", "required": true, "value": "x" },
                 { "key": "b", "label": "B", "kind": "secret" },
@@ -571,19 +469,15 @@ mod tests {
             json!({ "type": "empty", "text": "nothing" }),
             json!({ "type": "button", "label": "Open", "effect": { "open_tab": "prs" } }),
             json!({ "type": "link", "text": "docs", "url": "https://x" }),
-            json!({ "type": "grid", "columns": 3.0, "gap": 8, "row_height": 90, "children": [{ "type": "spacer" }] }),
-            json!({ "type": "grid", "columns": 2, "children": [] }),
             json!({ "type": "tabs", "selected": 2, "select": { "state_key": "page" }, "pages": [
                 { "title": "A", "child": { "type": "hints" } },
                 { "title": "B", "badge": "3", "tone": "danger", "child": { "type": "hints" } },
             ] }),
             json!({ "type": "tabs", "selected": 1, "pages": [] }),
             json!({ "type": "scroll", "offset": 2, "max_height": 200, "child": { "type": "markdown", "text": "x" } }),
-            json!({ "type": "card", "title": "Open", "value": "3", "subtitle": "of 4", "tone": "info", "child": { "type": "progress", "value": 0.5 } }),
-            json!({ "type": "card", "title": "x" }),
-            json!({ "type": "sidebar", "width": 120, "position": "right", "side": { "type": "hints" }, "main": { "type": "table" } }),
             json!({ "type": "overlay", "width": 50, "height": 40, "title": "Sure?", "child": { "type": "table" }, "top": { "type": "hints" } }),
             json!({ "type": "spacer", "size": 12 }),
+            json!({ "type": "component", "id": "c", "height": 90, "keys": ["j"] }),
             json!({ "type": "spacer" }),
         ];
         for c in &cases {
@@ -632,22 +526,6 @@ mod tests {
     fn layout_errors_say_which() {
         let cases = [
             (
-                json!({ "type": "grid", "columns": 0, "children": [] }),
-                "whole number",
-            ),
-            (
-                json!({ "type": "grid", "columns": 1.5, "children": [] }),
-                "whole number",
-            ),
-            (
-                json!({ "type": "grid", "children": [] }),
-                "missing field `columns`",
-            ),
-            (
-                json!({ "type": "grid", "columns": 2, "children": { "a": 1 } }),
-                "expected a sequence",
-            ),
-            (
                 json!({ "type": "tabs", "selected": 0, "pages": [] }),
                 "whole number",
             ),
@@ -660,16 +538,8 @@ mod tests {
                 "unknown field `key`",
             ),
             (
-                json!({ "type": "sidebar", "position": "top", "side": { "type": "hints" }, "main": { "type": "hints" } }),
-                "unknown variant `top`",
-            ),
-            (
                 json!({ "type": "overlay", "child": { "type": "hints" } }),
                 "missing field `top`",
-            ),
-            (
-                json!({ "type": "card", "title": "t", "colour": "red" }),
-                "unknown field `colour`",
             ),
             (
                 json!({ "type": "spacer", "width": 1 }),
@@ -687,10 +557,10 @@ mod tests {
     fn forms_inside_layout_containers_are_found() {
         let form = |id: &str| json!({ "type": "form", "id": id, "fields": [], "submit": { "label": "s", "action": "a" } });
         let w = de(&json!({ "type": "overlay",
-            "child": { "type": "grid", "columns": 2, "children": [form("grid"), { "type": "card", "title": "c", "child": form("card") }] },
+            "child": { "type": "row", "children": [form("grid"), { "type": "block", "title": "c", "child": form("card") }] },
             "top": { "type": "tabs", "selected": 2, "pages": [
                 { "title": "hidden", "child": form("hidden") },
-                { "title": "shown", "child": { "type": "sidebar", "side": form("side"), "main": { "type": "scroll", "child": form("main") } } },
+                { "title": "shown", "child": { "type": "split", "dir": "h", "ratio": 0.3, "a": form("side"), "b": { "type": "scroll", "child": form("main") } } },
             ] } }))
         .unwrap();
         let ids: Vec<&str> = w.forms().iter().map(|f| f.0).collect();

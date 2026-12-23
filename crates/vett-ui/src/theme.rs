@@ -1,7 +1,7 @@
 //! Color by role, never by value: the person's `theme.ron` and the frontend decide what each
 //! role looks like, so a package fits every theme, light or dark. No widget takes a color.
 
-/// A color role a widget's `tone` (or a canvas operation's `color`) may name. `theme.ron`
+/// A color role a widget's `tone` may name. `theme.ron`
 /// overrides each under `colors` by the same name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {

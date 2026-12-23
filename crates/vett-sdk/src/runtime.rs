@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use crate::frames::Frames;
 use crate::protocol::{
-    Call, Declaration, Error, Input, Message, Outcome, PROTOCOL_VERSION, ViewContext, read_message,
+    Call, Declaration, Error, Message, Outcome, PROTOCOL_VERSION, ViewContext, read_message,
     write_message,
 };
 
@@ -59,10 +59,6 @@ pub trait Package: Send + Sync + 'static {
         _view: ViewContext,
         _result: Value,
     ) -> Result<Value, Error> {
-        Ok(json!({}))
-    }
-
-    fn input(&self, _host: &Host, _view: ViewContext, _input: Input) -> Result<Value, Error> {
         Ok(json!({}))
     }
 
@@ -311,7 +307,6 @@ fn dispatch(
             args,
             view,
         } => package.command(host, &command, args, view),
-        Call::Input { view, input } => package.input(host, view, input),
         Call::Invoke { function, args } => package.invoke(host, &function, args),
         Call::Event { kind, payload } => package.event(host, &kind, payload).map(|()| Value::Null),
         Call::Shutdown

@@ -25,7 +25,7 @@ pub struct Timings {
     pub init: Duration,
     /// Rows, commands, actions, functions and events.
     pub request: Duration,
-    /// Drawing and canvas input.
+    /// Drawing and commands.
     pub ui: Duration,
     /// Between asking a package to stop and killing it.
     pub shutdown: Duration,

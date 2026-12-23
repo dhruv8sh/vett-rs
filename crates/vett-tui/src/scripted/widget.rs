@@ -101,23 +101,6 @@ pub struct Pair {
     pub tone: Option<Tone>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TreeNode {
-    pub text: String,
-    #[serde(default)]
-    pub tone: Option<Tone>,
-    #[serde(default)]
-    pub children: Vec<TreeChild>,
-    #[serde(default)]
-    pub id: Option<String>,
-}
-
-/// A tree node's child.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct TreeChild(pub TreeNode);
-
 /// A form field's kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -185,15 +168,6 @@ pub struct Page {
 #[serde(deny_unknown_fields)]
 pub struct TabSelect {
     pub state_key: String,
-}
-
-/// Which side a `sidebar`'s panel is on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Side {
-    #[default]
-    Left,
-    Right,
 }
 
 fn yes() -> bool {
@@ -302,17 +276,6 @@ pub enum TuiWidget {
     Kv {
         pairs: Vec<Pair>,
     },
-    Progress {
-        value: f64,
-        #[serde(default)]
-        label: Option<String>,
-    },
-    Tree {
-        nodes: Vec<TreeNode>,
-        /// 1-based, in depth-first order.
-        #[serde(default)]
-        cursor: Option<usize>,
-    },
     Form {
         id: String,
         fields: Vec<FormFieldSpec>,
@@ -324,17 +287,6 @@ pub enum TuiWidget {
     },
     Empty {
         text: String,
-    },
-    /// Children left to right, top to bottom, in `columns` equal-width cells.
-    Grid {
-        children: Vec<Node>,
-        #[serde(deserialize_with = "positive")]
-        columns: u16,
-        #[serde(default)]
-        gap: Option<u16>,
-        /// Rows per grid row; default an equal share of the height.
-        #[serde(default)]
-        row_height: Option<u16>,
     },
     /// Page titles and the selected page; the view's state says which page shows.
     Tabs {
@@ -353,29 +305,6 @@ pub enum TuiWidget {
         offset: Option<u16>,
         #[serde(default)]
         max_height: Option<u16>,
-    },
-    /// A stat or summary tile.
-    Card {
-        title: String,
-        /// The big text.
-        #[serde(default)]
-        value: Option<String>,
-        #[serde(default)]
-        subtitle: Option<String>,
-        #[serde(default)]
-        tone: Option<Tone>,
-        #[serde(default)]
-        child: Option<Node>,
-    },
-    /// A fixed-width side panel beside a flexible main area.
-    Sidebar {
-        side: Node,
-        main: Node,
-        /// Cells; default 24.
-        #[serde(default)]
-        width: Option<u16>,
-        #[serde(default)]
-        position: Option<Side>,
     },
     /// `top` in a panel centred over `child`.
     Overlay {
@@ -396,15 +325,7 @@ pub enum TuiWidget {
         #[serde(default)]
         height: Option<u16>,
         /// Keys that go to it while it shows.
-        #[serde(default, deserialize_with = "vett_view::canvas_keys")]
-        keys: Vec<String>,
-    },
-    /// Direct drawing, in cells; see [`vett_view::CanvasOp`].
-    Canvas {
-        #[serde(deserialize_with = "vett_view::canvas_ops")]
-        ops: Vec<vett_view::CanvasOp>,
-        /// Keys that go to the view as input while the canvas shows.
-        #[serde(default, deserialize_with = "vett_view::canvas_keys")]
+        #[serde(default, deserialize_with = "vett_view::component_keys")]
         keys: Vec<String>,
     },
     /// Empty space; in a `col` or `row` without a size for it, `size` cells.
@@ -440,17 +361,6 @@ impl TuiWidget {
         out
     }
 
-    /// The keys the shown canvases take.
-    pub fn captured_keys(&self) -> Vec<&str> {
-        let mut out = Vec::new();
-        self.walk(&mut |w| {
-            if let TuiWidget::Canvas { keys, .. } = w {
-                out.extend(keys.iter().map(String::as_str));
-            }
-        });
-        out
-    }
-
     /// The component that takes `key` while it shows.
     pub fn component_for(&self, key: &str) -> Option<&str> {
         let mut found = None;
@@ -474,18 +384,12 @@ impl TuiWidget {
     fn walk<'a>(&'a self, f: &mut impl FnMut(&'a TuiWidget)) {
         f(self);
         match self {
-            TuiWidget::Col { children, .. }
-            | TuiWidget::Row { children, .. }
-            | TuiWidget::Grid { children, .. } => {
+            TuiWidget::Col { children, .. } | TuiWidget::Row { children, .. } => {
                 for c in children {
                     c.0.walk(f);
                 }
             }
-            TuiWidget::Block { child, .. }
-            | TuiWidget::Scroll { child, .. }
-            | TuiWidget::Card {
-                child: Some(child), ..
-            } => child.0.walk(f),
+            TuiWidget::Block { child, .. } | TuiWidget::Scroll { child, .. } => child.0.walk(f),
             TuiWidget::Split { a, b, .. } => {
                 a.0.walk(f);
                 b.0.walk(f);
@@ -496,20 +400,6 @@ impl TuiWidget {
             } => {
                 if let Some(p) = selected_page(pages, *selected) {
                     p.child.0.walk(f);
-                }
-            }
-            TuiWidget::Sidebar {
-                side,
-                main,
-                position,
-                ..
-            } => {
-                if position.unwrap_or_default() == Side::Left {
-                    side.0.walk(f);
-                    main.0.walk(f);
-                } else {
-                    main.0.walk(f);
-                    side.0.walk(f);
                 }
             }
             TuiWidget::Overlay { child, top, .. } => {

@@ -10,8 +10,7 @@ use serde_json::Value as Json;
 use super::format;
 use super::shell::{Command, Frame};
 use super::widget::{
-    Dir, Field, FieldKind, GuiWidget, Node, Page, Side, Size, Submit, TabSelect, Tone, TreeNode,
-    selected_page,
+    Dir, Field, FieldKind, GuiWidget, Node, Page, Size, Submit, TabSelect, Tone, selected_page,
 };
 use crate::components::{self as c, Button, Kbd};
 use crate::icons::Icon;
@@ -183,15 +182,6 @@ pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
             }),
             cx.now,
         ),
-        GuiWidget::Progress { value, label } => {
-            c::progress(ui, *value, label.as_deref(), c::Tone::Neutral);
-        }
-        GuiWidget::Tree { nodes, cursor } => {
-            let mut n = 0;
-            for node in nodes {
-                tree_node(ui, node, 0, *cursor, &mut n);
-            }
-        }
         GuiWidget::Form { id, fields, submit } => form(ui, id, fields, submit, cx),
         GuiWidget::Hints { scope } => hints(ui, cx.frame, *scope),
         GuiWidget::Empty { text } => {
@@ -214,12 +204,6 @@ pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
         GuiWidget::Link { text, url } => {
             ui.hyperlink_to(RichText::new(text).color(theme::link()), url);
         }
-        GuiWidget::Grid {
-            children,
-            columns,
-            gap,
-            row_height,
-        } => grid(ui, children, *columns, *gap, *row_height, cx),
         GuiWidget::Tabs {
             pages,
             selected,
@@ -233,38 +217,6 @@ pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
                 .max_height(max_height.unwrap_or(f32::INFINITY))
                 .auto_shrink([false, true])
                 .show(ui, |ui| widget(ui, &child.0, cx));
-        }
-        GuiWidget::Card {
-            title,
-            value,
-            subtitle,
-            tone,
-            child,
-        } => {
-            card(
-                ui,
-                title,
-                value.as_deref(),
-                subtitle.as_deref(),
-                *tone,
-                child.as_ref(),
-                0.0,
-                cx,
-            );
-        }
-        GuiWidget::Sidebar {
-            side,
-            main,
-            width,
-            position,
-        } => {
-            let w = Size::Len(width.unwrap_or(SIDEBAR_WIDTH));
-            let (children, sizes) = if position.unwrap_or_default() == Side::Left {
-                ([side.clone(), main.clone()], [w, Size::Fill(1.0)])
-            } else {
-                ([main.clone(), side.clone()], [Size::Fill(1.0), w])
-            };
-            stack(ui, true, &children, Some(&sizes), None, true, cx);
         }
         GuiWidget::Overlay {
             child,
@@ -287,12 +239,8 @@ pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
                 super::component::component(ui, components, &tab.0, id, *height);
             }
         }
-        GuiWidget::Canvas { ops, .. } => super::canvas::draw(ui, ops, cx.out),
     }
 }
-
-/// A sidebar's width when the view gives none, in points.
-pub const SIDEBAR_WIDTH: f32 = 200.0;
 
 /// A spacer's size when the view gives none, in points.
 const SPACER: f32 = 8.0;
@@ -307,66 +255,6 @@ const FILL_MIN_HEIGHT: f32 = 120.0;
 const SPLIT_MIN_WIDTH: f32 = 760.0;
 /// ... unless the window is also too short for two panes above each other.
 const STACK_MIN_HEIGHT: f32 = 480.0;
-
-fn grid(
-    ui: &mut Ui,
-    children: &[Node],
-    columns: usize,
-    gap: Option<f32>,
-    row_height: Option<f32>,
-    cx: &mut Cx<'_>,
-) {
-    let cols = columns.max(1);
-    let gap = gap.unwrap_or(8.0);
-    #[allow(clippy::cast_precision_loss, reason = "column counts are small")]
-    let w = ((ui.available_width() - gap * (cols - 1) as f32) / cols as f32).max(0.0);
-    ui.vertical(|ui| {
-        ui.spacing_mut().item_spacing.y = gap;
-        for line in children.chunks(cols) {
-            // Cards in a line are as tall as the tallest was last frame.
-            let id = ui.next_auto_id().with("card-line");
-            let known: f32 = ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
-            let mut tallest: f32 = 0.0;
-            ui.horizontal_top(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
-                for c in line {
-                    ui.vertical(|ui| {
-                        ui.set_width(w);
-                        if let Some(h) = row_height {
-                            ui.set_min_height(h);
-                        }
-                        if let GuiWidget::Card {
-                            title,
-                            value,
-                            subtitle,
-                            tone,
-                            child,
-                        } = &*c.0
-                        {
-                            let h = card(
-                                ui,
-                                title,
-                                value.as_deref(),
-                                subtitle.as_deref(),
-                                *tone,
-                                child.as_ref(),
-                                known,
-                                cx,
-                            );
-                            tallest = tallest.max(h);
-                        } else {
-                            widget(ui, &c.0, cx);
-                        }
-                    });
-                }
-            });
-            if (tallest - known).abs() > 0.5 {
-                ui.data_mut(|d| d.insert_temp(id, tallest));
-                ui.ctx().request_discard("a line of cards changed height");
-            }
-        }
-    });
-}
 
 fn tabs(ui: &mut Ui, pages: &[Page], selected: usize, select: Option<&TabSelect>, cx: &mut Cx<'_>) {
     let shown = selected_page(pages, selected);
@@ -394,26 +282,6 @@ fn tabs(ui: &mut Ui, pages: &[Page], selected: usize, select: Option<&TabSelect>
     if let Some(p) = shown {
         widget(ui, &p.child.0, cx);
     }
-}
-
-#[allow(clippy::too_many_arguments, reason = "one per card field")]
-fn card(
-    ui: &mut Ui,
-    title: &str,
-    value: Option<&str>,
-    subtitle: Option<&str>,
-    tone: Option<Tone>,
-    child: Option<&Node>,
-    min_height: f32,
-    cx: &mut Cx<'_>,
-) -> f32 {
-    let t = tone.map(|t| ctone(Some(t)));
-    c::stat(ui, title, value, subtitle, t, min_height, |ui| {
-        if let Some(ch) = child {
-            ui.add_space(c::space::SM);
-            widget(ui, &ch.0, cx);
-        }
-    })
 }
 
 /// The widest a dialog with a form gets, in points.
@@ -772,29 +640,6 @@ fn split(ui: &mut Ui, dir: Dir, ratio: f32, a: &GuiWidget, b: &GuiWidget, cx: &m
         true,
         cx,
     );
-}
-
-fn tree_node(ui: &mut Ui, n: &TreeNode, depth: usize, cursor: Option<usize>, count: &mut usize) {
-    *count += 1;
-    let on = cursor == Some(*count);
-    ui.horizontal(|ui| {
-        #[allow(clippy::cast_precision_loss, reason = "depths are small")]
-        ui.add_space(depth as f32 * 16.0);
-        let mark = if n.children.as_ref().is_some_and(|c| !c.0.is_empty()) {
-            "▾ "
-        } else {
-            "• "
-        };
-        let _ = ui.selectable_label(
-            on,
-            RichText::new(format!("{mark}{}", n.text)).color(opt_color(n.tone)),
-        );
-    });
-    if let Some(c) = &n.children {
-        for child in &c.0 {
-            tree_node(ui, child, depth + 1, cursor, count);
-        }
-    }
 }
 
 /// A check box: a rounded square, filled green with a tick when on, outlined when off; the
@@ -1726,9 +1571,7 @@ mod tests {
             { "type": "spans", "spans": [{ "text": "span-a" }, { "text": "span-b", "tone": "danger" }] },
             { "type": "badge", "text": "badge-x", "tone": "success" },
             { "type": "kv", "pairs": [{ "key": "kv-key", "value": "kv-value" }] },
-            { "type": "progress", "value": 0.5, "label": "half way" },
             { "type": "list", "items": [{ "text": "item-1", "badge": "b1" }, { "text": "item-2" }], "cursor": 2 },
-            { "type": "tree", "nodes": [{ "text": "root", "children": [{ "text": "leaf" }] }] },
             { "type": "markdown", "text": "# Heading md\n\nbody md" },
             { "type": "link", "text": "docs link", "url": "https://example.com" },
             { "type": "button", "label": "press me", "effect": { "notify": "hi" } },
@@ -1755,11 +1598,8 @@ mod tests {
             "badge-x",
             "kv-key",
             "kv-value",
-            "half way",
             "item-1",
             "b1",
-            "root",
-            "leaf",
             "Heading md",
             "body md",
             "docs link",

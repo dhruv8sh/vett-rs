@@ -1,12 +1,15 @@
 //! The crates of every registered project, from their `Cargo.toml` files.
 
+mod gui;
 mod manifest;
+mod tui;
 mod view;
 
 use serde_json::{Map, Value, json};
 use vett_sdk::protocol::{Declaration, Error, ViewContext};
-use vett_sdk::{Host, Package};
-use vett_ui::{column, field, rule, s};
+use vett_sdk::tui::Cells;
+use vett_sdk::{Host, Package, egui};
+use vett_ui::{Model, column, field, rule, s};
 
 use manifest::Found;
 
@@ -82,6 +85,16 @@ fn source(host: &Host) -> Result<Vec<Value>, Error> {
     Ok(manifest::rows(files))
 }
 
+/// The highlighted crate, for component `id`.
+fn shown<'a>(id: &str, view: &'a ViewContext) -> Result<Option<&'a Value>, Error> {
+    known(&view.tab)?;
+    if id == view::CRATE {
+        Ok(Model::of(view).focused())
+    } else {
+        Err(Error::new("unknown_method", format!("no component `{id}`")))
+    }
+}
+
 impl Package for Crates {
     fn declare(&self, _config: Value) -> Result<Declaration, Error> {
         Ok(Declaration {
@@ -110,5 +123,28 @@ impl Package for Crates {
     ) -> Result<Value, Error> {
         known(&view.tab)?;
         view::run_command(command, &view)
+    }
+
+    fn component(
+        &self,
+        _host: &Host,
+        id: &str,
+        view: &ViewContext,
+        ui: &mut egui::Ui,
+    ) -> Result<Value, Error> {
+        Ok(shown(id, view)?.map_or(Value::Null, |r| gui::draw(ui, r)))
+    }
+
+    fn cells(
+        &self,
+        _host: &Host,
+        id: &str,
+        view: &ViewContext,
+        cells: &mut Cells<'_>,
+    ) -> Result<Value, Error> {
+        if let Some(r) = shown(id, view)? {
+            tui::draw(cells, r);
+        }
+        Ok(Value::Null)
     }
 }

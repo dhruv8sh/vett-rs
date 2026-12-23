@@ -17,8 +17,8 @@ use vett_protocol::{
     RowId, ServerMsg, Severity, Surface, TabId, TabInfo,
 };
 use vett_view::{
-    Components, Effect, Focus, FocusDialog, FocusStep, Input, KeyHelp, Launch, Move, Progress,
-    Remote, TabView, Theme, UiConfig, ViewEvent, ViewHost,
+    Components, Effect, Focus, FocusDialog, FocusStep, KeyHelp, Launch, Move, Progress, Remote,
+    TabView, Theme, UiConfig, ViewEvent, ViewHost,
 };
 
 use super::launch::Launcher;
@@ -71,8 +71,6 @@ pub enum Command {
     },
     /// Answer the open confirmation.
     Confirm(bool),
-    /// Mouse input on a canvas.
-    Input(Input),
     /// The area views draw in changed.
     Resize {
         width: f32,
@@ -284,8 +282,6 @@ pub struct Shell {
     running: Progress,
     /// The forms in popups of the last frame.
     popup_forms: Vec<String>,
-    /// The keys the drawn canvases take.
-    captured: Vec<String>,
     /// The keys the drawn components take, each with its component.
     component_keys: Vec<(String, String)>,
 }
@@ -327,7 +323,6 @@ impl Shell {
             pending_command: None,
             running: Progress::default(),
             popup_forms: Vec::new(),
-            captured: Vec::new(),
             component_keys: Vec::new(),
         }
     }
@@ -452,17 +447,6 @@ impl Shell {
         };
         match v.command(&command, args).await {
             Ok(list) => self.run_in(Some(&tab), list, None),
-            Err(e) => self.toast(Level::Error, e.to_text()),
-        }
-    }
-
-    /// Passes canvas input to the active view and runs what it answers.
-    async fn canvas_input(&mut self, input: Input) {
-        let Some(v) = self.active_view_mut() else {
-            return;
-        };
-        match v.input(&input).await {
-            Ok(list) => self.run(list, None),
             Err(e) => self.toast(Level::Error, e.to_text()),
         }
     }
@@ -829,7 +813,6 @@ impl Shell {
                 }
             }
             Command::Confirm(yes) => self.answer(yes),
-            Command::Input(input) => self.canvas_input(input).await,
             Command::Resize { width, height } => {
                 if let Some(r) = &self.remote {
                     r.set_size(width, height);
@@ -967,13 +950,6 @@ impl Shell {
             if let (Some(components), Some(tab)) = (&self.components, &self.active) {
                 components.send(&tab.0, id, super::keys::event(key));
             }
-            return;
-        }
-        if self.captured.iter().any(|k| k == key) {
-            self.canvas_input(Input::Key {
-                key: key.to_owned(),
-            })
-            .await;
             return;
         }
         let result = match self.active_view_mut() {
@@ -1217,7 +1193,6 @@ impl Shell {
             if self.catalogue.is_some() && tabs.is_empty() {
                 f.body = Body::None;
             }
-            self.captured.clear();
             self.component_keys.clear();
             return f;
         };
@@ -1241,7 +1216,6 @@ impl Shell {
                     }
                     f.forms.insert(id.to_owned(), v.form_values(id));
                 }
-                self.captured = tree.captured_keys();
                 self.component_keys = tree.component_keys();
                 self.popup_forms = tree.popup_forms().into_iter().map(str::to_owned).collect();
                 Body::Tree(tree)

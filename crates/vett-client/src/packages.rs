@@ -6,8 +6,8 @@ use futures::Stream;
 use serde_json::Value;
 use vett_api::{
     FrameReply, FrameRequest, PackageActReq, PackageActionReq, PackageActionResultReq,
-    PackageCommandReq, PackageInputReq, PackageNotice, PackageOutcomeDto, PackageSourceReq,
-    PackagesDto, UiDto, ViewContext, routes,
+    PackageCommandReq, PackageNotice, PackageOutcomeDto, PackageSourceReq, PackagesDto, UiDto,
+    ViewContext, routes,
 };
 
 use crate::{Client, ClientError};
@@ -44,13 +44,6 @@ impl Client {
         req: &PackageCommandReq,
     ) -> Result<PackageOutcomeDto, ClientError> {
         self.post(routes::PACKAGES_COMMAND, req).await
-    }
-
-    pub async fn package_input(
-        &self,
-        req: &PackageInputReq,
-    ) -> Result<PackageOutcomeDto, ClientError> {
-        self.post(routes::PACKAGES_INPUT, req).await
     }
 
     pub async fn package_act(&self, req: &PackageActReq) -> Result<PackageOutcomeDto, ClientError> {

@@ -57,11 +57,25 @@ fn it_shows_and_opens_a_crate() {
         }
         let shown = |s: &Screen, h: &mut FakeHost| match surface {
             Surface::Tui => s.text(h),
-            Surface::Gui => s.render(h).to_string(),
+            Surface::Gui => {
+                let tree = s.render(h).to_string();
+                let drawn = tree.contains("\"component\"").then(|| s.texts(h, "crate"));
+                format!("{tree} {drawn:?}")
+            }
         };
         let text = shown(&s, &mut h);
-        for wanted in ["Crates (2)", "Unreadable", "Crate: api", "The server"] {
+        for wanted in [
+            "Crates (2)",
+            "Unreadable",
+            "Crate: api",
+            "2.1.0",
+            "The server",
+        ] {
             assert!(text.contains(wanted), "{surface:?} `{wanted}`:\n{text}");
+        }
+        if surface == Surface::Tui {
+            // The pane's own line, not the table's.
+            assert!(text.contains("api  2.1.0"), "{text}");
         }
         assert_eq!(
             s.press(&mut h, "t"),
@@ -76,4 +90,31 @@ fn it_shows_and_opens_a_crate() {
 #[test]
 fn every_state_draws() {
     check_every_state(&mut host(), "crates");
+}
+
+#[test]
+fn the_desktop_details_have_buttons() {
+    let mut h = host();
+    let mut s = Screen::open(&mut h, "crates", Surface::Gui);
+    s.focus(API);
+    let path = "/p/web/crates/api";
+    let launch = |kind: &str| json!({ "launch": { "kind": kind, "path": path } });
+    assert_eq!(s.click(&mut h, "crate", "Editor"), launch("editor"));
+    assert_eq!(s.click(&mut h, "crate", "Terminal"), launch("terminal"));
+    assert_eq!(
+        s.click(&mut h, "crate", "Copy path"),
+        json!({ "copy": path })
+    );
+}
+
+#[test]
+fn a_crate_that_cannot_be_read_says_why() {
+    let mut h = host();
+    let mut s = Screen::open(&mut h, "crates", Surface::Gui);
+    s.focus("/p/cli/Cargo.toml");
+    let texts = s.texts(&mut h, "crate");
+    assert!(
+        texts.iter().any(|t| t.0.contains("does not parse")),
+        "{texts:?}"
+    );
 }

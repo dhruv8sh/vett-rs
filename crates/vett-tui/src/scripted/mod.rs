@@ -7,7 +7,7 @@
 //! - [`launch`]: runs `launch` effects (terminal windows, the editor, agent sessions).
 //! - [`run`]: the terminal and socket loop around it, with reconnects.
 
-pub mod canvas;
+pub mod cells;
 pub mod form;
 pub mod keys;
 pub mod launch;

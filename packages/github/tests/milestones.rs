@@ -124,7 +124,14 @@ fn milestones_views_on_both_surfaces() {
     for wanted in ["New milestone", "New issue", "Close", "Open on GitHub"] {
         assert!(tree.contains(wanted), "`{wanted}`: {tree}");
     }
-    assert!(tree.contains(r#""type":"progress""#));
+    let drawn: Vec<String> = gui
+        .texts(&mut host, "progress")
+        .into_iter()
+        .map(|t| t.0)
+        .collect();
+    for wanted in ["open", "closed", "overdue", "2000-12-01", "25%"] {
+        assert!(drawn.iter().any(|t| t == wanted), "`{wanted}`: {drawn:?}");
+    }
     // The switcher of the tab goes there.
     assert!(!tree.contains(r#""label":"Items""#), "{tree}");
 

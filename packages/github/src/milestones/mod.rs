@@ -3,12 +3,16 @@
 
 mod actions;
 mod commands;
+mod gui;
 mod tabs;
+mod tui;
 mod view;
 
 use serde_json::Value;
 use vett_sdk::protocol::{Declaration, Error, ViewContext};
-use vett_sdk::{Host, Package};
+use vett_sdk::tui::Cells;
+use vett_sdk::{Host, Package, egui};
+use vett_ui::Model;
 
 const MILESTONES: &str = "milestones";
 const ITEMS: &str = "items";
@@ -73,6 +77,32 @@ impl Package for Milestones {
         view::render(&view).ok_or_else(|| unknown(format!("tab `{}` has no view", view.tab)))
     }
 
+    fn component(
+        &self,
+        _host: &Host,
+        id: &str,
+        view: &ViewContext,
+        ui: &mut egui::Ui,
+    ) -> Result<Value, Error> {
+        if let Some(p) = shown(id, view)? {
+            gui::draw(ui, &p);
+        }
+        Ok(Value::Null)
+    }
+
+    fn cells(
+        &self,
+        _host: &Host,
+        id: &str,
+        view: &ViewContext,
+        cells: &mut Cells<'_>,
+    ) -> Result<Value, Error> {
+        if let Some(p) = shown(id, view)? {
+            tui::draw(cells, &p);
+        }
+        Ok(Value::Null)
+    }
+
     fn command(
         &self,
         _host: &Host,
@@ -83,6 +113,14 @@ impl Package for Milestones {
         commands::run(&view, command)
             .ok_or_else(|| unknown(format!("no command `{command}` on `{}`", view.tab)))
     }
+}
+
+/// What component `id` shows: nothing without a highlighted milestone.
+fn shown(id: &str, view: &ViewContext) -> Result<Option<view::Progress>, Error> {
+    if (view.tab.as_str(), id) != (MILESTONES, view::PROGRESS) {
+        return Err(unknown(format!("no component `{id}` on `{}`", view.tab)));
+    }
+    Ok(Model::of(view).focused().map(view::progress))
 }
 
 fn unknown(message: String) -> Error {

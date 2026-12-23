@@ -287,11 +287,13 @@ pub(crate) fn render(view: &ViewContext) -> Value {
             ..ui::TableOpts::default()
         },
     );
-    let main = ui::sidebar(
+    // The list keeps its width whatever the page's is, and next to the details.
+    let width = f64::from(view.size.width) * if ui::detail_open(view) { 0.6 } else { 1.0 };
+    let main = ui::split(
+        "h",
+        (if gui { 180.0 } else { 20.0 } / width.max(1.0)).clamp(0.1, 0.4),
         sections,
         ui::block(Some(&format!("{title} ({})", model.shown())), table, None),
-        Some(if gui { 180 } else { 20 }),
-        None,
     );
     let page = ui::page(ui::Page {
         item_hints: (!gui).then(|| model.focused().is_some()),

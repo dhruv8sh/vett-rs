@@ -33,7 +33,6 @@ fn items_view() -> Fake {
               ],
               "submit": { "label": "Create", "action": "create", "args": { "kind": "task" } } },
             { "type": "list", "items": [{ "text": "a" }], "cursor": 1 },
-            { "type": "tree", "nodes": [{ "text": "r", "children": [{ "text": "c" }] }], "cursor": 2 },
             { "type": "button", "label": "Go", "effect": { "open_tab": "other" } },
             { "type": "link", "text": "l", "url": "https://x" },
             { "type": "hints" },
@@ -1003,7 +1002,7 @@ mod layouts {
     use eframe::egui::{self, Event, PointerButton, Pos2, RawInput, Rect, Shape, Vec2};
     use serde_json::{Value as Json, json};
 
-    use super::super::render::{Cx, FormBuffers, SIDEBAR_WIDTH, centred, widget};
+    use super::super::render::{Cx, FormBuffers, centred, widget};
     use super::super::shell::{Command, Frame};
     use super::super::widget::GuiWidget;
 
@@ -1077,23 +1076,6 @@ mod layouts {
     }
 
     #[test]
-    fn grid_places_equal_cells_left_to_right_then_down() {
-        let w = decode(&json!({ "type": "grid", "columns": 2, "gap": 0,
-            "children": [text("A"), text("B"), text("C")] }));
-        let (t, _) = draw(&w, &[]);
-        let (first, second, third) = (at(&t, "A"), at(&t, "B"), at(&t, "C"));
-        assert!((first.top() - second.top()).abs() < 1.0, "{t:?}");
-        assert!(
-            second.left() > first.left() + 300.0,
-            "half the width apart: {t:?}"
-        );
-        assert!(
-            (third.left() - first.left()).abs() < 1.0 && third.top() > first.bottom() - 1.0,
-            "{t:?}"
-        );
-    }
-
-    #[test]
     fn tabs_draw_titles_and_the_selected_page_and_clicks_select() {
         let w = decode(
             &json!({ "type": "tabs", "selected": 1, "select": { "state_key": "page" },
@@ -1154,42 +1136,6 @@ mod layouts {
         let (t, _) = draw(&w, &[]);
         let after = at(&t, "after");
         assert!(after.top() < 200.0, "the region is capped: {t:?}");
-    }
-
-    #[test]
-    fn card_draws_title_value_and_subtitle() {
-        let w = decode(
-            &json!({ "type": "card", "title": "Open", "value": "12", "subtitle": "of 20",
-            "tone": "danger", "child": text("inside") }),
-        );
-        let (t, _) = draw(&w, &[]);
-        let (title, value, sub, inside) = (
-            at(&t, "Open"),
-            at(&t, "12"),
-            at(&t, "of 20"),
-            at(&t, "inside"),
-        );
-        assert!(title.top() < value.top() && value.top() < sub.top() && sub.top() < inside.top());
-        assert!(value.height() > title.height(), "the value is big");
-    }
-
-    #[test]
-    fn sidebar_is_fixed_width_on_either_side() {
-        let w = decode(
-            &json!({ "type": "sidebar", "width": 150, "side": text("SIDE"), "main": text("MAIN") }),
-        );
-        let (t, _) = draw(&w, &[]);
-        let (s, m) = (at(&t, "SIDE").left(), at(&t, "MAIN").left());
-        assert!((m - s - 160.0).abs() < 2.0, "{s} {m}");
-        let w = decode(
-            &json!({ "type": "sidebar", "position": "right", "side": text("SIDE"), "main": text("MAIN") }),
-        );
-        let (t, _) = draw(&w, &[]);
-        let (s, m) = (at(&t, "SIDE").left(), at(&t, "MAIN").left());
-        assert!(
-            s > m + 400.0 && s > SCREEN.x - SIDEBAR_WIDTH - 20.0,
-            "{s} {m}"
-        );
     }
 
     #[test]

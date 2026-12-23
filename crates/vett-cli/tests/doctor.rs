@@ -452,32 +452,34 @@ fn doctor_fix(home: &Path) -> (std::process::Output, serde_json::Value) {
     write_executable(&bin.join("vett-gui"), "#!/bin/sh\nexit 0\n");
     // `git` is required: without it the report has an error and doctor exits 1.
     write_executable(&bin.join("git"), "#!/bin/sh\nexit 0\n");
-    let run = || {
+    let out = run_copy(
         Command::new(&vett_copy)
             .args(["--json", "doctor", "--fix", "--yes"])
             .env("VETT_HOME", home)
             .env("VETT_NO_AUTOSTART", "1")
             .env("PATH", &bin)
             .env_remove("VETT_RUNTIME_DIR")
-            .stdin(Stdio::null())
-            .output()
-    };
-    // A process another test starts during the copy holds the file open for writing until
-    // its own `exec`, and a file open for writing cannot be run.
+            .stdin(Stdio::null()),
+    );
+    let v = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
+    (out, v)
+}
+
+/// Runs a program that was just copied. A process another test starts during the copy holds
+/// the file open for writing until its own `exec`, and a file open for writing cannot be run.
+fn run_copy(command: &mut Command) -> std::process::Output {
     let deadline = Instant::now() + Duration::from_secs(10);
-    let out = loop {
-        match run() {
+    loop {
+        match command.output() {
             Err(e)
                 if e.kind() == std::io::ErrorKind::ExecutableFileBusy
                     && Instant::now() < deadline =>
             {
                 std::thread::sleep(Duration::from_millis(10));
             }
-            out => break out.unwrap(),
+            out => return out.unwrap(),
         }
-    };
-    let v = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}: {out:?}"));
-    (out, v)
+    }
 }
 
 fn temp_home() -> tempfile::TempDir {
@@ -624,14 +626,14 @@ fn gui_install_uses_source_repo_and_respects_release_channel_guard() {
     std::fs::write(home.path().join("config/config.toml"), "not = [valid").unwrap();
 
     // 1. On `main` / `beta` builds, `Install::Release` must refuse to download a release GUI.
-    let doc = Command::new(&vett_release)
-        .args(["--json", "doctor"])
-        .env("VETT_HOME", home.path())
-        .env("VETT_NO_AUTOSTART", "1")
-        .env_remove("VETT_RUNTIME_DIR")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let doc = run_copy(
+        Command::new(&vett_release)
+            .args(["--json", "doctor"])
+            .env("VETT_HOME", home.path())
+            .env("VETT_NO_AUTOSTART", "1")
+            .env_remove("VETT_RUNTIME_DIR")
+            .stdin(Stdio::null()),
+    );
     let doc_v: serde_json::Value = serde_json::from_slice(&doc.stdout).unwrap();
     let channel = doc_v["build"]["channel"].as_str().unwrap();
     if matches!(channel, "beta" | "main") {
@@ -663,14 +665,14 @@ fn gui_install_uses_source_repo_and_respects_release_channel_guard() {
     let vett_source = target_debug.join("vett");
     std::fs::copy(assert_cmd::cargo::cargo_bin("vett"), &vett_source).unwrap();
 
-    let no_cargo = Command::new(&vett_source)
-        .args(["gui", "--install"])
-        .env("VETT_HOME", home.path())
-        .env("PATH", &bin)
-        .env_remove("VETT_RUNTIME_DIR")
-        .stdin(Stdio::null())
-        .output()
-        .unwrap();
+    let no_cargo = run_copy(
+        Command::new(&vett_source)
+            .args(["gui", "--install"])
+            .env("VETT_HOME", home.path())
+            .env("PATH", &bin)
+            .env_remove("VETT_RUNTIME_DIR")
+            .stdin(Stdio::null()),
+    );
     assert!(!no_cargo.status.success());
     let stderr = String::from_utf8_lossy(&no_cargo.stderr);
     assert!(stderr.contains("`cargo` is not installed"), "{stderr}");

@@ -517,18 +517,6 @@ fn content_widgets_decode() {
         ok(r#"{ "type": "kv", "pairs": [{ "key": "k", "value": "v", "tone": "danger" }] }"#),
         TuiWidget::Kv { pairs } if pairs[0].tone == Some(Tone::Danger)
     ));
-    assert!(matches!(
-        ok(r#"{ "type": "progress", "value": 0.5, "label": "half" }"#),
-        TuiWidget::Progress { label: Some(_), .. }
-    ));
-    assert!(matches!(
-        ok(r#"{ "type": "progress", "value": 1 }"#),
-        TuiWidget::Progress { label: None, .. }
-    ));
-    assert!(matches!(
-        ok(r#"{ "type": "tree", "cursor": 1, "nodes": [{ "text": "root", "children": [{ "text": "leaf", "tone": "info", "id": "l" }] }] }"#),
-        TuiWidget::Tree { nodes, cursor: Some(1) } if nodes[0].children.len() == 1
-    ));
     assert_eq!(
         ok(r#"{ "type": "hints" }"#),
         TuiWidget::Hints { scope: None }
@@ -600,14 +588,6 @@ fn trees_find_their_forms_and_tables() {
 
 #[test]
 fn layout_widgets_decode() {
-    assert!(matches!(
-        ok(r#"{ "type": "grid", "columns": 3, "gap": 1, "row_height": 4, "children": [{ "type": "spacer" }] }"#),
-        TuiWidget::Grid { columns: 3, gap: Some(1), row_height: Some(4), children } if children.len() == 1
-    ));
-    assert!(matches!(
-        ok(r#"{ "type": "grid", "columns": 2, "children": [] }"#),
-        TuiWidget::Grid { children, .. } if children.is_empty()
-    ));
     let w = ok(
         r#"{ "type": "tabs", "selected": 2, "select": { "state_key": "page" }, "pages": [{ "title": "A", "child": { "type": "text", "text": "a" } }, { "title": "B", "badge": "3", "tone": "danger", "child": { "type": "text", "text": "b" } }] }"#,
     );
@@ -637,36 +617,6 @@ fn layout_widgets_decode() {
     ));
     assert!(matches!(
         ok(
-            r#"{ "type": "card", "title": "Open", "value": "3", "subtitle": "of 4", "tone": "info", "child": { "type": "progress", "value": 0.5 } }"#
-        ),
-        TuiWidget::Card {
-            value: Some(_),
-            subtitle: Some(_),
-            tone: Some(Tone::Info),
-            child: Some(_),
-            ..
-        }
-    ));
-    assert!(matches!(
-        ok(r#"{ "type": "card", "title": "x" }"#),
-        TuiWidget::Card {
-            value: None,
-            child: None,
-            ..
-        }
-    ));
-    assert!(matches!(
-        ok(
-            r#"{ "type": "sidebar", "width": 10, "position": "right", "side": { "type": "hints" }, "main": { "type": "table" } }"#
-        ),
-        TuiWidget::Sidebar {
-            width: Some(10),
-            position: Some(widget::Side::Right),
-            ..
-        }
-    ));
-    assert!(matches!(
-        ok(
             r#"{ "type": "overlay", "width": 50, "height": 40, "title": "Sure?", "child": { "type": "table" }, "top": { "type": "text", "text": "y/n" } }"#
         ),
         TuiWidget::Overlay {
@@ -687,12 +637,6 @@ fn layout_widgets_decode() {
 
 #[test]
 fn layout_widget_errors_name_what_is_wrong() {
-    let e = err(r#"{ "type": "grid", "columns": 0, "children": [] }"#);
-    assert!(e.contains("whole number from 1"), "{e}");
-    let e = err(r#"{ "type": "grid", "columns": 1.5, "children": [] }"#);
-    assert!(e.contains("whole number from 1"), "{e}");
-    let e = err(r#"{ "type": "grid", "children": [] }"#);
-    assert!(e.contains("missing field `columns`"), "{e}");
     let e = err(r#"{ "type": "tabs", "selected": 0, "pages": [] }"#);
     assert!(e.contains("whole number from 1"), "{e}");
     let e = err(
@@ -703,14 +647,8 @@ fn layout_widget_errors_name_what_is_wrong() {
     assert!(e.contains("unknown field `key`"), "{e}");
     let e = err(r#"{ "type": "tabs", "selected": 1, "pages": { "x": 1 } }"#);
     assert!(e.contains("expected a sequence"), "{e}");
-    let e = err(
-        r#"{ "type": "sidebar", "position": "top", "side": { "type": "hints" }, "main": { "type": "hints" } }"#,
-    );
-    assert!(e.contains("unknown variant `top`"), "{e}");
     let e = err(r#"{ "type": "overlay", "child": { "type": "hints" } }"#);
     assert!(e.contains("missing field `top`"), "{e}");
-    let e = err(r#"{ "type": "card", "title": "t", "colour": "red" }"#);
-    assert!(e.contains("unknown field `colour`"), "{e}");
     let e = err(r#"{ "type": "spacer", "width": 1 }"#);
     assert!(e.contains("unknown field `width`"), "{e}");
     let e = err(r#"{ "type": "scroll" }"#);
@@ -727,7 +665,7 @@ fn form_src(id: &str) -> String {
 #[test]
 fn forms_inside_layout_containers_are_found() {
     let src = format!(
-        r#"{{ "type": "overlay", "title": "t", "child": {{ "type": "grid", "columns": 2, "children": [{g}, {{ "type": "card", "title": "c", "child": {c} }}] }}, "top": {{ "type": "tabs", "selected": 2, "pages": [{{ "title": "hidden", "child": {hidden} }}, {{ "title": "shown", "child": {{ "type": "sidebar", "side": {side}, "main": {{ "type": "scroll", "child": {main} }} }} }}] }} }}"#,
+        r#"{{ "type": "overlay", "title": "t", "child": {{ "type": "row", "children": [{g}, {{ "type": "block", "title": "c", "child": {c} }}] }}, "top": {{ "type": "tabs", "selected": 2, "pages": [{{ "title": "hidden", "child": {hidden} }}, {{ "title": "shown", "child": {{ "type": "split", "dir": "h", "ratio": 0.3, "a": {side}, "b": {{ "type": "scroll", "child": {main} }} }} }}] }} }}"#,
         g = form_src("grid"),
         c = form_src("card"),
         hidden = form_src("hidden"),
@@ -744,38 +682,11 @@ fn forms_inside_layout_containers_are_found() {
         })
         .collect();
     assert_eq!(ids, ["grid", "card", "side", "main"]);
-    let right = ok(&format!(
-        r#"{{ "type": "sidebar", "position": "right", "side": {}, "main": {} }}"#,
-        form_src("side"),
-        form_src("main")
-    ));
-    assert_eq!(right.forms().len(), 2);
-    assert!(matches!(right.forms()[0], TuiWidget::Form { id, .. } if id == "main"));
 }
 
 async fn draw_src(src: &str, w: u16, h: u16) -> Buffer {
     let v = instance(snap("t", 1, vec![])).await;
     draw_tree(&ok(src), &v, &FormUi::default(), w, h).0
-}
-
-#[tokio::test]
-async fn grid_places_cells_left_to_right_then_down() {
-    let buf = draw_src(
-        r#"{ "type": "grid", "columns": 2, "gap": 0, "children": [{ "type": "text", "text": "A" }, { "type": "text", "text": "B" }, { "type": "text", "text": "C" }] }"#,
-        20,
-        4,
-    )
-    .await;
-    assert_eq!(find_text(&buf, "A"), Some((0, 0)));
-    assert_eq!(find_text(&buf, "B"), Some((10, 0)));
-    assert_eq!(find_text(&buf, "C"), Some((0, 2)));
-    let buf = draw_src(
-        r#"{ "type": "grid", "columns": 2, "gap": 0, "row_height": 1, "children": [{ "type": "text", "text": "A" }, { "type": "text", "text": "B" }, { "type": "text", "text": "C" }] }"#,
-        20,
-        4,
-    )
-    .await;
-    assert_eq!(find_text(&buf, "C"), Some((0, 1)));
 }
 
 #[tokio::test]
@@ -837,60 +748,6 @@ async fn scroll_clips_at_the_offset_with_a_scrollbar() {
     let src = src.replace("\"offset\": 99", "\"max_height\": 2");
     let buf = draw_src(&src, 12, 4).await;
     assert!(screen(&buf).contains("line02") && !screen(&buf).contains("line03"));
-}
-
-#[tokio::test]
-async fn card_shows_title_value_and_subtitle_in_its_tone() {
-    let buf = draw_src(
-        r#"{ "type": "card", "title": "Open", "value": "12", "subtitle": "of 20", "tone": "danger" }"#,
-        16,
-        5,
-    )
-    .await;
-    let s = screen(&buf);
-    assert!(
-        s.contains(" Open ") && s.contains("12") && s.contains("of 20"),
-        "{s}"
-    );
-    assert!(line_text(&buf, 0).starts_with('┌'), "{s}");
-    let (x, y) = find_text(&buf, "12").unwrap();
-    assert_eq!((x, y), (1, 1));
-    assert_eq!(buf[(x, y)].fg, Color::Red);
-    assert!(buf[(x, y)].modifier.contains(Modifier::BOLD));
-    let buf = draw_src(
-        r#"{ "type": "card", "title": "P", "child": { "type": "text", "text": "inside" } }"#,
-        16,
-        4,
-    )
-    .await;
-    assert_eq!(find_text(&buf, "inside"), Some((1, 1)));
-}
-
-#[tokio::test]
-async fn sidebar_has_a_fixed_width_on_either_side() {
-    let buf = draw_src(
-        r#"{ "type": "sidebar", "width": 6, "side": { "type": "text", "text": "SIDE" }, "main": { "type": "text", "text": "MAIN" } }"#,
-        30,
-        2,
-    )
-    .await;
-    assert_eq!(find_text(&buf, "SIDE"), Some((0, 0)));
-    assert_eq!(find_text(&buf, "MAIN"), Some((6, 0)));
-    let buf = draw_src(
-        r#"{ "type": "sidebar", "width": 6, "position": "right", "side": { "type": "text", "text": "SIDE" }, "main": { "type": "text", "text": "MAIN" } }"#,
-        30,
-        2,
-    )
-    .await;
-    assert_eq!(find_text(&buf, "MAIN"), Some((0, 0)));
-    assert_eq!(find_text(&buf, "SIDE"), Some((24, 0)));
-    let buf = draw_src(
-        r#"{ "type": "sidebar", "side": { "type": "text", "text": "S" }, "main": { "type": "text", "text": "M" } }"#,
-        40,
-        1,
-    )
-    .await;
-    assert_eq!(find_text(&buf, "M"), Some((render::SIDEBAR_WIDTH, 0)));
 }
 
 #[tokio::test]
@@ -1149,10 +1006,10 @@ async fn layout_honours_sizes_and_gap() {
 }
 
 #[tokio::test]
-async fn blocks_lists_trees_and_text_render() {
+async fn blocks_lists_and_text_render() {
     let v = instance(snap("items", 1, vec![])).await;
     let tree = ok(
-        r##"{ "type": "block", "title": "Panel", "tone": "warning", "child": { "type": "col", "children": [{ "type": "list", "cursor": 2, "items": [{ "text": "one" }, { "text": "two", "badge": "b", "tone": "info" }] }, { "type": "tree", "nodes": [{ "text": "root", "children": [{ "text": "kid" }] }] }, { "type": "kv", "pairs": [{ "key": "branch", "value": "main", "tone": "success" }] }, { "type": "spans", "spans": [{ "text": "bold", "bold": true }, { "text": " plain" }] }, { "type": "badge", "text": "B", "tone": "danger" }, { "type": "progress", "value": 0.5 }, { "type": "markdown", "text": "# Head\n- item **strong**" }, { "type": "empty", "text": "void" }] } }"##,
+        r##"{ "type": "block", "title": "Panel", "tone": "warning", "child": { "type": "col", "children": [{ "type": "list", "cursor": 2, "items": [{ "text": "one" }, { "text": "two", "badge": "b", "tone": "info" }] }, { "type": "kv", "pairs": [{ "key": "branch", "value": "main", "tone": "success" }] }, { "type": "spans", "spans": [{ "text": "bold", "bold": true }, { "text": " plain" }] }, { "type": "badge", "text": "B", "tone": "danger" }, { "type": "markdown", "text": "# Head\n- item **strong**" }, { "type": "empty", "text": "void" }] } }"##,
     );
     let (buf, _) = draw_tree(&tree, &v, &FormUi::default(), 40, 40);
     let s = screen(&buf);
@@ -1160,12 +1017,9 @@ async fn blocks_lists_trees_and_text_render() {
         "Panel",
         "one",
         "two",
-        "└─ root",
-        "└─ kid",
         "branch",
         "main",
         "bold plain",
-        "50%",
         "Head",
         "• item strong",
         "void",

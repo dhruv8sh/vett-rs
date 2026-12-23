@@ -1,5 +1,5 @@
 //! The component library for vett packages: reading rows and the list model, view state,
-//! widget trees, the canvas, theme color roles, effects, commands and tab specifications.
+//! widget trees, theme color roles, effects, commands and tab specifications.
 //! vett's own packages are built on it, and it is public API for anyone's.
 //!
 //! Widgets and effects are plain JSON in the shape the TUI and GUI renderers accept. Build
@@ -19,7 +19,6 @@
     reason = "widget builders take owned trees so call sites nest without borrows"
 )]
 
-mod canvas;
 mod cell;
 mod command;
 mod draft;
@@ -29,7 +28,6 @@ mod theme;
 mod view;
 mod widget;
 
-pub use canvas::{canvas, draw_circle, draw_line, draw_rect, draw_text};
 pub use cell::{empty, num, s, tone_of, truthy, uri, v};
 pub use command::{
     command, copy, label_edit, notify, open_tab, open_tab_at, open_url, page_commands, pass,
@@ -42,10 +40,10 @@ pub use theme::Role;
 pub use vett_sdk::protocol::{ActionContext, Command, Param, ParamType};
 pub use view::{Model, beside_detail, empty_text, on_row};
 pub use widget::{
-    Page, TabPage, TableOpts, badge, block, button, card, col, component, counts, dashboard,
-    field_spec, fill, form, grid, hints, kv, len, link, list, markdown, master_detail, nothing,
-    overlay, page, paged, pair, pct, progress_bar, row, scroll, sidebar, spacer, span, spans,
-    split, table, tabs, text, title, toolbar, with_actions, with_toolbar,
+    Page, TabPage, TableOpts, badge, block, button, col, component, counts, field_spec, fill, form,
+    hints, kv, len, link, list, markdown, master_detail, nothing, overlay, page, paged, pair, pct,
+    row, scroll, spacer, span, spans, split, table, tabs, text, title, toolbar, with_actions,
+    with_toolbar,
 };
 
 use serde_json::Value;

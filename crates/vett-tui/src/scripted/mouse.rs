@@ -53,8 +53,6 @@ pub enum Click {
     Scroll { key: String, at: u16, max: u16 },
     /// Input on a component whose top left is at `x`, `y`.
     Component { id: String, x: u16, y: u16 },
-    /// Input on a canvas whose top left is at `x`, `y`.
-    Canvas { x: u16, y: u16 },
 }
 
 #[derive(Debug, Clone, PartialEq)]

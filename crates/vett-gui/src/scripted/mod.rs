@@ -8,7 +8,6 @@
 //! The only GUI: `vett-gui` (and `vett gui`) starts it.
 
 pub mod app;
-pub mod canvas;
 pub mod component;
 mod focus;
 pub mod format;

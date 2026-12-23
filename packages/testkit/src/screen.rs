@@ -1,4 +1,6 @@
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -7,16 +9,21 @@ use serde_json::{Map, Value, json};
 use vett_gui::scripted::widget::GuiWidget;
 use vett_model::{Tab, TabSpec, rows};
 use vett_protocol::{ModelError, Row, RowId, RuleTag, TabId};
-use vett_sdk::protocol::{Size, Surface, ViewContext};
+use vett_sdk::drawing::{Picture, Shape};
+use vett_sdk::protocol::{
+    Call, FrameEvent, FrameReply, FrameRequest, Mods, Size, Surface, ViewContext,
+};
 use vett_tui::scripted::form::FormUi;
 use vett_tui::scripted::render::{self, Ctx, Drawn};
 use vett_tui::scripted::widget::TuiWidget;
-use vett_view::{KeyHelp, Scope, ViewModel};
+use vett_view::{KeyHelp, Place, Scope, Shown, ViewModel};
 
 use crate::FakeHost;
 
 const WIDTH: u16 = 160;
 const HEIGHT: u16 = 48;
+/// The size components are drawn at on the desktop.
+const DESKTOP: (f32, f32) = (900.0, 400.0);
 
 /// What a form submit runs.
 #[derive(Debug, Clone, PartialEq)]
@@ -262,9 +269,80 @@ impl Screen {
             }
             Surface::Gui => {
                 decode_gui(&tree);
+                for id in components(&tree) {
+                    self.frame(host, &id, DESKTOP, Vec::new());
+                }
             }
         }
         tree
+    }
+
+    /// A frame of component `id`, from the package. It must be drawn.
+    fn frame(
+        &self,
+        host: &mut FakeHost,
+        id: &str,
+        size: (f32, f32),
+        events: Vec<FrameEvent>,
+    ) -> (Picture, Value) {
+        let req = FrameRequest {
+            tab: self.tab.id.0.clone(),
+            instance: "test".into(),
+            id: id.into(),
+            surface: self.surface,
+            view: Some(self.view()),
+            size: Size {
+                width: size.0,
+                height: size.1,
+            },
+            scale: 1.0,
+            time: host.time(),
+            focused: false,
+            have: 0,
+            events,
+        };
+        let reply = host
+            .request(Call::Frame(Box::new(req)))
+            .unwrap_or_else(|e| panic!("component {id}: {e}"));
+        let reply: FrameReply = serde_json::from_value(reply).expect("a frame");
+        let picture = Picture::read(reply.picture.as_deref().expect("a picture"));
+        (picture.expect("a readable picture"), reply.effects)
+    }
+
+    /// The texts of component `id` on the desktop, each with where it starts.
+    pub fn texts(&self, host: &mut FakeHost, id: &str) -> Vec<(String, f32, f32)> {
+        // egui lays out by the frame before.
+        self.frame(host, id, DESKTOP, Vec::new());
+        match self.frame(host, id, DESKTOP, Vec::new()).0 {
+            Picture::Shapes(d) => {
+                let texts = d.shapes.into_iter().filter_map(|s| match s {
+                    Shape::Text(t) => Some((t.text, t.x, t.y)),
+                    _ => None,
+                });
+                texts.collect()
+            }
+            other @ Picture::Cells(_) => panic!("cells on the desktop: {other:?}"),
+        }
+    }
+
+    /// Clicks on `text` in component `id` on the desktop; what it answers.
+    pub fn click(&self, host: &mut FakeHost, id: &str, text: &str) -> Value {
+        let texts = self.texts(host, id);
+        let at = texts.iter().find(|(t, ..)| t == text);
+        let &(_, x, y) = at.unwrap_or_else(|| panic!("no `{text}` in {texts:?}"));
+        let (x, y) = (x + 2.0, y + 2.0);
+        self.frame(host, id, DESKTOP, vec![FrameEvent::Move { x, y }]);
+        let button = |down| FrameEvent::Button {
+            x,
+            y,
+            button: 1,
+            down,
+            mods: Mods::default(),
+        };
+        self.frame(host, id, DESKTOP, vec![button(true)]);
+        let effects = self.frame(host, id, DESKTOP, vec![button(false)]).1;
+        effects_are_known(&effects);
+        effects
     }
 
     /// The terminal screen's text. Fails on a fixed colour or a painted background.
@@ -274,11 +352,20 @@ impl Screen {
         self.draw(host, &tree)
     }
 
-    fn draw(&self, host: &FakeHost, tree: &Value) -> String {
+    fn draw(&self, host: &mut FakeHost, tree: &Value) -> String {
         let widget = decode_tui(tree);
         let model = self.view_model(&self.tab.id);
         let keys = self.key_help(host);
         let ui = FormUi::default();
+        let host = RefCell::new(host);
+        let pictures = |id: &str, place: Place| {
+            let size = (place.size.width, place.size.height);
+            let picture = self.frame(&mut host.borrow_mut(), id, size, Vec::new()).0;
+            Shown {
+                picture: Some(Arc::new(picture)),
+                ..Shown::default()
+            }
+        };
         let cx = Ctx {
             model: &model,
             keys: &keys,
@@ -287,7 +374,7 @@ impl Screen {
             root: &widget,
             busy: &std::collections::BTreeMap::new(),
             now: jiff::Timestamp::now(),
-            components: None,
+            components: Some(&pictures),
             component: None,
         };
         let mut buf = Buffer::empty(Rect::new(0, 0, self.size.0, self.size.1));
@@ -367,6 +454,18 @@ fn decode_gui(tree: &Value) -> GuiWidget {
         .unwrap_or_else(|e| panic!("not a desktop widget tree: {e}\n{tree:#}"));
     check_buttons(tree);
     widget
+}
+
+/// The components in `tree`.
+fn components(tree: &Value) -> Vec<String> {
+    match tree {
+        Value::Object(m) if m.get("type").is_some_and(|t| t == "component") => {
+            vec![m["id"].as_str().expect("an id").to_owned()]
+        }
+        Value::Object(m) => m.values().flat_map(components).collect(),
+        Value::Array(a) => a.iter().flat_map(components).collect(),
+        _ => Vec::new(),
+    }
 }
 
 fn check_buttons(v: &Value) {

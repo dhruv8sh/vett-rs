@@ -1,11 +1,15 @@
 //! The dashboard: one row per registered project with its work in flight.
 
+mod gui;
 mod model;
+mod tui;
 mod view;
 
 use serde_json::{Map, Value};
 use vett_sdk::protocol::{Declaration, Error, ViewContext};
-use vett_sdk::{Host, Package};
+use vett_sdk::tui::Cells;
+use vett_sdk::{Host, Package, egui};
+use vett_ui::Model;
 
 const TAB: &str = "projects";
 
@@ -20,6 +24,10 @@ fn known(tab: &str) -> Result<(), Error> {
     } else {
         Err(Error::new("unknown_method", format!("no tab `{tab}`")))
     }
+}
+
+fn unknown_component(id: &str) -> Error {
+    Error::new("unknown_method", format!("no component `{id}`"))
 }
 
 impl Package for Dashboard {
@@ -59,6 +67,38 @@ impl Package for Dashboard {
     fn render(&self, _host: &Host, view: ViewContext) -> Result<Value, Error> {
         known(&view.tab)?;
         Ok(view::render(&view))
+    }
+
+    fn component(
+        &self,
+        _host: &Host,
+        id: &str,
+        view: &ViewContext,
+        ui: &mut egui::Ui,
+    ) -> Result<Value, Error> {
+        known(&view.tab)?;
+        let model = Model::of(view);
+        match id {
+            view::CARDS => gui::cards(ui, &view::cards(model)),
+            view::COST => gui::cost(ui, &view::days(model)),
+            _ => return Err(unknown_component(id)),
+        }
+        Ok(Value::Null)
+    }
+
+    fn cells(
+        &self,
+        _host: &Host,
+        id: &str,
+        view: &ViewContext,
+        cells: &mut Cells<'_>,
+    ) -> Result<Value, Error> {
+        known(&view.tab)?;
+        match id {
+            view::CARDS => tui::cards(cells, &view::cards(Model::of(view))),
+            _ => return Err(unknown_component(id)),
+        }
+        Ok(Value::Null)
     }
 
     fn command(

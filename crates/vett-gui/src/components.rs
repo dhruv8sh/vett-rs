@@ -534,49 +534,6 @@ pub fn heading(ui: &mut Ui, title: &str, subtitle: Option<&str>) {
     }
 }
 
-/// A metric card: label, big value, caption; a tone colours the value.
-/// At least `min_height` inside its margins; returns the height its content needs.
-pub fn stat(
-    ui: &mut Ui,
-    title: &str,
-    value: Option<&str>,
-    caption: Option<&str>,
-    tone: Option<Tone>,
-    min_height: f32,
-    extra: impl FnOnce(&mut Ui),
-) -> f32 {
-    let r = surface(None).show(ui, |ui| {
-        ui.set_width(ui.available_width());
-        ui.label(
-            RichText::new(title)
-                .size(10.5)
-                .color(theme::text3())
-                .extra_letter_spacing(0.6),
-        );
-        if let Some(v) = value {
-            ui.add_space(2.0);
-            ui.label(
-                RichText::new(v)
-                    .font(egui::FontId::new(26.0, theme::bold()))
-                    .color(tone.map_or(theme::text(), Tone::fg)),
-            );
-        }
-        if let Some(c) = caption {
-            ui.label(RichText::new(c).size(12.0).color(theme::text2()));
-        }
-        extra(ui);
-        let natural = ui.min_rect().height();
-        if natural < min_height {
-            ui.allocate_space(vec2(
-                0.0,
-                min_height - natural - ui.spacing().item_spacing.y,
-            ));
-        }
-        natural
-    });
-    r.inner
-}
-
 /// A centred empty state: icon in a soft circle, title and a line of help.
 pub fn empty_state(ui: &mut Ui, icon: Icon, title: &str, text: Option<&str>, loading: bool) {
     ui.vertical_centered(|ui| {
@@ -744,35 +701,6 @@ pub fn text_field(
             .password(password)
             .desired_width(f32::INFINITY),
     )
-}
-
-/// A thin, rounded progress bar; the fill eases to its value.
-pub fn progress(ui: &mut Ui, value: f32, label: Option<&str>, tone: Tone) {
-    let w = ui.available_width();
-    if let Some(l) = label {
-        ui.horizontal(|ui| {
-            ui.label(RichText::new(l).size(12.0).color(theme::text2()));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    RichText::new(format!("{:.0}%", value * 100.0))
-                        .size(12.0)
-                        .color(theme::text3()),
-                );
-            });
-        });
-    }
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 6.0), Sense::hover());
-    let v = ui
-        .ctx()
-        .animate_value_with_time(resp.id.with("p"), value.clamp(0.0, 1.0), 0.3);
-    ui.painter().rect_filled(rect, 3.0, theme::bg3());
-    let fill = Rect::from_min_size(rect.min, vec2(rect.width() * v, rect.height()));
-    let color = if tone == Tone::Neutral {
-        theme::accent()
-    } else {
-        tone.fg()
-    };
-    ui.painter().rect_filled(fill, 3.0, color);
 }
 
 /// How long the mark of the chosen tab glides; what it shows changes at once.

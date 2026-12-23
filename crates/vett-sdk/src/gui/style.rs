@@ -106,6 +106,20 @@ pub fn ui_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
 }
 
+/// The colour of a tone: `info`, `success`, `warning`, `danger`, `accent` or `muted`; else
+/// that of text.
+pub fn tone(name: &str) -> Color32 {
+    match name {
+        "info" => DARK.blue,
+        "success" => DARK.green,
+        "warning" => DARK.yellow,
+        "danger" => DARK.red,
+        "accent" => DARK.accent,
+        "muted" => DARK.text3,
+        _ => DARK.text,
+    }
+}
+
 /// Applies the colours of `p`.
 pub fn visuals(ctx: &egui::Context, p: &Palette) {
     let mut v = if p.dark {

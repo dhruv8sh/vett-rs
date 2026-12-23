@@ -20,6 +20,7 @@ pub struct FakeHost {
     calls: Vec<(String, Value)>,
     declaration: Declaration,
     package: Option<JoinHandle<std::io::Result<()>>>,
+    frames: u32,
 }
 
 impl FakeHost {
@@ -40,6 +41,7 @@ impl FakeHost {
             calls: Vec::new(),
             declaration: Declaration::default(),
             package: Some(package),
+            frames: 0,
         };
         let declared = host
             .request(Call::Init {
@@ -49,6 +51,12 @@ impl FakeHost {
             .expect("init");
         host.declaration = serde_json::from_value(declared).expect("a declaration");
         host
+    }
+
+    /// A later time for each frame of a component.
+    pub(crate) fn time(&mut self) -> f64 {
+        self.frames += 1;
+        f64::from(self.frames) * 0.05
     }
 
     pub fn declaration(&self) -> &Declaration {

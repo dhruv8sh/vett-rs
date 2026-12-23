@@ -4,10 +4,13 @@ use serde_json::{Value, json};
 use vett_sdk::protocol::{Command, Error, Surface, ViewContext};
 use vett_ui::{
     self as ui, Model, TableOpts, ViewState, block, button, command, detail_open, nothing, on_row,
-    pair, s, truthy,
+    s,
 };
 
 use super::TAB;
+
+/// The component with the highlighted crate.
+pub(super) const CRATE: &str = "crate";
 
 pub(super) fn commands() -> Vec<Command> {
     [
@@ -34,30 +37,31 @@ pub(super) fn commands() -> Vec<Command> {
     .collect()
 }
 
-fn detail(r: Option<&Value>) -> Value {
-    let Some(r) = r else {
-        return block(Some("Crate"), nothing("no crate selected"), None);
-    };
-    let tone = truthy(&r["broken"]).then_some("danger");
-    let pairs = vec![
-        pair("project", s(&r["project"]), None),
-        pair("version", s(&r["version"]), None),
-        pair("location", s(&r["location"]), None),
-        pair("path", s(&r["path"]), None),
-        pair("description", s(&r["description"]), tone),
-    ];
-    let name = match s(&r["crate"]) {
+/// What a crate is called; one that could not be read goes by where it is.
+pub(super) fn name(r: &Value) -> String {
+    match s(&r["crate"]) {
         name if name.is_empty() => s(&r["location"]),
         name => name,
-    };
-    block(Some(&format!("Crate: {name}")), ui::kv(pairs), None)
+    }
 }
 
-fn launch(kind: &str, r: &Value) -> Value {
+/// The highlighted crate's pane, which `gui` and `tui` draw.
+fn detail(r: Option<&Value>) -> Value {
+    match r {
+        Some(r) => block(
+            Some(&format!("Crate: {}", name(r))),
+            ui::component(CRATE, &[]),
+            None,
+        ),
+        None => block(Some("Crate"), nothing("no crate selected"), None),
+    }
+}
+
+pub(super) fn launch(kind: &str, r: &Value) -> Value {
     json!({ "launch": { "kind": kind, "path": s(&r["path"]) } })
 }
 
-/// What the highlighted crate can do (desktop).
+/// What the highlighted crate can do (desktop), while its pane, which has the same, is closed.
 fn actions(view: &ViewContext) -> Option<Value> {
     let r = Model::of(view).focused()?;
     ui::toolbar(vec![
@@ -82,7 +86,7 @@ pub(super) fn render(view: &ViewContext) -> Value {
         item_hints: (!gui).then(|| model.focused().is_some()),
         header: Some(ui::counts(model, &[("broken", "Unreadable", "danger")])),
         main: block(Some(&ui::title(model, model.query())), table, None),
-        actions: if gui { actions(view) } else { None },
+        actions: (gui && !detail_open(view)).then(|| actions(view)).flatten(),
         detail: detail_open(view).then(|| detail(model.focused())),
         ..ui::Page::default()
     }))

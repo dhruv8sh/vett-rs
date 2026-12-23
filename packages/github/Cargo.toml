@@ -13,7 +13,7 @@ publish = false
 [dependencies]
 serde_json.workspace = true
 vett-ui.workspace = true
-vett-sdk.workspace = true
+vett-sdk = { workspace = true, features = ["egui", "ratatui"] }
 
 [dev-dependencies]
 vett-pkg-testkit.workspace = true

@@ -4,7 +4,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use vett_sdk::protocol::{Command, Declaration, Error, Input, ViewContext};
+use vett_sdk::protocol::{Command, Declaration, Error, ViewContext};
 use vett_sdk::{Host, Package, run};
 
 #[derive(Default)]
@@ -61,10 +61,6 @@ impl Package for Fixture {
             host.primitive(primitive, args["args"].clone())?;
         }
         Ok(json!({ "ran": true }))
-    }
-
-    fn input(&self, _host: &Host, _view: ViewContext, input: Input) -> Result<Value, Error> {
-        Ok(json!({ "input": input }))
     }
 
     fn action(

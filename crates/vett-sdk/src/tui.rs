@@ -1,13 +1,5 @@
-//! Draw a view with ratatui. The package has no terminal of its own: it draws into a buffer
-//! the size of its tab, and the finished cells go to vett as a `canvas` widget.
-//!
-//! ```ignore
-//! fn render(&self, _host: &Host, view: ViewContext) -> Result<Value, Error> {
-//!     Ok(tui::draw(&view, &[], |area, buf| {
-//!         Paragraph::new("hello").render(area, buf);
-//!     }))
-//! }
-//! ```
+//! Terminal components, drawn with ratatui inside the package: see
+//! [`Package::cells`](crate::Package::cells).
 //!
 //! Use the ratatui re-exported as [`crate::ratatui`], so the versions match. Vett's theme
 //! applies to `Color::Red`, `Green`, `Yellow`, `Blue`, `Cyan` and `DarkGray`.
@@ -16,27 +8,15 @@ use ratatui::buffer::{Buffer, Cell};
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier};
 use ratatui::text::Span;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
 use crate::drawing::{CellRow, CellRun, Picture};
-use crate::protocol::{Error, FrameEvent, FrameReply, FrameRequest, Surface, ViewContext};
+use crate::protocol::{Error, FrameEvent, FrameReply, FrameRequest};
 
-/// Points per cell on the desktop.
 const NOT_NAMED: &str = "a component uses the terminal's own sixteen colours, by name";
 
-const GUI_CELL: (f32, f32) = (8.0, 16.0);
 /// No screen is larger; this bounds what a bad size can allocate.
 const MAX: (f32, f32) = (1000.0, 500.0);
-
-/// The buffer area for this view, in cells.
-#[must_use]
-pub fn area(view: &ViewContext) -> Rect {
-    let (w, h) = match view.surface {
-        Surface::Tui => (1.0, 1.0),
-        Surface::Gui => GUI_CELL,
-    };
-    cells_area(view.size.width / w, view.size.height / h)
-}
 
 fn cells_area(width: f32, height: f32) -> Rect {
     #[allow(
@@ -46,15 +26,6 @@ fn cells_area(width: f32, height: f32) -> Rect {
     )]
     let cells = |v: f32, max: f32| v.clamp(0.0, max) as u16;
     Rect::new(0, 0, cells(width, MAX.0), cells(height, MAX.1))
-}
-
-/// Runs `draw` on an empty buffer covering the tab and returns it as a widget. `keys` are
-/// the extra keys to receive as input while it shows.
-pub fn draw(view: &ViewContext, keys: &[&str], draw: impl FnOnce(Rect, &mut Buffer)) -> Value {
-    let area = area(view);
-    let mut buf = Buffer::empty(area);
-    draw(area, &mut buf);
-    json!({ "type": "canvas", "ops": ops(&buf), "keys": keys })
 }
 
 /// A terminal component being drawn: see [`Package::cells`](crate::Package::cells).
@@ -117,6 +88,20 @@ impl Cells<'_> {
     }
 }
 
+/// The colour of a tone: `info`, `success`, `warning`, `danger`, `accent` or `muted`; else the
+/// terminal's own.
+pub fn tone(name: &str) -> Color {
+    match name {
+        "info" => Color::Blue,
+        "success" => Color::Green,
+        "warning" => Color::Yellow,
+        "danger" => Color::Red,
+        "accent" => Color::Cyan,
+        "muted" => Color::DarkGray,
+        _ => Color::Reset,
+    }
+}
+
 /// Draws one frame. `draw` answers with effects.
 pub(crate) fn frame(
     memory: &mut Map<String, Value>,
@@ -151,74 +136,55 @@ pub(crate) fn frame(
 
 /// The lines that show anything.
 fn rows(buf: &Buffer) -> Vec<CellRow> {
-    let ops = ops(buf).into_iter();
-    ops.filter_map(|op| {
-        let y = u16::try_from(op["y"].as_u64()?).ok()?;
-        let runs: Vec<CellRun> = serde_json::from_value(op["runs"].clone()).ok()?;
-        Some(CellRow { y, runs })
-    })
-    .collect()
-}
-
-/// One `cells` operation per row that shows anything.
-fn ops(buf: &Buffer) -> Vec<Value> {
     let area = buf.area;
-    let mut ops = Vec::new();
+    let mut rows = Vec::new();
     for y in area.top()..area.bottom() {
-        let mut runs: Vec<(Map<String, Value>, String)> = Vec::new();
+        let mut runs: Vec<CellRun> = Vec::new();
         let mut x = area.left();
         while x < area.right() {
             let cell = &buf[(x, y)];
             let symbol = cell.symbol();
-            let style = style(cell);
+            let mut run = style(cell);
             match runs.last_mut() {
-                Some((last, text)) if *last == style => text.push_str(symbol),
-                _ => runs.push((style, symbol.to_owned())),
+                Some(last) if same_style(last, &run) => last.text.push_str(symbol),
+                _ => {
+                    symbol.clone_into(&mut run.text);
+                    runs.push(run);
+                }
             }
             // A wide character covers the cells after it.
             let width = u16::try_from(Span::raw(symbol).width()).unwrap_or(1);
             x = x.saturating_add(width.max(1));
         }
-        if runs
-            .last()
-            .is_some_and(|(s, t)| s.is_empty() && t.trim().is_empty())
-        {
-            runs.pop();
+        let plain = CellRun::default();
+        runs.pop_if(|r| same_style(r, &plain) && r.text.trim().is_empty());
+        if !runs.is_empty() {
+            let y = y - area.top();
+            rows.push(CellRow { y, runs });
         }
-        if runs.is_empty() {
-            continue;
-        }
-        let runs: Vec<Value> = runs
-            .into_iter()
-            .map(|(mut run, text)| {
-                run.insert("text".into(), text.into());
-                Value::Object(run)
-            })
-            .collect();
-        ops.push(json!({ "op": "cells", "x": 0, "y": y - area.top(), "runs": runs }));
     }
-    ops
+    rows
 }
 
-fn style(cell: &Cell) -> Map<String, Value> {
-    let mut out = Map::new();
-    for (key, color) in [("fg", cell.fg), ("bg", cell.bg)] {
-        if color != Color::Reset {
-            out.insert(key.into(), color.to_string().into());
-        }
+fn same_style(a: &CellRun, b: &CellRun) -> bool {
+    let style = |r: &CellRun| (r.bold, r.dim, r.italic, r.underlined, r.reversed);
+    (&a.fg, &a.bg) == (&b.fg, &b.bg) && style(a) == style(b)
+}
+
+/// A run without text, styled like `cell`.
+fn style(cell: &Cell) -> CellRun {
+    let color = |c: Color| (c != Color::Reset).then(|| c.to_string());
+    let has = |m| cell.modifier.contains(m);
+    CellRun {
+        text: String::new(),
+        fg: color(cell.fg),
+        bg: color(cell.bg),
+        bold: has(Modifier::BOLD),
+        dim: has(Modifier::DIM),
+        italic: has(Modifier::ITALIC),
+        underlined: has(Modifier::UNDERLINED),
+        reversed: has(Modifier::REVERSED),
     }
-    for (key, modifier) in [
-        ("bold", Modifier::BOLD),
-        ("dim", Modifier::DIM),
-        ("italic", Modifier::ITALIC),
-        ("underlined", Modifier::UNDERLINED),
-        ("reversed", Modifier::REVERSED),
-    ] {
-        if cell.modifier.contains(modifier) {
-            out.insert(key.into(), true.into());
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -232,12 +198,12 @@ mod tests {
         let mut buf = Buffer::empty(Rect::new(0, 0, 8, 2));
         buf.set_string(0, 0, "a\u{4e16}b", Style::new());
         buf.set_string(4, 0, "x", Style::new().fg(Color::Red));
-        assert_eq!(
-            ops(&buf),
-            [json!({ "op": "cells", "x": 0, "y": 0, "runs": [
-                { "text": "a\u{4e16}b" },
-                { "text": "x", "fg": "Red" },
-            ]})]
-        );
+        let run = |text: &str, fg: Option<&str>| CellRun {
+            text: text.into(),
+            fg: fg.map(str::to_owned),
+            ..CellRun::default()
+        };
+        let runs = vec![run("a\u{4e16}b", None), run("x", Some("Red"))];
+        assert_eq!(rows(&buf), [CellRow { y: 0, runs }]);
     }
 }

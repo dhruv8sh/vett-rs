@@ -601,27 +601,6 @@ where
             .map(|(e, _)| e)
     }
 
-    /// Passes canvas input to the view.
-    pub async fn input(&mut self, event: &vett_api::Input) -> Result<Vec<Effect>, ViewError> {
-        let Some(view) = self.view.clone() else {
-            return Ok(Vec::new());
-        };
-        let forms = self.forms.to_json();
-        let out = view
-            .input(
-                event,
-                ViewInput {
-                    model: self.model(),
-                    state: &self.state,
-                    forms: &forms,
-                },
-            )
-            .await
-            .map_err(|error| call_error(&*view, "input", error))?;
-        self.apply_effects(view.name(), "input", &out)
-            .map(|(e, _)| e)
-    }
-
     /// Applies an effects object (what a key handler returns, or a GUI button's `effect`):
     /// `state` and `form` change this instance, `query` too; the rest is returned for the
     /// shell. `source` names where it came from, for errors (a key, or `button Merge`).
@@ -757,11 +736,34 @@ pub(crate) fn decode_tree<W: DeserializeOwned>(tree: &Json) -> Result<W, (String
     let message = err.inner().to_string();
     let path = err.path().to_string();
     if path != "." {
-        return Err((path, message));
+        return Err((path, explain(message)));
     }
     let mut at = String::new();
     locate::<W>(tree, &message, &mut String::new(), &mut at);
-    Err((if at.is_empty() { path } else { at }, message))
+    Err((if at.is_empty() { path } else { at }, explain(message)))
+}
+
+/// What to use for the widgets packages had before they drew components.
+const REMOVED: [(&str, &str); 6] = [
+    ("canvas", "`component`"),
+    ("card", "`component`"),
+    ("grid", "`component`, or `row` and `col`"),
+    ("progress", "`component`"),
+    ("sidebar", "`split`"),
+    ("tree", "`list` or `component`"),
+];
+
+/// `message`, unless it is about a widget vett no longer has.
+fn explain(message: String) -> String {
+    let gone = REMOVED
+        .iter()
+        .find(|(name, _)| message.starts_with(&format!("unknown variant `{name}`")));
+    match gone {
+        Some((name, instead)) => {
+            format!("vett no longer has the widget `{name}`: use {instead}")
+        }
+        None => message,
+    }
 }
 
 /// Depth-first: records in `best` the deepest object under `node` that fails as `W` with
@@ -837,5 +839,26 @@ mod tests {
         let (path, _) = decode_tree::<Tagged>(&json!({ "type": "Nope" })).unwrap_err();
         assert_eq!(path, "type");
         assert!(decode_tree::<Tagged>(&json!({ "type": "Leaf", "n": 3 })).is_ok());
+    }
+
+    #[test]
+    fn a_removed_widget_is_named_with_what_to_use() {
+        #[derive(Debug, serde::Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        #[allow(dead_code, reason = "only decoded")]
+        enum W {
+            Col { children: Vec<W> },
+        }
+        let tree = json!({ "type": "col", "children": [{ "type": "card", "title": "t" }] });
+        let (at, why) = decode_tree::<W>(&tree).unwrap_err();
+        assert_eq!(at, "children[0]");
+        assert_eq!(why, "vett no longer has the widget `card`: use `component`");
+        let other = json!({ "type": "nope" });
+        assert!(
+            decode_tree::<W>(&other)
+                .unwrap_err()
+                .1
+                .contains("unknown variant `nope`")
+        );
     }
 }

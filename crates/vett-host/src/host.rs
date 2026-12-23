@@ -13,7 +13,7 @@ use tokio::time::Instant;
 use vett_api::{PackageDto, PackageNotice, PackageState, PackagesDto};
 use vett_engine::Caps;
 use vett_paths::Paths;
-use vett_sdk::protocol::{Call, Command, Declaration, Error, FrameRequest, Input, ViewContext};
+use vett_sdk::protocol::{Call, Command, Declaration, Error, FrameRequest, ViewContext};
 
 use crate::bindings::{Catalog, KeyFile, Step};
 use crate::context::{Context, ProjectRef};
@@ -688,19 +688,6 @@ impl Host {
             view,
         };
         self.0.request(&p, call, context, None).await
-    }
-
-    /// Canvas input: answered with an effects object.
-    pub async fn input(
-        &self,
-        view: ViewContext,
-        input: Input,
-        context: Context,
-    ) -> Result<Value, Error> {
-        let (p, view) = self.0.view(view)?;
-        let ui = Some(self.0.timings.ui);
-        let call = Call::Input { view, input };
-        self.0.request(&p, call, context, ui).await
     }
 
     /// An action on rows.

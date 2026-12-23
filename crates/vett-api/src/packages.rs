@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 pub use vett_sdk::drawing;
 pub use vett_sdk::protocol::{
-    Command, FrameEvent, FrameReply, FrameRequest, Input, Mods, Param, ParamType, Size, Surface,
+    Command, FrameEvent, FrameReply, FrameRequest, Mods, Param, ParamType, Size, Surface,
     ViewContext,
 };
 
@@ -150,15 +150,6 @@ pub struct PackageCommandReq {
     pub args: Value,
     pub view: ViewContext,
     /// The person saw what a destructive call would do and agreed.
-    #[serde(default)]
-    pub confirmed: bool,
-}
-
-/// `POST /v1/packages/input`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct PackageInputReq {
-    pub view: ViewContext,
-    pub input: Input,
     #[serde(default)]
     pub confirmed: bool,
 }

@@ -10,7 +10,7 @@ use vett_api::{PackageDto, PackageNotice, PackageState};
 use vett_engine::Initiator;
 use vett_host::{Backend, Caller, Context, Error, Host, Options, ProjectRef, Timings, install};
 use vett_paths::Paths;
-use vett_sdk::protocol::{Input, Surface, ViewContext};
+use vett_sdk::protocol::{Surface, ViewContext};
 
 const FIXTURE: &str = env!("CARGO_BIN_EXE_vett-host-fixture");
 
@@ -218,12 +218,6 @@ async fn serves_tabs_views_commands_and_functions() {
         .await
         .unwrap();
     assert_eq!(out["ran"], true);
-    let input = Input::Key { key: "j".into() };
-    let out = host
-        .input(view("a:a-tab"), input, Context::person())
-        .await
-        .unwrap();
-    assert_eq!(out["input"]["key"], "j");
     let out = call(&host, "a.echo", json!(1)).await.unwrap();
     assert_eq!(out, json!({ "args": 1, "config": { "greeting": "hi" } }));
     assert_eq!(

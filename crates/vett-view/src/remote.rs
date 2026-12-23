@@ -17,9 +17,9 @@ use futures::StreamExt;
 use serde_json::{Map, Value as Json, json};
 use tokio::sync::{mpsc, oneshot};
 use vett_api::{
-    BindingDto, FocusGroupDto, Input, PackageActReq, PackageActionResultReq, PackageCommandReq,
-    PackageDto, PackageEffectDto, PackageInputReq, PackageNotice, PackageOutcomeDto, PackageState,
-    PackagesDto, ProjectDto, PutFocusGroupReq, Size, ViewContext, routes,
+    BindingDto, FocusGroupDto, PackageActReq, PackageActionResultReq, PackageCommandReq,
+    PackageDto, PackageEffectDto, PackageNotice, PackageOutcomeDto, PackageState, PackagesDto,
+    ProjectDto, PutFocusGroupReq, Size, ViewContext, routes,
 };
 use vett_client::Client;
 use vett_engine::{ErrKind, PrimError};
@@ -541,7 +541,6 @@ impl RemoteView {
         let outcome = match &request {
             Request::Act(r) => client.package_act(r).await,
             Request::Command(r) => client.package_command(r).await,
-            Request::Input(r) => client.package_input(r).await,
             Request::Result(r) => client.package_action_result(r).await,
         };
         match outcome.map_err(|e| client_error(&e))? {
@@ -594,7 +593,6 @@ impl RemoteView {
 enum Request {
     Act(PackageActReq),
     Command(PackageCommandReq),
-    Input(PackageInputReq),
     Result(PackageActionResultReq),
 }
 
@@ -612,7 +610,6 @@ impl Request {
         match self {
             Request::Act(r) => &r.view,
             Request::Command(r) => &r.view,
-            Request::Input(r) => &r.view,
             Request::Result(r) => &r.view,
         }
     }
@@ -621,7 +618,6 @@ impl Request {
         match self {
             Request::Act(r) => r.action.clone(),
             Request::Command(r) => r.command.clone(),
-            Request::Input(_) => "input".into(),
             Request::Result(r) => format!(
                 "result of {}",
                 r.result["action"].as_str().unwrap_or("an action")
@@ -633,7 +629,6 @@ impl Request {
         match &mut self {
             Request::Act(r) => r.confirmed = true,
             Request::Command(r) => r.confirmed = true,
-            Request::Input(r) => r.confirmed = true,
             Request::Result(r) => r.confirmed = true,
         }
         self
@@ -827,15 +822,6 @@ impl View for RemoteView {
 
     fn command<'a>(&'a self, name: &'a str, args: Json, input: ViewInput<'a>) -> ViewFuture<'a> {
         self.send_command(name.to_owned(), args, &input, None)
-    }
-
-    fn input<'a>(&'a self, event: &'a Input, input: ViewInput<'a>) -> ViewFuture<'a> {
-        let request = Request::Input(PackageInputReq {
-            view: self.context(&input),
-            input: event.clone(),
-            confirmed: false,
-        });
-        Box::pin(self.cloned().effects(request, None))
     }
 
     fn on_result<'a>(&'a self, input: ViewInput<'a>, result: &'a Json) -> ViewFuture<'a> {

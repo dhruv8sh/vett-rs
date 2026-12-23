@@ -16,8 +16,8 @@ use tokio_stream::StreamExt;
 use tokio_stream::wrappers::BroadcastStream;
 use vett_api::{
     ErrorBody, ErrorCode, PackageActReq, PackageActionReq, PackageActionResultReq,
-    PackageCommandReq, PackageEffectDto, PackageInputReq, PackageNotice, PackageOutcomeDto,
-    PackageSourceReq, PackagesDto, UiDto, routes,
+    PackageCommandReq, PackageEffectDto, PackageNotice, PackageOutcomeDto, PackageSourceReq,
+    PackagesDto, UiDto, routes,
 };
 use vett_engine::ErrKind;
 use vett_host::files::{RootConfig, theme};
@@ -38,7 +38,6 @@ pub fn routes() -> axum::Router<AppState> {
         .route(routes::PACKAGES_RENDER, post(render))
         .route(routes::PACKAGES_FRAME, post(frame))
         .route(routes::PACKAGES_COMMAND, post(command))
-        .route(routes::PACKAGES_INPUT, post(input))
         .route(routes::PACKAGES_ACTION, post(action))
         .route(routes::PACKAGES_ACT, post(act))
         .route(routes::PACKAGES_ACTION_RESULT, post(action_result))
@@ -176,16 +175,6 @@ async fn command(
     let result = host
         .command(req.command, req.args, req.view, context.clone())
         .await;
-    outcome(&s, &context, req.confirmed, result)
-}
-
-async fn input(
-    State(s): State<AppState>,
-    ApiJson(req): ApiJson<PackageInputReq>,
-) -> Result<Json<PackageOutcomeDto>, ApiError> {
-    let host = host(&s)?;
-    let context = Context::person().with_confirmed(req.confirmed);
-    let result = host.input(req.view, req.input, context.clone()).await;
     outcome(&s, &context, req.confirmed, result)
 }
 

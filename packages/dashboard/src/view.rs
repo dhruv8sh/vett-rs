@@ -4,11 +4,15 @@
 use serde_json::{Value, json};
 use vett_sdk::protocol::{Command, Error, Surface, ViewContext};
 use vett_ui::{
-    self as ui, Model, TabPage, TableOpts, ViewState, block, button, card, col, command, fill, len,
-    list, nothing, on_row, pair, s,
+    self as ui, Model, TabPage, TableOpts, ViewState, block, button, col, command, fill, len, list,
+    nothing, on_row, pair, s,
 };
 
 use crate::TAB;
+
+/// The components: the numbers about all projects, and the cost of the last days.
+pub(crate) const CARDS: &str = "cards";
+pub(crate) const COST: &str = "cost";
 
 const PAGES: i64 = 3;
 const BAR_WIDTH: usize = 20;
@@ -177,7 +181,15 @@ fn each(v: &Value) -> &[Value] {
 
 // ── cards ───────────────────────────────────────────────────────────────────
 
-fn cards(model: Model<'_>) -> Vec<Value> {
+/// One number about all projects.
+pub(crate) struct Card {
+    pub title: &'static str,
+    pub value: String,
+    pub subtitle: String,
+    pub tone: Option<&'static str>,
+}
+
+pub(crate) fn cards(model: Model<'_>) -> Vec<Card> {
     let x = model.extras();
     let (t, c, gh) = (&x["totals"], &x["cost"], &x["github"]);
     let n = |k: &str| count(&t[k]);
@@ -202,53 +214,63 @@ fn cards(model: Model<'_>) -> Vec<Value> {
         _ => None,
     };
     vec![
-        card(
-            "Projects",
-            json!({
-                "value": projects.to_string(),
-                "subtitle": if focus.is_empty() { "all shown".to_owned() } else { format!("focus: {}", focus.join(", ")) },
-            }),
-        ),
-        card(
-            "Tasks",
-            json!({
-                "value": n("tasks").to_string(),
-                "subtitle": format!("{} doing · {} review · {} blocked", n("in_progress"), n("in_review"), n("blocked")),
-                "tone": (n("blocked") > 0).then_some("warning"),
-            }),
-        ),
-        card(
-            "Builds",
-            json!({
-                "value": n("builds").to_string(),
-                "subtitle": if n("builds") > 0 { format!("{} in the queue", each(&x["builds"]).len()) } else { "queue empty".to_owned() },
-                "tone": (n("builds") > 0).then_some("info"),
-            }),
-        ),
-        card(
-            "Reviews",
-            json!({
-                "value": n("reviews_running").to_string(),
-                "subtitle": format!("{} queued · {} drafts", n("reviews_queued"), n("drafts")),
-                "tone": (n("drafts") > 0).then_some("info"),
-            }),
-        ),
-        card(
-            "Cost today",
-            json!({
-                "value": cost_of("today", "cost_today"),
-                "subtitle": subtitle,
-                "tone": cost_tone,
-            }),
-        ),
-        card(
-            "GitHub",
-            json!({
-                "value": if gh.is_object() { count(&gh["remaining"]).to_string() } else { "?".to_owned() },
-                "subtitle": if gh.is_object() { format!("of {} requests left", count(&gh["limit"])) } else { "budget unknown".to_owned() },
-                "tone": (gh["low"] == true).then_some("danger"),
-            }),
-        ),
+        Card {
+            title: "Projects",
+            value: projects.to_string(),
+            subtitle: if focus.is_empty() {
+                "all shown".to_owned()
+            } else {
+                format!("focus: {}", focus.join(", "))
+            },
+            tone: None,
+        },
+        Card {
+            title: "Tasks",
+            value: n("tasks").to_string(),
+            subtitle: format!(
+                "{} doing · {} review · {} blocked",
+                n("in_progress"),
+                n("in_review"),
+                n("blocked")
+            ),
+            tone: (n("blocked") > 0).then_some("warning"),
+        },
+        Card {
+            title: "Builds",
+            value: n("builds").to_string(),
+            subtitle: if n("builds") > 0 {
+                format!("{} in the queue", each(&x["builds"]).len())
+            } else {
+                "queue empty".to_owned()
+            },
+            tone: (n("builds") > 0).then_some("info"),
+        },
+        Card {
+            title: "Reviews",
+            value: n("reviews_running").to_string(),
+            subtitle: format!("{} queued · {} drafts", n("reviews_queued"), n("drafts")),
+            tone: (n("drafts") > 0).then_some("info"),
+        },
+        Card {
+            title: "Cost today",
+            value: cost_of("today", "cost_today"),
+            subtitle,
+            tone: cost_tone,
+        },
+        Card {
+            title: "GitHub",
+            value: if gh.is_object() {
+                count(&gh["remaining"]).to_string()
+            } else {
+                "?".to_owned()
+            },
+            subtitle: if gh.is_object() {
+                format!("of {} requests left", count(&gh["limit"]))
+            } else {
+                "budget unknown".to_owned()
+            },
+            tone: (gh["low"] == true).then_some("danger"),
+        },
     ]
 }
 
@@ -311,20 +333,36 @@ fn queue(model: Model<'_>) -> Value {
     list(items, None)
 }
 
-/// One day's bar. The terminal's is text: its `progress` widget paints a background.
-fn bar(surface: Surface, value: f64, label: &str) -> Value {
-    if surface == Surface::Gui {
-        return json!({ "type": "progress", "value": value, "label": label });
-    }
+/// What agents cost on one day.
+pub(crate) struct Day {
+    /// `MM-DD`.
+    pub date: String,
+    pub cost: f64,
+    pub amount: String,
+}
+
+pub(crate) fn days(model: Model<'_>) -> Vec<Day> {
+    let daily = each(&model.extras()["cost"]["daily"]).iter();
+    let day = |d: &Value| Day {
+        date: s(&d["day"]).get(5..).unwrap_or("").to_owned(),
+        cost: d["cost"].as_f64().unwrap_or(0.0),
+        amount: money(&d["cost"]),
+    };
+    daily.map(day).collect()
+}
+
+/// A line of the terminal's bars; the desktop draws a chart.
+fn bar(day: &Day, top: f64) -> Value {
+    let share = if top > 0.0 { day.cost / top } else { 0.0 };
     #[allow(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
         clippy::cast_precision_loss,
         reason = "within 0..=BAR_WIDTH"
     )]
-    let done = (value.clamp(0.0, 1.0) * BAR_WIDTH as f64).round() as usize;
+    let done = (share.clamp(0.0, 1.0) * BAR_WIDTH as f64).round() as usize;
     ui::spans(vec![
-        ui::span(format!("{label}  "), None),
+        ui::span(format!("{}  {}  ", day.date, day.amount), None),
         ui::span("█".repeat(done), Some("success")),
         json!({ "text": "░".repeat(BAR_WIDTH - done), "dim": true }),
     ])
@@ -332,12 +370,10 @@ fn bar(surface: Surface, value: f64, label: &str) -> Value {
 
 fn cost(model: Model<'_>, surface: Surface) -> Value {
     let c = &model.extras()["cost"];
-    let daily = each(&c["daily"]);
+    let daily = days(model);
     if daily.is_empty() {
         return nothing("no agent cost recorded yet");
     }
-    let spend = |d: &Value| d["cost"].as_f64().unwrap_or(0.0);
-    let top = daily.iter().map(spend).fold(0.0, f64::max);
     let cap = if c["cap"].is_null() {
         "none".to_owned()
     } else {
@@ -348,12 +384,13 @@ fn cost(model: Model<'_>, surface: Surface) -> Value {
         pair("this week", money(&c["week"]), None),
         pair("cap", cap, None),
     ])];
-    lines.extend(daily.iter().map(|d| {
-        let day = s(&d["day"]);
-        let label = format!("{}  {}", day.get(5..).unwrap_or(""), money(&d["cost"]));
-        let value = if top > 0.0 { spend(d) / top } else { 0.0 };
-        bar(surface, value, &label)
-    }));
+    if surface == Surface::Gui {
+        let height = json!({ "height": crate::gui::COST });
+        lines.push(ui::merge(ui::component(COST, &[]), height));
+    } else {
+        let top = daily.iter().map(|d| d.cost).fold(0.0, f64::max);
+        lines.extend(daily.iter().map(|d| bar(d, top)));
+    }
     col(lines, Vec::new())
 }
 
@@ -521,9 +558,15 @@ fn body(view: &ViewContext, state: &ViewState) -> Value {
         main,
         block(None, side(model, state, view.surface), None),
     );
-    // Two rows of 4-line cards and the gap between them.
-    let (columns, height) = if gui { (6, 5) } else { (3, 9) };
-    let body = ui::dashboard(cards(model), split, columns, Some(height), None);
+    let height = if gui {
+        crate::gui::CARDS
+    } else {
+        crate::tui::CARDS
+    };
+    let body = col(
+        vec![ui::component(CARDS, &[]), split],
+        vec![len(height), fill(1)],
+    );
     let highlighted = model.focused();
     let popup = |body, top, title: &str| ui::overlay(body, top, None, None, Some(title));
     match (state.mode(), highlighted) {

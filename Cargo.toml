@@ -182,31 +182,44 @@ unsafe_code = "forbid"
 opt-level = 3
 
 # The first drawing of a page lays out all of its text. Unoptimised that takes up to 0.6 s,
-# and seconds on a busy machine, while the window answers nothing.
+# and seconds on a busy machine, while the window answers nothing. Their debug information
+# would make each package that draws with egui 140 MB larger, and tests copy them all.
 [profile.dev.package.egui]
 opt-level = 2
+debug = false
 [profile.dev.package.epaint]
 opt-level = 2
+debug = false
 [profile.dev.package.emath]
 opt-level = 2
+debug = false
 [profile.dev.package.ecolor]
 opt-level = 2
+debug = false
 [profile.dev.package.egui_extras]
 opt-level = 2
+debug = false
 [profile.dev.package.harfrust]
 opt-level = 2
+debug = false
 [profile.dev.package.skrifa]
 opt-level = 2
+debug = false
 [profile.dev.package.read-fonts]
 opt-level = 2
+debug = false
 [profile.dev.package.font-types]
 opt-level = 2
+debug = false
 [profile.dev.package.kurbo]
 opt-level = 2
+debug = false
 [profile.dev.package.vello_common]
 opt-level = 2
+debug = false
 [profile.dev.package.vello_cpu]
 opt-level = 2
+debug = false
 
 # The profile that 'dist' will build with
 [profile.dist]
