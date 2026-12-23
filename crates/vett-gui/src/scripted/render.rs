@@ -965,6 +965,45 @@ fn collapsing(
     });
 }
 
+/// The switcher between the pages of the tab, with the keys that turn them; nothing for a
+/// single page.
+pub fn page_switcher(ui: &mut Ui, frame: &Frame, out: &mut Vec<Command>) {
+    let pages = &frame.pages;
+    if pages.pages.is_empty() {
+        return;
+    }
+    let items: Vec<_> = pages
+        .pages
+        .iter()
+        .map(|(_, name)| (name.clone(), None, None))
+        .collect();
+    ui.add_space(c::space::SM);
+    let row = ui.available_rect_before_wrap();
+    // One underline per tab: it does not glide across from another tab's pages.
+    let id = egui::Id::unique(("page-switcher", &frame.slot));
+    let picked = c::segmented(ui, id, &items, Some(pages.shown));
+    if let Some((page, _)) = picked.and_then(|i| pages.pages.get(i)) {
+        out.push(Command::SelectTab(page.clone()));
+    }
+    if let Some(keys) = &pages.keys {
+        let below = ui.cursor().top();
+        let at = egui::Rect::from_min_max(row.left_top(), egui::pos2(row.right(), below));
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(at)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            |ui| {
+                ui.label(
+                    RichText::new("switch page")
+                        .size(12.0)
+                        .color(theme::text3()),
+                );
+                ui.add(Kbd(keys, false));
+            },
+        );
+    }
+}
+
 /// A toolbar button: small, with the icon and variant its label suggests.
 fn action_button(label: &str, v: Option<super::widget::ButtonVariant>) -> Button<'_> {
     Button::new(label)
@@ -1153,6 +1192,9 @@ fn table(
         c::empty_state(ui, Icon::Folder, text, None, data.loading);
         return;
     }
+    if let Some(rows) = wheel(ui) {
+        cx.out.push(Command::Wheel(rows));
+    }
     let cols = table_columns(data, keys);
     let show_tags = look.tags && data.rows.iter().any(|r| r.tag.is_some());
     let mods = ui.input(|i| i.modifiers);
@@ -1184,7 +1226,9 @@ fn table(
         .resizable(true)
         .sense(Sense::click())
         .cell_layout(look.layout())
-        .auto_shrink([false, false]);
+        .auto_shrink([false, false])
+        // The cursor leads; a view that glides after it feels late.
+        .animate_scrolling(false);
     if show_tags {
         builder = builder.column(TableColumn::initial(TAG_WIDTH).at_least(60.0).clip(true));
     }
@@ -1225,7 +1269,7 @@ fn table(
             }
         })
         .body(|body| {
-            body.rows(34.0, data.rows.len(), |mut row| {
+            body.rows(ROW_HEIGHT, data.rows.len(), |mut row| {
                 let i = row.index();
                 let r = &data.rows[i];
                 let on = data.cursor == Some(i) || data.selected.contains(&r.id);
@@ -1283,6 +1327,43 @@ fn table(
     }
 }
 
+/// The rows the wheel turned over the table about to be drawn in `ui`. As in the terminal it
+/// moves the cursor, which the view follows, so the table must not scroll by itself too.
+fn wheel(ui: &Ui) -> Option<isize> {
+    if !ui.rect_contains_pointer(ui.available_rect_before_wrap()) {
+        return None;
+    }
+    let turned: f32 = ui.input_mut(|i| {
+        i.smooth_scroll_delta.y = 0.0;
+        let rows = |e: &egui::Event| match e {
+            // With a modifier it zooms or scrolls sideways.
+            egui::Event::MouseWheel {
+                unit,
+                delta,
+                modifiers,
+                ..
+            } if modifiers.is_none() => Some(match unit {
+                egui::MouseWheelUnit::Line => -delta.y,
+                egui::MouseWheelUnit::Point => -delta.y / ROW_HEIGHT,
+                egui::MouseWheelUnit::Page => -delta.y * WHEEL_PAGE,
+            }),
+            _ => None,
+        };
+        i.events.iter().filter_map(rows).sum()
+    });
+    // A trackpad sends less than a row at a time.
+    let id = egui::Id::unique("table-wheel");
+    let sum = turned + ui.data(|d| d.get_temp(id)).unwrap_or(0.0);
+    let whole = sum.trunc();
+    ui.data_mut(|d| d.insert_temp(id, sum - whole));
+    #[allow(clippy::cast_possible_truncation, reason = "a few rows")]
+    let rows = whole as isize;
+    (rows != 0).then_some(rows)
+}
+
+const ROW_HEIGHT: f32 = 34.0;
+/// Rows a wheel that counts in pages moves by.
+const WHEEL_PAGE: f32 = 10.0;
 /// Points per character of a column's declared width, and the tag column's width.
 const CHAR_WIDTH: f32 = 7.5;
 const TAG_WIDTH: f32 = 110.0;
@@ -2025,5 +2106,41 @@ mod tests {
         let l = lengths(Some(&[Size::Pct(25.0)]), 2, 400.0, 0.0);
         assert_eq!(l, vec![100.0, 300.0]);
         assert_eq!(lengths(None, 0, 100.0, 0.0), Vec::<f32>::new());
+    }
+
+    fn wheel_at(pos: egui::Pos2, unit: egui::MouseWheelUnit, y: f32) -> egui::RawInput {
+        egui::RawInput {
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::MouseWheel {
+                    unit,
+                    delta: egui::vec2(0.0, y),
+                    phase: egui::TouchPhase::Move,
+                    source: egui::MouseWheelSource::Unknown,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_wheel_over_a_table_moves_the_highlight() {
+        use egui::MouseWheelUnit::{Line, Point};
+        let f = table_frame();
+        let on = find(&f, "Name") + egui::vec2(0.0, 40.0);
+        for (unit, y, rows) in [
+            (Line, -1.0, Some(1)),
+            (Line, 2.0, Some(-2)),
+            (Point, -70.0, Some(2)),
+            // Not a whole row yet.
+            (Point, -5.0, None),
+        ] {
+            let (_, out, _) = draw(&f, wheel_at(on, unit, y));
+            let wanted: Vec<_> = rows.map(Command::Wheel).into_iter().collect();
+            assert_eq!(out, wanted, "{unit:?} {y}");
+        }
+        let (_, out, _) = draw(&f, wheel_at(egui::pos2(-50.0, -50.0), Line, -1.0));
+        assert_eq!(out, [], "elsewhere");
     }
 }

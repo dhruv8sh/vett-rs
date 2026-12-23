@@ -187,10 +187,10 @@ async fn serves_tabs_views_commands_and_functions() {
     })
     .await;
     let p = status(&host, "a");
-    assert!(p.tabs.contains_key("a-tab"), "{p:?}");
+    assert!(p.tabs.contains_key("a:a-tab"), "{p:?}");
     assert_eq!(p.commands[0].keys, ["x"]);
-    assert_eq!(p.bindings["a-tab"][0].key, "x");
-    assert_eq!(p.bindings["a-tab"][0].action, "a:page:go");
+    assert_eq!(p.bindings["a:a-tab"][0].key, "x");
+    assert_eq!(p.bindings["a:a-tab"][0].action, "action:a:a-tab:go");
     let keys = h.paths.config_dir.join("keymaps.ron");
     vett_host::files::scaffold(&h.paths).unwrap();
     host.reload().await;
@@ -200,25 +200,25 @@ async fn serves_tabs_views_commands_and_functions() {
     .await;
     fs::write(&keys, "{\"a:page\": {\"z\": \"a:page:go\"}}").unwrap();
     let bindings = status(&host, "a").bindings;
-    let go: Vec<_> = bindings["a-tab"]
+    let go: Vec<_> = bindings["a:a-tab"]
         .iter()
         .filter(|b| b.action == "a:page:go")
         .map(|b| b.key.as_str())
         .collect();
     assert_eq!(go, ["z"]);
 
-    let rows = host.source("a-tab", Context::hook()).await.unwrap();
+    let rows = host.source("a:a-tab", Context::hook()).await.unwrap();
     assert_eq!(rows[0]["from"], "a");
-    let tree = host.render(view("a-tab"), Context::hook()).await.unwrap();
+    let tree = host.render(view("a:a-tab"), Context::hook()).await.unwrap();
     assert_eq!(tree["value"], "a-tab");
     let out = host
-        .command("go".into(), Value::Null, view("a-tab"), Context::person())
+        .command("go".into(), Value::Null, view("a:a-tab"), Context::person())
         .await
         .unwrap();
     assert_eq!(out["ran"], true);
     let input = Input::Key { key: "j".into() };
     let out = host
-        .input(view("a-tab"), input, Context::person())
+        .input(view("a:a-tab"), input, Context::person())
         .await
         .unwrap();
     assert_eq!(out["input"]["key"], "j");
@@ -251,7 +251,7 @@ async fn requests_carry_their_context_to_primitives_and_calls() {
     let rows = vec![json!({ "n": 1 })];
     let context = Context::person().with_dry_run(true);
     let out = host
-        .action("a-tab".into(), "x.y".into(), rows, Value::Null, context)
+        .action("a:a-tab".into(), "x.y".into(), rows, Value::Null, context)
         .await
         .unwrap();
     assert_eq!(out["args"]["dry_run"], true);
@@ -285,25 +285,27 @@ async fn requests_carry_their_context_to_primitives_and_calls() {
         call(&host, "b.call", args).await.unwrap_err().code,
         "denied"
     );
-    let tab = json!({ "tab": "a-tab" });
+    let tab = json!({ "tab": "page:a:a-tab" });
     assert_eq!(
         call(&host, "b.open", tab.clone()).await.unwrap_err().code,
         "denied"
     );
     call(&host, "a.open", tab).await.unwrap();
     assert!(h.notices().contains(&PackageNotice::Open {
-        tab: "a-tab".into(),
+        tab: "a:a-tab".into(),
         command: Some("go".into()),
         args: Value::Null,
         package: "a".into(),
     }));
     // Only the owner may invalidate a tab.
-    call(&host, "a.invalidate", json!("a-tab")).await.unwrap();
+    call(&host, "a.invalidate", json!("page:a:a-tab"))
+        .await
+        .unwrap();
     assert!(h.notices().contains(&PackageNotice::Invalidate {
-        tab: "a-tab".into()
+        tab: "a:a-tab".into()
     }));
     assert_eq!(
-        call(&host, "b.invalidate", json!("a-tab"))
+        call(&host, "b.invalidate", json!("page:a:a-tab"))
             .await
             .unwrap_err()
             .code,
@@ -565,4 +567,69 @@ fn programs_and_method_plugins_are_part_of_the_approval() {
     .unwrap();
     let state = install::list(&h.paths).unwrap().packages[0].state;
     assert_eq!(state, PackageState::Broken);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn vett_ron_places_the_pages() {
+    let h = H::new();
+    vett_host::files::scaffold(&h.paths).unwrap();
+    for name in ["a", "b", "c"] {
+        h.package(name, &[]);
+    }
+    let root = h.paths.config_dir.join("vett.ron");
+    let text = fs::read_to_string(&root).unwrap();
+    let tabs = "tabs: [(title: \"Both\", key: \"w\", \
+                pages: [\"page:b:b-tab\", \"page:a:a-tab\", \"page:a:gone\"])],\n";
+    let end = text.rfind(')').unwrap();
+    fs::write(&root, format!("{}{tabs})\n", &text[..end])).unwrap();
+
+    let host = h.start(timings()).await;
+    let page =
+        |package: &str| status(&host, package).tabs[&format!("{package}:{package}-tab")].clone();
+    let (first, second, own) = (page("b"), page("a"), page("c"));
+    assert_eq!(first["tab_title"], "Both");
+    assert_eq!(first["shortcut"], "w");
+    assert_eq!(first["parent"], Value::Null);
+    assert_eq!(second["parent"], "b:b-tab");
+    assert_eq!(own["parent"], Value::Null, "not mentioned, so its own tab");
+    let at = |page: &Value| page["position"].as_i64().unwrap();
+    assert!(at(&first) < at(&second) && at(&second) < at(&own));
+    let diagnostics = host.status().diagnostics;
+    assert!(
+        diagnostics.iter().any(|d| d.contains("`page:a:gone`")),
+        "{diagnostics:?}"
+    );
+
+    // Taking the list away is noticed like any other change of the file.
+    fs::write(&root, text).unwrap();
+    host.reload().await;
+    assert_eq!(page("a")["parent"], Value::Null);
+}
+
+/// As when `vett` was rebuilt and the package beside it was not.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_package_that_names_its_pages_differently_still_shows() {
+    let h = H::new();
+    vett_host::files::scaffold(&h.paths).unwrap();
+    let dir = h.add("a", &[], &[]);
+    let manifest = fs::read_to_string(dir.join("package.ron")).unwrap();
+    let end = manifest.rfind(')').unwrap();
+    let pages = "pages: [(id: \"renamed\", title: \"Renamed\")]";
+    fs::write(
+        dir.join("package.ron"),
+        format!("{}, {pages})", &manifest[..end]),
+    )
+    .unwrap();
+    h.approve("a");
+    let host = h.start(timings()).await;
+    let p = status(&host, "a");
+    assert!(p.tabs.contains_key("a:a-tab"), "{p:?}");
+    let diagnostics = host.status().diagnostics;
+    assert!(
+        diagnostics
+            .iter()
+            .any(|d| d.contains("`a`") && d.contains("rebuild")),
+        "{diagnostics:?}"
+    );
+    host.source("a:a-tab", Context::hook()).await.unwrap();
 }

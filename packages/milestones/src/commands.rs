@@ -177,7 +177,7 @@ fn milestone(view: &ViewContext, name: &str) -> Option<Value> {
         "items" => row(&|r| {
             let title = s(&r["title"]);
             vett_ui::merge(
-                open_tab(ITEMS),
+                open_tab("page:milestones:items"),
                 notify(format!("items of {title}: filter with milestone:{title}")),
             )
         }),
@@ -247,7 +247,7 @@ fn item(view: &ViewContext, name: &str) -> Option<Value> {
         "labels" => row(&|_| open(view, "labels", json!({}))),
         "parent" => issue("parent", &|r| json!({ "parent": s(&r["parent"]) })),
         "blocker" => issue("blocker", &|_| json!({ "blocked": true })),
-        "back" => open_tab(MILESTONES),
+        "back" => open_tab("page:milestones:milestones"),
         _ => return None,
     })
 }

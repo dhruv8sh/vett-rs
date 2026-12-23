@@ -36,6 +36,8 @@ mod tests {
             shortcut: shortcut.map(str::to_owned),
             position: 0,
             parent: None,
+            tab_title: None,
+            page_title: None,
             schema: Schema::default(),
             initial_query: String::new(),
         }

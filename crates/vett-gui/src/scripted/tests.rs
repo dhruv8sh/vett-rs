@@ -93,6 +93,8 @@ fn tab(id: &str, position: i32) -> TabInfo {
         shortcut: None,
         position,
         parent: None,
+        tab_title: None,
+        page_title: None,
         schema: Schema::new(vec![
             Field::new("name", FieldKind::Text).text(),
             Field::new("project", FieldKind::Text),
@@ -167,9 +169,14 @@ async fn connecting_subscribes_the_first_gui_tab() {
     let mut s = shell().await;
     assert_eq!(
         s.take_outbox(),
-        [ClientMsg::Subscribe {
-            tab: "items".into()
-        }]
+        [
+            ClientMsg::Subscribe {
+                tab: "items".into()
+            },
+            ClientMsg::Subscribe {
+                tab: "other".into()
+            }
+        ]
     );
     let f = s.frame().await;
     let titles: Vec<&str> = f.tabs.iter().map(|t| t.1.as_str()).collect();
@@ -184,21 +191,17 @@ async fn switching_tabs_moves_the_subscription() {
     s.command(Command::SelectTab("other".into())).await;
     assert_eq!(
         s.take_outbox(),
-        [
-            ClientMsg::Unsubscribe {
-                tab: "items".into()
-            },
-            ClientMsg::Subscribe {
-                tab: "other".into()
-            }
-        ]
+        [ClientMsg::Unsubscribe {
+            tab: "items".into()
+        }],
+        "`other` is loading since the start"
     );
     // Selecting the active tab or an unknown one sends nothing.
     s.command(Command::SelectTab("other".into())).await;
     s.command(Command::SelectTab("tui-only".into())).await;
     assert_eq!(s.take_outbox(), []);
-    // Keys switch too: `[` goes back.
-    s.command(Command::Key("[".into())).await;
+    // Keys switch too.
+    s.command(Command::Key("shift+tab".into())).await;
     assert_eq!(s.active(), Some(&TabId::from("items")));
     s.command(Command::Key("2".into())).await;
     assert_eq!(
@@ -378,9 +381,14 @@ async fn reload_reopens_views_and_resyncs() {
     .await;
     assert_eq!(
         s.take_outbox(),
-        [ClientMsg::Resync {
-            tab: "items".into()
-        }]
+        [
+            ClientMsg::Subscribe {
+                tab: "items".into()
+            },
+            ClientMsg::Subscribe {
+                tab: "other".into()
+            }
+        ]
     );
     s.server(ServerMsg::Snapshot(snap("items", 1, &[("b", "web")])))
         .await;
@@ -592,9 +600,14 @@ async fn disconnects_toast_and_keep_views() {
         .await;
     assert_eq!(
         s.take_outbox(),
-        [ClientMsg::Subscribe {
-            tab: "items".into()
-        }]
+        [
+            ClientMsg::Subscribe {
+                tab: "items".into()
+            },
+            ClientMsg::Subscribe {
+                tab: "other".into()
+            }
+        ]
     );
     assert_eq!(s.view("items").unwrap().query(), "name:a");
 }
@@ -1583,4 +1596,199 @@ async fn quit_help_and_focus_keys() {
 
     s.command(Command::Key("q".into())).await;
     assert!(s.take_effects().contains(&UiEffect::Quit));
+}
+
+// ---- pages of a tab ----
+
+/// A tab "Work" holding ITEMS and "Rest", then NEW on its own; `items` binds `keys`.
+async fn paged(keys: &[(&str, &str)]) -> Shell {
+    let view = || Fake::new(|_| Ok(json!({ "type": "text", "text": "body" })));
+    let items = view().keys(keys, |_, _| Ok(json!({ "notify": "own" })));
+    let views = [("items", items), ("other", view()), ("new", view())];
+    let mut s = shell_over(&views, FakeLauncher::new());
+    let tabs = vec![
+        TabInfo {
+            tab_title: Some("Work".into()),
+            ..tab("items", 0)
+        },
+        TabInfo {
+            parent: Some("items".into()),
+            page_title: Some("Rest".into()),
+            ..tab("other", 1)
+        },
+        tab("new", 100),
+    ];
+    s.connected(Catalogue { tabs, rev: 1 }, Vec::new()).await;
+    s
+}
+
+#[tokio::test]
+async fn keys_and_digits_turn_the_pages_as_in_the_terminal() {
+    let mut s = paged(&[]).await;
+    for (key, on) in [
+        ("]", "other"),
+        ("]", "items"),
+        ("{", "other"),
+        ("1", "items"),
+        ("2", "other"),
+        ("tab", "new"),
+        ("]", "new"),
+        ("1", "new"),
+    ] {
+        s.command(Command::Key(key.into())).await;
+        assert_eq!(s.active(), Some(&TabId::from(on)), "{key}");
+    }
+}
+
+#[tokio::test]
+async fn a_page_keeps_its_own_brackets() {
+    let mut s = paged(&[("]", "next panel")]).await;
+    assert_eq!(s.frame().await.pages.keys.as_deref(), Some("{ }"));
+    s.command(Command::Key("]".into())).await;
+    assert_eq!(s.active(), Some(&TabId::from("items")));
+    s.command(Command::Key("}".into())).await;
+    assert_eq!(s.active(), Some(&TabId::from("other")));
+}
+
+#[tokio::test]
+async fn the_switcher_is_drawn_for_several_pages_only() {
+    let mut s = paged(&[]).await;
+    let f = s.frame().await;
+    assert_eq!(f.tabs[0].1, "Work");
+    let (texts, _) = draw_switcher(&f, None);
+    let at = |t: &str| texts.iter().find(|(s, _)| s == t).map(|(_, r)| *r);
+    assert!(at("ITEMS").is_some() && at("[ ]").is_some(), "{texts:?}");
+    let rest = at("Rest").unwrap();
+    let (_, sent) = draw_switcher(&f, Some(rest.center()));
+    assert_eq!(sent, [Command::SelectTab("other".into())]);
+
+    s.command(Command::SelectTab("new".into())).await;
+    assert_eq!(draw_switcher(&s.frame().await, None).0, []);
+}
+
+/// Draws the page switcher, clicking at `click`: its texts and the commands it sent.
+fn draw_switcher(
+    f: &super::shell::Frame,
+    click: Option<eframe::egui::Pos2>,
+) -> (Vec<(String, eframe::egui::Rect)>, Vec<Command>) {
+    use eframe::egui::{self, Event, PointerButton};
+    let ctx = egui::Context::default();
+    let press = |pos, pressed| Event::PointerButton {
+        pos,
+        button: PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::default(),
+    };
+    let mut passes = vec![Vec::new(), Vec::new()];
+    if let Some(p) = click {
+        passes.extend([
+            vec![Event::PointerMoved(p)],
+            vec![press(p, true)],
+            vec![press(p, false)],
+        ]);
+    }
+    let (mut texts, mut sent) = (Vec::new(), Vec::new());
+    for events in passes {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 200.0),
+            )),
+            events,
+            ..egui::RawInput::default()
+        };
+        let mut o = ctx.run_ui(input, |ui| {
+            egui::CentralPanel::default()
+                .show(ui, |ui| super::render::page_switcher(ui, f, &mut sent));
+        });
+        o.textures_delta.clear();
+        texts = o
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                egui::Shape::Text(t) => Some((
+                    t.galley.text().to_owned(),
+                    t.galley.rect.translate(t.pos.to_vec2()),
+                )),
+                _ => None,
+            })
+            .collect();
+    }
+    (texts, sent)
+}
+
+#[tokio::test]
+async fn going_to_a_page_no_tab_shows_says_so() {
+    let go = Fake::new(|_| Ok(json!({ "type": "text", "text": "body" })))
+        .keys(&[("V", "runs")], |_, _| {
+            Ok(json!({ "open_tab": "page:reviews:runs" }))
+        });
+    let mut s = shell_over(&[("items", go)], FakeLauncher::new());
+    s.connected(catalogue(1, &[("items", 0)]), Vec::new()).await;
+    s.command(Command::Key("V".into())).await;
+    let f = s.frame().await;
+    assert!(
+        f.toasts
+            .iter()
+            .any(|t| t.text.contains("`page:reviews:runs` is not shown")),
+        "{:?}",
+        f.toasts
+    );
+}
+
+#[tokio::test]
+async fn every_page_loads_at_the_start_and_shows_its_rows_at_once() {
+    let mut s = shell().await;
+    s.take_outbox();
+    s.server(ServerMsg::Snapshot(snap("other", 1, &[("early", "vett")])))
+        .await;
+    assert_eq!(
+        s.take_outbox(),
+        [ClientMsg::Unsubscribe {
+            tab: "other".into()
+        }],
+        "let go once loaded"
+    );
+    s.command(Command::SelectTab("other".into())).await;
+    assert_eq!(s.frame().await.table.rows.len(), 1);
+}
+
+#[tokio::test]
+async fn every_page_keeps_its_query_over_a_reload() {
+    let mut s = shell().await;
+    s.command(Command::SetQuery("name:a".into())).await;
+    s.command(Command::SelectTab("other".into())).await;
+    s.server(ServerMsg::Catalogue(catalogue(
+        2,
+        &[("items", 0), ("other", 1)],
+    )))
+    .await;
+    assert_eq!(s.view("items").unwrap().query(), "name:a");
+}
+
+#[tokio::test]
+async fn the_wheel_moves_the_cursor_and_stops_at_the_ends() {
+    let mut s = shell().await;
+    for (rows, at) in [(1, 1), (5, 2), (-1, 1), (-9, 0)] {
+        s.command(Command::Wheel(rows)).await;
+        assert_eq!(s.frame().await.table.cursor, Some(at), "{rows}");
+    }
+}
+
+#[tokio::test]
+async fn a_page_is_drawn_once_loaded_before_anyone_goes_there() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    static DRAWN: AtomicUsize = AtomicUsize::new(0);
+    let other = Fake::new(|_| {
+        DRAWN.fetch_add(1, Relaxed);
+        Ok(json!({ "type": "text", "text": "other" }))
+    });
+    let mut s = shell_over(
+        &[("items", items_view()), ("other", other)],
+        FakeLauncher::new(),
+    );
+    s.connected(catalogue(1, &[("items", 0), ("other", 1)]), Vec::new())
+        .await;
+    s.server(ServerMsg::Snapshot(snap("other", 1, &[]))).await;
+    assert_eq!(DRAWN.load(Relaxed), 1);
 }

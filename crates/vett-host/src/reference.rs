@@ -25,6 +25,11 @@ pub enum At<'a> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Target<'a> {
     Own(Own),
+    /// Go to this page.
+    Page {
+        package: &'a str,
+        page: &'a str,
+    },
     Action {
         package: &'a str,
         at: At<'a>,
@@ -66,6 +71,10 @@ const OWN: &[(&str, &str, Own)] = &[
     ("list", "query", Own::List("focus_query")),
     ("tab", "next", Own::Shell("next_tab")),
     ("tab", "prev", Own::Shell("prev_tab")),
+    ("switch", "next", Own::Shell("next_page")),
+    ("switch", "prev", Own::Shell("prev_page")),
+    ("switch_alt", "next", Own::Shell("next_page_alt")),
+    ("switch_alt", "prev", Own::Shell("prev_page_alt")),
     ("app", "projects", Own::Shell("focus_projects")),
     ("app", "diagnostics", Own::Shell("diagnostics")),
     ("app", "refresh", Own::Shell("refresh")),
@@ -96,6 +105,26 @@ fn own(words: &[&str]) -> Option<Own> {
         .map(|(_, _, own)| *own)
 }
 
+/// How `own` is written.
+pub fn name(own: Own) -> String {
+    OWN.iter()
+        .find(|(_, _, o)| *o == own)
+        .map(|(group, verb, _)| format!("shell:{group}:{verb}"))
+        .unwrap_or_default()
+}
+
+/// Whether `r` is spelt as before references said what they name.
+pub fn is_old(r: &str) -> bool {
+    r.starts_with("vett:")
+        || matches!(
+            target(r),
+            Ok(Target::Action {
+                at: At::Context(_),
+                ..
+            })
+        )
+}
+
 /// Reads what a key is bound to.
 pub fn target(r: &str) -> Result<Target<'_>, String> {
     let words = words(r).unwrap_or_default();
@@ -110,7 +139,7 @@ pub fn target(r: &str) -> Result<Target<'_>, String> {
             at: At::Page(page),
             name,
         }),
-        ["page", _, _] => Err(format!("`{r}` is a page, not an action")),
+        ["page", package, page] => Ok(Target::Page { package, page }),
         ["pane", _, _, _] => Err(format!("`{r}` is a pane, not an action")),
         [package, context, name] if !RESERVED.contains(&package) => Ok(Target::Action {
             package,
@@ -165,6 +194,17 @@ mod tests {
         assert_eq!(
             target("reviews:run:post"),
             action(At::Context("run"), "reviews", "post")
+        );
+    }
+
+    #[test]
+    fn a_page_is_somewhere_to_go() {
+        assert_eq!(
+            target("page:reviews:runs"),
+            Ok(Target::Page {
+                package: "reviews",
+                page: "runs"
+            })
         );
     }
 
@@ -229,7 +269,6 @@ mod tests {
             ("a:b:c:d", "is not `action:package:page:action`"),
             ("shell:list:fly", "no action `shell:list:fly`"),
             ("vett:list:fly", "no action `vett:list:fly`"),
-            ("page:reviews:runs", "is a page, not an action"),
             ("pane:prs:prs:detail", "is a pane, not an action"),
         ] {
             let e = target(r).unwrap_err();

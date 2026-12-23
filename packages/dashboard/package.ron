@@ -4,6 +4,10 @@
     binary: "vett-pkg-dashboard",
     permissions: ["store_read", "store_write", "forge_read"],
     exports: ["register_project", "remove_project"],
+    // What `tabs` in vett.ron places, as "page:dashboard:id".
+    pages: [
+        (id: "projects", title: "Projects"),
+    ],
     // What keys (keymaps.ron) and other packages may use, as "dashboard:context:name".
     actions: [
         (id: "row:details"),

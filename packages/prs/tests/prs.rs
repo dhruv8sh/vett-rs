@@ -355,7 +355,7 @@ fn v_goes_to_the_review_runs_of_the_pr() {
         let mut h = host();
         let mut s = Screen::open(&mut h, "prs", surface);
         s.focus(TWO);
-        let jump = json!({ "tab": "review_runs", "query": "repo:o/vett number:2" });
+        let jump = json!({ "tab": "page:reviews:runs", "query": "repo:o/vett number:2" });
         assert_eq!(s.press(&mut h, "V")["open_tab"], jump);
         let tree = s.render(&mut h).to_string();
         assert_eq!(tree.contains("Review runs"), surface == Surface::Gui);

@@ -13,12 +13,13 @@ use tokio::time::Instant;
 use vett_api::{PackageDto, PackageNotice, PackageState, PackagesDto};
 use vett_engine::Caps;
 use vett_paths::Paths;
-use vett_sdk::protocol::{Call, Declaration, Error, Input, ViewContext};
+use vett_sdk::protocol::{Call, Command, Declaration, Error, Input, ViewContext};
 
 use crate::bindings::{Catalog, KeyFile, Step};
 use crate::context::{Context, ProjectRef};
-use crate::files::{self, PackageEntry, RootConfig};
+use crate::files::{self, PackageEntry, RootConfig, TabEntry};
 use crate::install::{self, Inspected};
+use crate::layout::{Offered, arrange};
 use crate::process::{Conn, Inbound, lock};
 use crate::supervisor::{Spec, Supervisor, Timings};
 use crate::trust::TrustStore;
@@ -84,6 +85,7 @@ struct Loaded {
     timeout: Option<Duration>,
     /// What `package.ron` exports.
     actions: Vec<files::ActionEntry>,
+    pages: Vec<files::PageEntry>,
     /// What it was approved for.
     caps: Caps,
     running: Option<Running>,
@@ -105,6 +107,61 @@ impl Loaded {
         })
     }
 
+    /// Whether it offers `page`: its binary declares it, and its `package.ron` lists it if
+    /// it lists any the binary has.
+    fn has(&self, page: &str) -> bool {
+        self.declaration().is_some_and(|d| {
+            d.tabs.contains_key(page)
+                && (!self.lists_any(&d.tabs) || self.pages.iter().any(|p| p.id == page))
+        })
+    }
+
+    /// Whether `package.ron` lists a page of `declared`. When it lists pages and none is
+    /// there, the binary is of another version: its own pages beat showing nothing.
+    fn lists_any(&self, declared: &serde_json::Map<String, Value>) -> bool {
+        self.pages.iter().any(|p| declared.contains_key(&p.id))
+    }
+
+    /// Its pages in order, each with its specification and its name in a tab.
+    fn offers(&self, problems: &mut Vec<String>) -> Vec<(String, Value, Option<String>)> {
+        let Some(d) = self.declaration() else {
+            return Vec::new();
+        };
+        if !self.lists_any(&d.tabs) {
+            if !self.pages.is_empty() && !d.tabs.is_empty() {
+                problems.push(format!(
+                    "`{}`: its binary has none of the pages package.ron lists, so it is of \
+                     another version: rebuild it (showing the pages it has)",
+                    self.name
+                ));
+            }
+            let mut all: Vec<_> = d
+                .tabs
+                .iter()
+                .map(|(id, spec)| (id.clone(), spec.clone(), None))
+                .collect();
+            all.sort_by_key(|(_, spec, _)| spec["position"].as_i64());
+            return all;
+        }
+        for id in d.tabs.keys().filter(|id| !self.has(id)) {
+            problems.push(format!(
+                "`{}`: page `{id}` is not listed in package.ron's pages",
+                self.name
+            ));
+        }
+        let mut out = Vec::new();
+        for p in &self.pages {
+            match d.tabs.get(&p.id) {
+                Some(spec) => out.push((p.id.clone(), spec.clone(), Some(p.title.clone()))),
+                None => problems.push(format!(
+                    "`{}`: package.ron lists the page `{}`, which the binary does not declare",
+                    self.name, p.id
+                )),
+            }
+        }
+        out
+    }
+
     fn failed(&self) -> bool {
         self.running
             .as_ref()
@@ -124,6 +181,8 @@ struct Inner {
     backend: Arc<dyn Backend>,
     /// In `vett.ron` order.
     packages: RwLock<Vec<Arc<Loaded>>>,
+    /// `tabs` of `vett.ron`.
+    tabs: RwLock<Vec<TabEntry>>,
     diagnostics: RwLock<Vec<String>>,
     reload_lock: tokio::sync::Mutex<()>,
     generation: AtomicU64,
@@ -153,6 +212,7 @@ impl Host {
             timings: options.timings,
             backend,
             packages: RwLock::new(Vec::new()),
+            tabs: RwLock::new(Vec::new()),
             diagnostics: RwLock::new(Vec::new()),
             reload_lock: tokio::sync::Mutex::new(()),
             generation: AtomicU64::new(0),
@@ -194,9 +254,9 @@ impl Host {
                     (found, dto, config)
                 })
                 .collect();
-            Ok::<_, files::FileError>(found)
+            Ok::<_, files::FileError>((found, root.tabs.unwrap_or_default()))
         };
-        let found = match tokio::task::spawn_blocking(read_disk).await {
+        let (found, tabs) = match tokio::task::spawn_blocking(read_disk).await {
             Ok(Ok(found)) => found,
             Ok(Err(e)) => {
                 // Keep what runs: a typo must not stop every package.
@@ -215,7 +275,8 @@ impl Host {
             .map(|p| (p.name.clone(), p.clone()))
             .collect();
         let mut next = Vec::new();
-        let mut changed = false;
+        let mut changed = *read(&inner.tabs) != tabs;
+        *write(&inner.tabs) = tabs;
         for (found, mut dto, config) in found {
             let name = found.entry.name.clone();
             if let (PackageState::Ready, Err(e)) = (dto.state, &config) {
@@ -321,6 +382,10 @@ impl Host {
                 .as_ref()
                 .map(|m| m.actions.clone())
                 .unwrap_or_default(),
+            pages: manifest
+                .as_ref()
+                .map(|m| m.pages.clone())
+                .unwrap_or_default(),
             caps: manifest
                 .as_ref()
                 .and_then(|m| m.caps().ok())
@@ -353,12 +418,56 @@ impl Host {
         }
     }
 
+    /// The pages in some tab, by `package:page`: their specifications, with their place in
+    /// the bar in place of what the package wished for.
+    fn pages(&self, problems: &mut Vec<String>) -> BTreeMap<String, Value> {
+        let mut specs = BTreeMap::new();
+        let mut offered = Vec::new();
+        for p in self.0.all() {
+            for (page, mut spec, title) in p.offers(problems) {
+                let o = Offered {
+                    package: p.name.clone(),
+                    page,
+                    position: spec["position"].as_i64().unwrap_or(0),
+                    shortcut: spec["shortcut"].as_str().map(str::to_owned),
+                };
+                if let (Some(spec), Some(title)) = (spec.as_object_mut(), title) {
+                    spec.insert("page_title".into(), title.into());
+                }
+                specs.insert(o.id(), spec);
+                offered.push(o);
+            }
+        }
+        let (placed, wrong) = arrange(&read(&self.0.tabs), &offered);
+        problems.extend(wrong.into_iter().map(|p| format!("vett.ron: {p}")));
+        let mut out = BTreeMap::new();
+        for (at, tab) in placed.into_iter().enumerate() {
+            for (i, page) in tab.pages.iter().enumerate() {
+                let Some(mut spec) = specs.remove(page) else {
+                    continue;
+                };
+                if let Some(spec) = spec.as_object_mut() {
+                    let first = i == 0;
+                    // Room for more pages than a tab can sensibly hold.
+                    spec.insert("position".into(), json!(at * 1000 + i));
+                    spec.insert("parent".into(), json!((!first).then(|| &tab.pages[0])));
+                    let shortcut = tab.shortcut.as_ref().filter(|_| first);
+                    spec.insert("shortcut".into(), json!(shortcut));
+                    let title = tab.title.as_ref().filter(|_| first);
+                    spec.insert("tab_title".into(), json!(title));
+                }
+                out.insert(page.clone(), spec);
+            }
+        }
+        out
+    }
+
     /// Every package with its state, tabs and commands (keys from `keymaps.ron`).
     pub fn status(&self) -> PackagesDto {
         let inner = &self.0;
         let mut diagnostics = read(&inner.diagnostics).clone();
         let resolved = self.resolved(&mut diagnostics);
-        let mut owners: BTreeMap<String, String> = BTreeMap::new();
+        let shown = self.pages(&mut diagnostics);
         let packages = inner
             .all()
             .iter()
@@ -370,22 +479,20 @@ impl Host {
                     dto.error.clone_from(&status.error);
                 }
                 if let Some(d) = p.declaration() {
-                    for (id, spec) in &d.tabs {
-                        if let Some(first) = owners.get(id) {
-                            diagnostics.push(format!(
-                                "tab `{id}` of package `{}` is hidden: `{first}` has it",
-                                p.name
-                            ));
-                        } else {
-                            owners.insert(id.clone(), p.name.clone());
-                            dto.tabs.insert(id.clone(), spec.clone());
-                        }
-                    }
+                    let own = |page: &str| format!("{}:{page}", p.name);
+                    dto.tabs = d
+                        .tabs
+                        .keys()
+                        .filter_map(|page| Some((own(page), shown.get(&own(page))?.clone())))
+                        .collect();
                     dto.commands = d
                         .commands
                         .iter()
+                        .map(|c| Command {
+                            tab: own(&c.tab),
+                            ..c.clone()
+                        })
                         .filter(|c| dto.tabs.contains_key(&c.tab))
-                        .cloned()
                         .collect();
                     dto.bindings = resolved
                         .tabs
@@ -427,12 +534,7 @@ impl Host {
                 KeyFile::default()
             });
         let resolved = catalog.resolve(&file);
-        diagnostics.extend(
-            resolved
-                .problems
-                .iter()
-                .map(|p| format!("keymaps.ron: {p}")),
-        );
+        diagnostics.extend(resolved.reported().map(|p| format!("keymaps.ron: {p}")));
         resolved
     }
 
@@ -460,6 +562,13 @@ impl Host {
             }
             // The frontend fills the rows, by what the action takes.
             Step::Model { action, args } => (json!({ "action": action, "args": args }), args),
+            Step::Go { page, query } => (
+                match query {
+                    Some(query) => json!({ "open_tab": { "tab": page, "query": query } }),
+                    None => json!({ "open_tab": page }),
+                },
+                Value::Null,
+            ),
             Step::Open { tab, command, args } => (
                 json!({ "$open": { "tab": tab, "command": command, "args": args } }),
                 args,
@@ -469,8 +578,8 @@ impl Host {
 
     /// A tab's rows.
     pub async fn source(&self, tab: &str, context: Context) -> Result<Value, Error> {
-        let p = self.0.owner(tab)?;
-        let call = Call::Source { tab: tab.into() };
+        let (p, tab) = self.0.page(tab)?;
+        let call = Call::Source { tab };
         self.0.request(&p, call, context, None).await
     }
 
@@ -481,11 +590,8 @@ impl Host {
         rows: Vec<Value>,
         context: Context,
     ) -> Result<Value, Error> {
-        let p = self.0.owner(tab)?;
-        let call = Call::Summary {
-            tab: tab.into(),
-            rows,
-        };
+        let (p, tab) = self.0.page(tab)?;
+        let call = Call::Summary { tab, rows };
         match self.0.request(&p, call, context, None).await {
             Err(e) if e.code == "unknown_method" => Ok(Value::Null),
             other => other,
@@ -499,7 +605,7 @@ impl Host {
         result: Value,
         context: Context,
     ) -> Result<Value, Error> {
-        let p = self.0.owner(&view.tab)?;
+        let (p, view) = self.0.view(view)?;
         let call = Call::ActionResult { view, result };
         match self.0.request(&p, call, context, None).await {
             Err(e) if e.code == "unknown_method" => Ok(Value::Null),
@@ -510,14 +616,14 @@ impl Host {
     /// The `projects` list of the package whose tab this is; empty means every project.
     pub fn projects_of(&self, tab: &str) -> Vec<String> {
         self.0
-            .owner(tab)
-            .map(|p| p.entry.projects.clone())
+            .page(tab)
+            .map(|(p, _)| p.entry.projects.clone())
             .unwrap_or_default()
     }
 
     /// A tab's widget tree.
     pub async fn render(&self, view: ViewContext, context: Context) -> Result<Value, Error> {
-        let p = self.0.owner(&view.tab)?;
+        let (p, view) = self.0.view(view)?;
         let ui = Some(self.0.timings.ui);
         self.0.request(&p, Call::Render(view), context, ui).await
     }
@@ -530,7 +636,7 @@ impl Host {
         view: ViewContext,
         context: Context,
     ) -> Result<Value, Error> {
-        let p = self.0.owner(&view.tab)?;
+        let (p, view) = self.0.view(view)?;
         let call = Call::Command {
             command,
             args,
@@ -546,7 +652,7 @@ impl Host {
         input: Input,
         context: Context,
     ) -> Result<Value, Error> {
-        let p = self.0.owner(&view.tab)?;
+        let (p, view) = self.0.view(view)?;
         let ui = Some(self.0.timings.ui);
         let call = Call::Input { view, input };
         self.0.request(&p, call, context, ui).await
@@ -561,7 +667,7 @@ impl Host {
         args: Value,
         context: Context,
     ) -> Result<Value, Error> {
-        let p = self.0.owner(&tab)?;
+        let (p, tab) = self.0.page(&tab)?;
         let call = Call::Action {
             tab,
             action,
@@ -678,12 +784,28 @@ impl Inner {
         }
     }
 
-    /// The package whose tab this is.
-    fn owner(&self, tab: &str) -> Result<Arc<Loaded>, Error> {
+    /// The package of the page `package:page`, and what the package calls it.
+    fn page(&self, id: &str) -> Result<(Arc<Loaded>, String), Error> {
+        let none = || Error::new("not_found", format!("no package has a tab `{id}`"));
+        let (package, page) = id.split_once(':').ok_or_else(none)?;
         self.all()
             .into_iter()
-            .find(|p| p.declaration().is_some_and(|d| d.tabs.contains_key(tab)))
-            .ok_or_else(|| Error::new("not_found", format!("no package has a tab `{tab}`")))
+            .find(|p| p.name == package && p.has(page))
+            .map(|p| (p, page.to_owned()))
+            .ok_or_else(none)
+    }
+
+    /// `view` as its package knows it.
+    fn view(&self, mut view: ViewContext) -> Result<(Arc<Loaded>, ViewContext), Error> {
+        let (p, page) = self.page(&view.tab)?;
+        view.tab = page;
+        Ok((p, view))
+    }
+
+    /// The page `caller` means by `tab`: `page:package:page`, or one of its own.
+    fn page_of(caller: &Caller, tab: &str) -> String {
+        tab.strip_prefix("page:")
+            .map_or_else(|| format!("{}:{tab}", caller.package), str::to_owned)
     }
 
     fn named(&self, name: &str) -> Result<Arc<Loaded>, Error> {
@@ -765,12 +887,13 @@ impl Inner {
     ) -> Result<Value, Error> {
         // The one thing a package may say on its own, e.g. from a background thread.
         if let Call::Invalidate { tab } = &call {
-            let owner = self.owner(tab)?;
+            let (owner, page) = self.page(&Self::page_of(caller, tab))?;
             if owner.name != caller.package {
                 return Err(Error::new("denied", format!("`{tab}` is not your tab")));
             }
-            self.backend
-                .notice(PackageNotice::Invalidate { tab: tab.clone() });
+            self.backend.notice(PackageNotice::Invalidate {
+                tab: format!("{}:{page}", owner.name),
+            });
             return Ok(Value::Null);
         }
         let Some(context) = context else {
@@ -801,12 +924,13 @@ impl Inner {
             }
             Call::Open { tab, command, args } => {
                 needs(Caps::UI)?;
-                let owner = self.owner(&tab)?;
+                let tab = Self::page_of(caller, &tab);
+                let (owner, page) = self.page(&tab)?;
                 if let Some(command) = &command
                     && !owner.declaration().is_some_and(|d| {
                         d.commands
                             .iter()
-                            .any(|c| c.tab == tab && c.name == *command)
+                            .any(|c| c.tab == page && c.name == *command)
                     })
                 {
                     return Err(Error::new(

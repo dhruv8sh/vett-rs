@@ -76,6 +76,39 @@ An existing `config.toml` is converted when the daemon first starts, and kept as
 When vett itself writes `config.ron` (to record your GitHub login), the previous file is
 kept as `config.ron.bak`.
 
+### Tabs and pages
+
+A package has one or more *pages*. `tabs` in `vett.ron` says which tab each shows in:
+
+```ron
+tabs: [
+    "page:dashboard:projects",
+    (title: "Reviews", key: "r", pages: ["page:reviews:requests", "page:reviews:runs"]),
+    (title: "Work", key: "w", pages: ["page:tasks:tasks", "page:worktrees:worktrees"]),
+],
+```
+
+The order is that of the bar. A string is a tab with that one page; a tab with several shows a
+switcher (under the bar in the TUI, under the header in the desktop app): `[` and `]` turn the pages (`{` and `}` on a page that uses those keys
+itself, and the switcher names the pair that works), and a digit picks one. `key` is pressed
+with `ctrl`. Tabs do not nest.
+
+Without `tabs`, each package has one tab with all its pages; so has a package the list does
+not mention, at the end. A page the list leaves out of a package it does mention is hidden.
+That, an unknown page, a page placed twice and a `key` used twice are reported in the
+diagnostics.
+
+The TUI and the desktop app load every page when they start, the visible one first. After that
+only the visible page is kept up to date (sources may ask GitHub); going to another shows the
+rows it had and refreshes them.
+
+A package lists its pages in `package.ron`, in the order its own tab shows them:
+`pages: [(id: "requests", title: "Requests"), …]`. The ids are those its binary declares as
+`tabs`; one that only one side knows is reported and not shown (when none match, the binary is of
+another version: its own pages are shown, and the diagnostics say to rebuild it). Without `pages`, every
+declared one is offered. Views go to a page with
+`{"open_tab": "page:reviews:runs"}` or `{"open_tab": {"tab": "page:…", "query": "…"}}`.
+
 ### keymaps.ron
 
 One map, from where a key is pressed to the keys there:
@@ -83,29 +116,32 @@ One map, from where a key is pressed to the keys there:
 ```ron
 {
     "global": {
-        "j": "vett:list:down",
-        "ctrl-t": "tasks:page:new",
-        "q": "vett:shell:quit",
+        "j": "shell:list:down",
+        "ctrl-t": "action:tasks:tasks:new",
+        "q": "shell:app:quit",
     },
-    "reviews:row": {
-        "enter": "reviews:row:show_run",
+    "page:reviews:requests": {
+        "enter": "action:reviews:requests:inspect",
         // Another package's action, with parameters from the highlighted row.
-        "T": (action: "tasks:row:new_from_pr", params: {"title": "Follow up {row.pr}"}),
+        "T": (action: "action:tasks:tasks:new_from_pr", params: {"title": "Follow up {row.pr}"}),
+        // Goes to another page, with a query if you like.
+        "V": (go: "page:reviews:runs", query: "repo:{row.repo} number:{row.number}"),
         "x": "none",                      // unbinds `x` here
     },
 }
 ```
 
-A group is `global` or `package:context`; a value is a [reference](#actions) (bare, or
-`(action: …, params: {…})`), or `"none"`. `ctrl-t` and `ctrl+t` are the same key.
+A group is `global`, `page:PACKAGE:PAGE` or `pane:PACKAGE:PAGE:detail`; a value is a
+[reference](#actions) (bare, or `(action: …, params: {…})`), a page to go to (bare, or
+`(go: …, query: …)`), or `"none"`. `ctrl-t` and `ctrl+t` are the same key.
 
 Where several groups bind one key, the narrowest wins: `detail`, then `row` (while a row is
 highlighted), then `page`, then `global`. A package's key therefore overrides a shell key on
 its tab (the project list's `D` removes a project instead of showing diagnostics).
 
-#### The `kind:` spelling
+#### References
 
-References may also start with the kind of thing they name, and groups with the kind of place:
+References start with the kind of thing they name, and groups with the kind of place:
 
 ```ron
 {
@@ -122,12 +158,18 @@ References may also start with the kind of thing they name, and groups with the 
 |---|---|
 | `action:PACKAGE:PAGE:ACTION` | an action, on the tab (page) with that id |
 | `shell:list:VERB` | `up`, `down`, `top`, `bottom`, `page_up`, `page_down`, `select`, `select_all`, `clear`, `query` |
-| `shell:tab:VERB` | `next`, `prev` |
+| `page:PACKAGE:PAGE` | a page: go there |
+| `shell:tab:VERB` | `next`, `prev` (`tab`, `shift+tab`) |
+| `shell:switch:VERB` | `next`, `prev` page of the tab (`]`, `[`) |
+| `shell:switch_alt:VERB` | the same (`}`, `{`), for pages that use `[` and `]` themselves |
 | `shell:app:VERB` | `projects`, `diagnostics`, `refresh`, `help`, `quit` |
 
 A `page:` group holds the keys of the page and of its rows, and wins over the
 `package:context` groups for the same page. A `pane:` group applies while the detail pane is
-open. Both spellings work in one file. `accepts` takes `"page:prs:prs"` and `"page:prs:*"`
+open. The earlier spelling (`package:context`, `package:context:action`, `vett:list:…`,
+`vett:shell:…`) still works, in one file with the new one; diagnostics and `vett doctor` list
+what it is called now. `"]": "vett:shell:next_tab"` and `"[": "vett:shell:prev_tab"`, which
+vett used to write into every file, are ignored: those keys turn pages now. `accepts` takes `"page:prs:prs"` and `"page:prs:*"`
 too. `page`, `pane`, `action`, `shell`, `global` and `vett` cannot be package names.
 
 The file is created with vett's own keys, and each package's groups are added the first time
@@ -138,7 +180,7 @@ References that cannot work (unknown package or action, an unknown, missing or m
 parameter, an unknown placeholder, a key bound twice) are left out and reported: in the
 diagnostics of the TUI and desktop app, in `GET /v1/packages`, and by `vett doctor`.
 
-The desktop app applies the list keys (`vett:list:*`), the shell keys and every package
+The desktop app applies the list keys (`shell:list:*`), the shell keys and every package
 binding. Its `quit` does nothing while a wizard is open.
 
 ### Default keys
@@ -148,7 +190,8 @@ binding. Its `quit` does nothing while a wizard is open.
 | `k` `j` `g` `G` (or arrows, `home`, `end`), `pageup`/`ctrl+u`, `pagedown`/`ctrl+d` | move |
 | `space`, `ctrl+a`, `esc` | select, select all, close what is open and then clear the selection |
 | `/` | edit the query |
-| `tab` `]`, `shift+tab` `[` | next, previous tab (a tab with pages uses `[` `]` for them) |
+| `tab`, `shift+tab` | next, previous tab |
+| `]` `[`, `}` `{` | next, previous page of the tab, or view of the page |
 | `ctrl+1`..`ctrl+9`, `ctrl+<tab's letter>` (or `alt+`) | go to a tab |
 | `P` or `F`, `D`, `r` or `f5`, `?`, `q` `ctrl+c` `ctrl+q` | focus projects, diagnostics, reload, help, quit |
 

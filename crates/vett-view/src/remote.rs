@@ -3,7 +3,9 @@
 //! Nothing here blocks a frontend for long. A call waits a short grace for the daemon (a
 //! local, healthy package answers well within it, so the screen changes at once and keys
 //! keep their order); past that the frontend goes on with what it has (the last drawing,
-//! or `loading…`) and the answer arrives later as a [`ViewEvent`].
+//! or `loading…`) and the answer arrives later as a [`ViewEvent`]. The desktop app does not
+//! wait for drawings at all: it repaints many times a second, so showing the last one for a
+//! moment looks better than a switch or a cursor that hesitates.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -26,7 +28,7 @@ use vett_protocol::{Surface, TabId};
 use crate::host::{View, ViewFuture, ViewInput, ViewSource};
 use crate::view::{KeyText, Scope};
 
-/// How long drawing waits for the daemon before showing what it has.
+/// How long drawing in the terminal waits for the daemon before showing what it has.
 pub const RENDER_GRACE: Duration = Duration::from_millis(60);
 /// How long a key or result waits before the frontend goes on without it.
 pub const COMMAND_GRACE: Duration = Duration::from_millis(250);
@@ -107,6 +109,8 @@ pub struct Remote(Arc<Inner>);
 struct Inner {
     client: Client,
     surface: Surface,
+    /// See [`RENDER_GRACE`].
+    render_grace: Duration,
     events: mpsc::UnboundedSender<ViewEvent>,
     size: Mutex<Size>,
     /// Bumped to make every drawing, or one tab's, stale.
@@ -147,6 +151,10 @@ impl Remote {
         };
         let inner = Inner {
             client,
+            render_grace: match surface {
+                Surface::Gui => Duration::ZERO,
+                _ => RENDER_GRACE,
+            },
             surface,
             events,
             size: Mutex::new(size),
@@ -603,6 +611,7 @@ impl View for RemoteView {
             self.epoch(),
             serde_json::to_string(&view).unwrap_or_default()
         );
+        let grace = self.inner.render_grace;
         Box::pin(async move {
             let (stale, rx) = {
                 let mut render = lock(&self.render);
@@ -642,7 +651,7 @@ impl View for RemoteView {
             };
             let fresh = match rx {
                 Some(mut rx) => {
-                    if let Ok(tree) = tokio::time::timeout(RENDER_GRACE, &mut rx).await {
+                    if let Ok(tree) = tokio::time::timeout(grace, &mut rx).await {
                         tree.ok()
                     } else {
                         rx.close();

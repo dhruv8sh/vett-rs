@@ -17,11 +17,13 @@ pub struct Manifest {
     pub exports: Vec<String>,
     #[serde(default)]
     pub actions: Vec<vett_host::files::ActionEntry>,
+    #[serde(default)]
+    pub pages: Vec<vett_host::files::PageEntry>,
 }
 
 /// Checks `package.ron` against the running package: the binary's name, known capability
-/// names, exported functions that exist, tab specifications vett accepts, and commands
-/// bound to declared tabs with one key each.
+/// names, exported functions that exist, the pages it lists, tab specifications vett accepts,
+/// and commands bound to declared tabs with one key each.
 pub fn check_package(ron_text: &str, binary: &str, host: &mut FakeHost) -> Manifest {
     let manifest: Manifest = ron::from_str(ron_text).expect("package.ron parses");
     assert_eq!(manifest.binary, binary);
@@ -38,6 +40,12 @@ pub fn check_package(ron_text: &str, binary: &str, host: &mut FakeHost) -> Manif
     }
     host.take_calls();
     let declared = host.declaration().clone();
+    let listed: BTreeSet<&String> = manifest.pages.iter().map(|p| &p.id).collect();
+    assert_eq!(
+        listed,
+        declared.tabs.keys().collect(),
+        "package.ron's pages are those the binary declares"
+    );
     for (id, spec) in &declared.tabs {
         let spec: TabSpec =
             serde_json::from_value(spec.clone()).unwrap_or_else(|e| panic!("tab `{id}`: {e}"));

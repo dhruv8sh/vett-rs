@@ -271,7 +271,7 @@ fn v_goes_to_the_task_of_a_build() {
         s.focus("b03-run");
         assert_eq!(
             s.press(&mut h, "V")["open_tab"],
-            json!({ "tab": "tasks", "query": "id:fix" })
+            json!({ "tab": "page:tasks:tasks", "query": "id:fix" })
         );
         let tree = s.render(&mut h).to_string();
         assert_eq!(tree.contains("\"Task\""), surface == Surface::Gui);

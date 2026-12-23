@@ -479,7 +479,7 @@ fn pull_request(r: &Value) -> Value {
         ));
     }
     let query = format!("repo:{} number:{}", cell(r, "repo"), cell(r, "pr"));
-    open_tab_at("prs", &query)
+    open_tab_at("page:prs:prs", &query)
 }
 
 /// `then(path)` if the highlighted task has a worktree.

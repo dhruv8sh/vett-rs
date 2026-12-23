@@ -775,6 +775,9 @@ pub fn progress(ui: &mut Ui, value: f32, label: Option<&str>, tone: Tone) {
     ui.painter().rect_filled(fill, 3.0, color);
 }
 
+/// How long the mark of the chosen tab glides; what it shows changes at once.
+pub const GLIDE_SECS: f32 = 0.08;
+
 /// A segmented tab control: an underline glides under the selected tab. Returns the
 /// clicked index.
 pub fn segmented(
@@ -856,8 +859,8 @@ pub fn segmented(
     );
     if let Some(r) = selected.and_then(|i| rects.get(i)) {
         let ctx = ui.ctx();
-        let x0 = ctx.animate_value_with_time(id.with("u0"), r.left() + 8.0, 0.18);
-        let x1 = ctx.animate_value_with_time(id.with("u1"), r.right() - 8.0, 0.18);
+        let x0 = ctx.animate_value_with_time(id.with("u0"), r.left() + 8.0, GLIDE_SECS);
+        let x1 = ctx.animate_value_with_time(id.with("u1"), r.right() - 8.0, GLIDE_SECS);
         ui.painter().rect_filled(
             Rect::from_min_max(pos2(x0, full.bottom() - 2.0), pos2(x1, full.bottom())),
             1.0,

@@ -273,7 +273,7 @@ fn v_goes_to_the_task_of_a_worktree() {
         screen.focus(FIX);
         assert_eq!(
             screen.press(&mut host, "V")["open_tab"],
-            json!({"tab": "tasks", "query": "slug:fix-login"})
+            json!({"tab": "page:tasks:tasks", "query": "slug:fix-login"})
         );
         let tree = screen.render(&mut host).to_string();
         assert_eq!(tree.contains("\"Task\""), surface == Surface::Gui);

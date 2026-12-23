@@ -11,7 +11,7 @@ use vett_sdk::protocol::{Declaration, Error, ViewContext};
 use vett_sdk::{Host, Package};
 
 const MILESTONES: &str = "milestones";
-const ITEMS: &str = "milestone_items";
+const ITEMS: &str = "items";
 
 /// The package's `package.ron`, as vett installs it.
 pub const MANIFEST: &str = include_str!("../package.ron");

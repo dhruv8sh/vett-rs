@@ -4,6 +4,10 @@
     binary: "vett-pkg-worktrees",
     permissions: ["vcs_read", "vcs_write", "store_read", "fs_read"],
     exports: [],
+    // What `tabs` in vett.ron places, as "page:worktrees:id".
+    pages: [
+        (id: "worktrees", title: "Worktrees"),
+    ],
     // What keys (keymaps.ron) and other packages may use, as "worktrees:context:name".
     actions: [
         (id: "row:inspect"),

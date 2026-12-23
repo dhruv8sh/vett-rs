@@ -103,9 +103,9 @@ fn conflicts(packages: &[(&str, Declaration)]) -> Vec<String> {
                 None => true,
                 // Closes, or passes on to clear the selection.
                 Some(&"select_none") => matches!(name, "close" | "esc"),
-                // `[` and `]` turn the tab's pages; `tab` still switches tabs.
-                Some(&"next_tab") => key == "]" && matches!(name, "page_next" | "next_panel"),
-                Some(&"prev_tab") => key == "[" && matches!(name, "page_prev" | "prev_panel"),
+                // `[` and `]` turn views of the page; `{` and `}` still turn the tab's pages.
+                Some(&"next_page") => key == "]" && matches!(name, "page_next" | "next_panel"),
+                Some(&"prev_page") => key == "[" && matches!(name, "page_prev" | "prev_panel"),
                 // `F` focuses projects there instead.
                 Some(&"focus_projects") => key == "P" && matches!(name, "post" | "parent"),
                 // The same verb.
@@ -171,9 +171,9 @@ fn an_earlier_keymaps_file_keeps_its_keys() {
             .map(|b| b.key.clone())
             .collect()
     };
-    assert_eq!(keys("dashboard", "dashboard:row:remove"), ["D"]);
-    assert_eq!(keys("dashboard", "dashboard:row:editor"), ["c"]);
-    assert_eq!(keys("worktrees", "worktrees:page:prune"), ["P"]);
+    assert_eq!(keys("dashboard:projects", "dashboard:row:remove"), ["D"]);
+    assert_eq!(keys("dashboard:projects", "dashboard:row:editor"), ["c"]);
+    assert_eq!(keys("worktrees:worktrees", "worktrees:page:prune"), ["P"]);
     assert_eq!(r.global["focus_projects"], ["P"]);
     assert_eq!(r.global["quit"], ["q"]);
     // Actions the file never mentioned have the new defaults.

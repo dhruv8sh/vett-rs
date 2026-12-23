@@ -41,6 +41,8 @@ pub enum Command {
         ctrl: bool,
         shift: bool,
     },
+    /// The wheel turned over the table: moves its cursor by so many rows (down is positive).
+    Wheel(isize),
     FormSet {
         form: String,
         key: String,
@@ -166,6 +168,8 @@ pub struct Frame {
     pub active: Option<TabId>,
     /// The bar tab to highlight: the active tab, or its parent for a sub-tab.
     pub slot: Option<TabId>,
+    /// The switcher between the pages of the tab.
+    pub pages: vett_view::Pages,
     pub body: Body,
     pub table: TableData,
     pub keys: Vec<KeyHelp>,
@@ -191,6 +195,7 @@ impl Default for Frame {
             tabs: Vec::new(),
             active: None,
             slot: None,
+            pages: vett_view::Pages::default(),
             body: Body::Loading,
             table: TableData::default(),
             keys: Vec::new(),
@@ -227,6 +232,7 @@ pub struct Shell {
     active: Option<TabId>,
     /// Tabs we asked to resync and have not had a snapshot for since.
     resyncing: BTreeSet<TabId>,
+    feeds: vett_view::Feeds,
     next_id: u64,
     pending: HashMap<RequestId, Pending>,
     confirm: Option<Confirmation>,
@@ -271,6 +277,7 @@ impl Shell {
             views: HashMap::new(),
             active: None,
             resyncing: BTreeSet::new(),
+            feeds: vett_view::Feeds::default(),
             next_id: 1,
             pending: HashMap::new(),
             confirm: None,
@@ -469,6 +476,16 @@ impl Shell {
         Some(self.catalogue.as_ref().map_or(a, |c| c.slot(a)).clone())
     }
 
+    /// The switcher between the pages of the active tab.
+    fn pages(&self) -> vett_view::Pages {
+        let (Some(c), Some(a)) = (&self.catalogue, &self.active) else {
+            return vett_view::Pages::default();
+        };
+        let used = self.views.get(a).map(TabView::key_help);
+        let used = used.unwrap_or_default();
+        vett_view::Pages::of(c, a, &Surface::Gui, &self.ui.global, &used)
+    }
+
     /// Every tab this surface can open, sub-tabs included.
     fn tabs(&self) -> Vec<TabInfo> {
         self.catalogue
@@ -488,9 +505,6 @@ impl Shell {
         self.resyncing.clear();
         self.diagnostics = diagnostics;
         self.load_catalogue(catalogue).await;
-        if let Some(t) = self.active.clone() {
-            self.outbox.push(ClientMsg::Subscribe { tab: t });
-        }
     }
 
     pub fn disconnected(&mut self, attempt: u32, error: Option<String>) {
@@ -502,7 +516,8 @@ impl Shell {
         self.confirm = None;
     }
 
-    /// Replaces the catalogue and rebuilds the host; reopened views keep their query.
+    /// Replaces the catalogue, rebuilds the host and loads every page; reopened views keep
+    /// their query.
     async fn load_catalogue(&mut self, catalogue: Catalogue) {
         let host = (self.factory)().await;
         self.host = Some(host);
@@ -518,13 +533,31 @@ impl Shell {
             .take()
             .filter(|a| tabs.iter().any(|t| &t.id == a));
         let active = keep.or_else(|| self.bar().first().map(|t| t.id.clone()));
-        if let Some(a) = &active {
-            self.open_view(a).await;
-            if let (Some(q), Some(v)) = (queries.get(a), self.views.get_mut(a)) {
+        for tab in &tabs {
+            self.open_view(&tab.id).await;
+            if let (Some(q), Some(v)) = (queries.get(&tab.id), self.views.get_mut(&tab.id)) {
                 v.set_query(q.clone());
             }
         }
+        self.feeds.stop();
+        if let Some(a) = &active {
+            let pages = tabs.into_iter().map(|t| t.id);
+            self.outbox.extend(self.feeds.restart(a, pages));
+        }
         self.active = active;
+    }
+
+    /// A page that only loaded in the background: ends its subscription and has it drawn, so
+    /// going there shows it at once.
+    async fn let_go_if_loaded(&mut self, tab: &TabId) {
+        let Some(v) = self.views.get(tab).filter(|v| !v.loading()) else {
+            return;
+        };
+        if let Some(m) = self.feeds.has_loaded(tab) {
+            self.outbox.push(m);
+            // The view keeps the drawing; an error shows when somebody looks.
+            let _ = v.render().await;
+        }
     }
 
     async fn open_view(&mut self, tab: &TabId) {
@@ -548,31 +581,27 @@ impl Shell {
     pub async fn server(&mut self, msg: ServerMsg) {
         match msg {
             ServerMsg::Catalogue(c) => {
-                let before = self.active.clone();
                 self.load_catalogue(c).await;
-                match (&before, &self.active) {
-                    (Some(b), Some(a)) if b == a => {
-                        self.resyncing.insert(a.clone());
-                        self.outbox.push(ClientMsg::Resync { tab: a.clone() });
-                    }
-                    (_, Some(a)) => self.outbox.push(ClientMsg::Subscribe { tab: a.clone() }),
-                    _ => {}
-                }
+                // Each gets a snapshot; deltas before it are of the old models.
+                self.resyncing = self.views.keys().cloned().collect();
                 self.toast(Level::Info, "packages reloaded");
             }
             ServerMsg::Snapshot(s) => {
                 self.resyncing.remove(&s.tab);
                 if let Some(v) = self.views.get_mut(&s.tab) {
+                    let tab = s.tab.clone();
                     v.apply_snapshot(s);
+                    self.let_go_if_loaded(&tab).await;
                 }
                 self.run_pending_command().await;
             }
             ServerMsg::Delta(d) => {
-                if let Some(v) = self.views.get_mut(&d.tab)
-                    && v.apply_delta(&d).is_err()
-                    && self.resyncing.insert(d.tab.clone())
-                {
-                    self.outbox.push(ClientMsg::Resync { tab: d.tab });
+                if let Some(v) = self.views.get_mut(&d.tab) {
+                    if v.apply_delta(&d).is_ok() {
+                        self.let_go_if_loaded(&d.tab).await;
+                    } else if self.resyncing.insert(d.tab.clone()) {
+                        self.outbox.push(ClientMsg::Resync { tab: d.tab });
+                    }
                 }
                 self.run_pending_command().await;
             }
@@ -680,6 +709,7 @@ impl Shell {
                 }
             }
             Command::Click { row, ctrl, shift } => self.click(row, ctrl, shift),
+            Command::Wheel(rows) => self.wheel(rows),
             Command::FormSet { form, key, value } => {
                 let r = self
                     .active_view_mut()
@@ -808,6 +838,9 @@ impl Shell {
         })
         .filter(|(keys, _)| !keys.is_empty())
         .collect();
+        if let Some(keys) = self.pages().keys {
+            rows.push((keys, "previous / next page of the tab".to_owned()));
+        }
         rows.push(("ctrl+1-9".to_owned(), "go to tab".to_owned()));
         rows.extend(view.into_iter().map(|h| (h.key, h.help)));
         rows
@@ -821,11 +854,10 @@ impl Shell {
         if self.active.as_ref() == Some(&tab) || !self.tabs().iter().any(|t| t.id == tab) {
             return;
         }
-        if let Some(old) = self.active.take() {
-            self.outbox.push(ClientMsg::Unsubscribe { tab: old });
-        }
         self.open_view(&tab).await;
-        self.outbox.push(ClientMsg::Subscribe { tab: tab.clone() });
+        if self.status == Status::Connected {
+            self.outbox.extend(self.feeds.show(&tab));
+        }
         self.active = Some(tab);
     }
 
@@ -910,6 +942,10 @@ impl Shell {
             }
             return;
         }
+        if let Some(page) = self.pages().go(key, global).cloned() {
+            self.select(page).await;
+            return;
+        }
         let (next, prev) = (is(&global.next_tab), is(&global.prev_tab));
         let tabs = self.bar();
         if tabs.is_empty() || !(next || prev) {
@@ -922,6 +958,19 @@ impl Shell {
             .unwrap_or(0);
         let step = if next { 1 } else { tabs.len() - 1 };
         self.select(tabs[(at + step) % tabs.len()].id.clone()).await;
+    }
+
+    fn wheel(&mut self, rows: isize) {
+        // Behind a question the table stays put.
+        if self.confirm.is_some() || self.overlay.is_some() {
+            return;
+        }
+        let step = if rows < 0 { Move::Up } else { Move::Down };
+        if let Some(v) = self.active_view_mut() {
+            for _ in 0..rows.unsigned_abs().min(v.rows().len()) {
+                v.move_cursor(step);
+            }
+        }
     }
 
     fn click(&mut self, row: usize, ctrl: bool, shift: bool) {
@@ -999,7 +1048,7 @@ impl Shell {
         if self.tabs().iter().any(|i| i.id == tab) {
             self.open_tab = Some((tab, query));
         } else {
-            self.toast(Level::Error, format!("no tab `{t}`"));
+            self.toast(Level::Error, vett_view::page_not_shown(t));
         }
     }
 
@@ -1058,10 +1107,11 @@ impl Shell {
             status: self.status.clone(),
             tabs: tabs
                 .iter()
-                .map(|t| (t.id.clone(), t.title.clone()))
+                .map(|t| (t.id.clone(), t.bar_name().to_owned()))
                 .collect(),
             active: self.active.clone(),
             slot: self.active_slot(),
+            pages: self.pages(),
             projects: self.projects.clone(),
             focus: self.focus.clone(),
             toasts: self.toasts.clone(),

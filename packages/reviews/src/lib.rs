@@ -11,8 +11,8 @@ use serde_json::Value;
 use vett_sdk::protocol::{Declaration, Error, ViewContext};
 use vett_sdk::{Host, Package};
 
-pub const REQUESTS: &str = "reviews";
-pub const RUNS: &str = "review_runs";
+pub const REQUESTS: &str = "requests";
+pub const RUNS: &str = "runs";
 
 /// The package's `package.ron`, as vett installs it.
 pub const MANIFEST: &str = include_str!("../package.ron");

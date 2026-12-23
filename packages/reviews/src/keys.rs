@@ -298,7 +298,7 @@ fn requests(name: &str, view: &ViewContext) -> Option<Value> {
             )
         }),
         "labels" => on_row(view, "request", |_| open(view, "labels", json!({}))),
-        "runs" => open_tab(RUNS),
+        "runs" => open_tab("page:reviews:runs"),
         "copy_branch" => on_row(view, "request", |r| copy(&s(&r["branch"]))),
         _ => return None,
     })
@@ -370,7 +370,7 @@ fn runs(name: &str, view: &ViewContext) -> Option<Value> {
             json!({ "form": { "id": "draft", "values": { "verdict": next } } })
         }),
         "open" => on_row(view, "run", open_link),
-        "requests" => open_tab(REQUESTS),
+        "requests" => open_tab("page:reviews:requests"),
         _ => return None,
     })
 }

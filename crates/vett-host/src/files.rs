@@ -20,7 +20,7 @@ use vett_paths::Paths;
 use vett_sdk::protocol::{Command, Param};
 
 use crate::bindings::KeyFile;
-use crate::reference::{self, Place, Target};
+use crate::reference::{self, Own, Place, Target};
 use crate::ron_edit;
 
 /// A config file that cannot be read or used; the message names it.
@@ -108,6 +108,27 @@ pub struct RootConfig {
     pub config: String,
     pub theme: String,
     pub packages: Vec<PackageEntry>,
+    /// Which tab each page shows in, in the bar's order; without it, one tab per package.
+    pub tabs: Option<Vec<TabEntry>>,
+}
+
+/// A tab of `vett.ron`: one page, or a named tab of several.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum TabEntry {
+    /// `page:PACKAGE:PAGE`.
+    Page(String),
+    Tab(TabGroup),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TabGroup {
+    pub title: String,
+    /// Its shortcut, pressed with `ctrl`.
+    #[serde(default)]
+    pub key: Option<String>,
+    pub pages: Vec<String>,
 }
 
 impl Default for RootConfig {
@@ -117,6 +138,7 @@ impl Default for RootConfig {
             config: "config.ron".into(),
             theme: "theme.ron".into(),
             packages: Vec::new(),
+            tabs: None,
         }
     }
 }
@@ -229,6 +251,19 @@ pub struct Manifest {
     /// it. Checked against what the binary declares.
     #[serde(default)]
     pub actions: Vec<ActionEntry>,
+    /// Its pages, in the order its tab shows them. Without any, every page the binary
+    /// declares.
+    #[serde(default)]
+    pub pages: Vec<PageEntry>,
+}
+
+/// A page in `package.ron`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PageEntry {
+    pub id: String,
+    /// Its name among the pages of a tab.
+    pub title: String,
 }
 
 /// An exported action in `package.ron`.
@@ -352,6 +387,18 @@ impl Manifest {
                 return Err(bad(format!("plugin `{}` is declared twice", p.name)));
             }
         }
+        let mut pages = std::collections::HashSet::new();
+        for p in &m.pages {
+            check_name(&p.id).map_err(|_| {
+                bad(format!(
+                    "page `{}` must be lowercase letters, digits, `-` and `_`",
+                    p.id
+                ))
+            })?;
+            if !pages.insert(&p.id) {
+                return Err(bad(format!("page `{}` is listed twice", p.id)));
+            }
+        }
         let mut ids = std::collections::HashSet::new();
         for a in &m.actions {
             if !a
@@ -406,8 +453,12 @@ pub(crate) const BUILTINS: &[(&str, &[&str])] = &[
 
 /// The shell's own keys.
 pub(crate) const GLOBAL: &[(&str, &[&str])] = &[
-    ("next_tab", &["tab", "]"]),
-    ("prev_tab", &["shift+tab", "["]),
+    ("next_tab", &["tab"]),
+    ("prev_tab", &["shift+tab"]),
+    ("next_page", &["]"]),
+    ("prev_page", &["["]),
+    ("next_page_alt", &["}"]),
+    ("prev_page_alt", &["{"]),
     ("focus_projects", &["P", "F"]),
     ("diagnostics", &["D"]),
     ("refresh", &["r", "f5"]),
@@ -428,18 +479,19 @@ fn lines(bindings: &[(String, String)]) -> String {
 }
 
 fn default_keymaps_text() -> String {
-    let global: Vec<(String, String)> = [("vett:list:", BUILTINS), ("vett:shell:", GLOBAL)]
+    let global: Vec<(String, String)> = [(Own::List as fn(_) -> _, BUILTINS), (Own::Shell, GLOBAL)]
         .into_iter()
-        .flat_map(|(prefix, table)| {
+        .flat_map(|(own, table)| {
             table.iter().flat_map(move |(name, keys)| {
                 keys.iter()
-                    .map(move |k| ((*k).to_owned(), format!("{prefix}{name}")))
+                    .map(move |k| ((*k).to_owned(), reference::name(own(name))))
             })
         })
         .collect();
     format!(
         "// vett key bindings: what each key runs, by where it is pressed (\"global\", or a\n\
-         // \"package:context\"). A value is \"package:context:action\", or\n\
+         // \"page:package:page\"). A value is \"action:package:page:action\", a page to go\n\
+         // to (\"page:package:page\" or (go: \"…\", query: \"…\")), or\n\
          // (action: \"…\", params: {{\"name\": \"{{row.field}}\"}}); \"none\" unbinds a key.\n\
          // Edit freely: vett never changes a line you have here, and an action you do not\n\
          // mention keeps its default keys.\n\
@@ -450,26 +502,27 @@ fn default_keymaps_text() -> String {
 
 /// The groups of `package`'s default keys.
 fn package_groups(package: &str, commands: &[Command]) -> String {
-    let mut groups: BTreeMap<&str, Vec<(String, String)>> = BTreeMap::new();
+    let mut groups: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for c in commands {
-        let group = groups.entry(c.context()).or_default();
+        let place = match c.context() {
+            "detail" => format!("pane:{package}:{}:detail", c.tab),
+            _ => format!("page:{package}:{}", c.tab),
+        };
+        let group = groups.entry(place).or_default();
         for key in &c.keys {
-            // One key on two tabs of a context is one line.
             if !group.iter().any(|(k, _)| k == key) {
-                group.push((key.clone(), format!("{package}:{}", c.id())));
+                group.push((
+                    key.clone(),
+                    format!("action:{package}:{}:{}", c.tab, c.name),
+                ));
             }
         }
     }
     groups
         .into_iter()
         .filter(|(_, bindings)| !bindings.is_empty())
-        .fold(String::new(), |mut s, (context, bindings)| {
-            let _ = writeln!(
-                s,
-                "    {}: {{\n{}    }},",
-                quoted(&format!("{package}:{context}")),
-                lines(&bindings)
-            );
+        .fold(String::new(), |mut s, (place, bindings)| {
+            let _ = writeln!(s, "    {}: {{\n{}    }},", quoted(&place), lines(&bindings));
             s
         })
 }
@@ -522,6 +575,11 @@ const ROOT_TEXT: &str = "\
     // (name: \"reviews\", enabled: true, projects: [\"owner/name\"])
     packages: [
     ],
+    // Which tab each page shows in; without it, one tab per package.
+    // tabs: [
+    //     \"page:prs:prs\",
+    //     (title: \"Work\", key: \"w\", pages: [\"page:tasks:tasks\", \"page:worktrees:worktrees\"]),
+    // ],
 )
 ";
 
@@ -659,7 +717,10 @@ mod tests {
         add_package_keys(&path, "a", &[command("t", "go", &["x"])]).unwrap();
         add_package_keys(&path, "b", &[command("u", "go", &[])]).unwrap();
         let text = fs::read_to_string(&path).unwrap();
-        let edited = text.replace("\"x\": \"a:page:go\"", "\"y\": \"a:page:go\" /* mine */");
+        let edited = text.replace(
+            "\"x\": \"action:a:t:go\"",
+            "\"y\": \"action:a:t:go\" /* mine */",
+        );
         assert_ne!(edited, text);
         fs::write(&path, &edited).unwrap();
         add_package_keys(

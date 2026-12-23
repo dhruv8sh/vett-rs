@@ -26,11 +26,13 @@
 mod canvas;
 mod effect;
 mod error;
+mod feeds;
 mod form;
 mod format;
 mod host;
 mod keymap;
 mod model;
+mod pages;
 pub mod remote;
 mod tabkeys;
 pub mod testing;
@@ -43,11 +45,13 @@ pub use canvas::{
 };
 pub use effect::{EFFECT_KEYS, Effect, Launch};
 pub use error::ViewError;
+pub use feeds::Feeds;
 pub use form::{FieldKind as FormFieldKind, FormError, FormField};
 pub use format::format_age;
 pub use host::{View, ViewFuture, ViewHost, ViewInput, ViewSource};
 pub use keymap::{Builtin, KeyMap};
 pub use model::{ViewModel, Window, row_json};
+pub use pages::{Pages, page_not_shown};
 pub use remote::{Confirmation, Remote, ViewEvent};
 pub use tabkeys::tab_chord;
 pub use ui::{Appearance, COLOR_NAMES, GlobalKeys, NO_PACKAGES, Theme, UiConfig};

@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 use vett_sdk::protocol::{Surface, ViewContext};
 use vett_ui::{
     Model, Page, TableOpts, ViewState, block, button, card, col, counts, detail_open, draft_wizard,
-    empty, field_spec, fill, form, grid, kv, len, link, markdown, nothing, num, open, open_tab,
-    page, pair, progress_bar, prune, s, table, text, title, toolbar, with_toolbar,
+    empty, field_spec, fill, form, grid, kv, len, link, markdown, nothing, num, open, page, pair,
+    progress_bar, prune, s, table, text, title, toolbar, with_toolbar,
 };
 
 use crate::commands::{edit_values, task_values};
@@ -420,7 +420,6 @@ fn github(r: &Value) -> Option<Value> {
 fn milestone_actions(view: &ViewContext) -> Option<Value> {
     let r = Model::of(view).focused()?;
     let mut items = vec![
-        button("Items", open_tab(ITEMS)),
         button("Edit", open(view, "edit", edit_values(r))),
         button("New issue", open(view, "issue", json!({}))),
     ];
@@ -519,16 +518,12 @@ pub(crate) fn render(view: &ViewContext) -> Option<Value> {
         item_hints: (!gui).then(|| model.focused().is_some()),
         ..Page::default()
     });
-    let top = gui
+    let top = (gui && milestones)
         .then(|| {
-            toolbar(vec![if milestones {
-                primary(
-                    "New milestone",
-                    open(view, "new", json!({ "bump": "minor" })),
-                )
-            } else {
-                button("Milestones", open_tab(MILESTONES))
-            }])
+            toolbar(vec![primary(
+                "New milestone",
+                open(view, "new", json!({ "bump": "minor" })),
+            )])
         })
         .flatten();
     Some(prune(with_toolbar(top, body)))

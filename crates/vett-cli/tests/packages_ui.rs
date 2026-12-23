@@ -249,6 +249,19 @@ fn fakes(repo: &str) -> Fakes {
     }
 }
 
+const EVERY_PAGE: [&str; 10] = [
+    "dashboard:projects",
+    "tasks:tasks",
+    "prs:prs",
+    "worktrees:worktrees",
+    "builds:builds",
+    "milestones:milestones",
+    "milestones:items",
+    "reviews:requests",
+    "reviews:runs",
+    "settings:settings",
+];
+
 #[tokio::test(flavor = "multi_thread")]
 #[allow(clippy::too_many_lines, reason = "one session, start to finish")]
 async fn first_party_packages_work_from_rows_to_a_posted_review() {
@@ -308,7 +321,8 @@ async fn first_party_packages_work_from_rows_to_a_posted_review() {
         let p = packages.packages.iter().find(|p| p.name == name).unwrap();
         assert_eq!(p.state, vett_api::PackageState::Running, "{p:?}");
     }
-    assert_eq!(packages.diagnostics.len(), 1, "{:?}", packages.diagnostics);
+    // The mistake, and that the file is in the earlier spelling.
+    assert_eq!(packages.diagnostics.len(), 2, "{:?}", packages.diagnostics);
     assert!(
         packages.diagnostics[0].contains("no action `row:no_such_thing`"),
         "{:?}",
@@ -318,7 +332,7 @@ async fn first_party_packages_work_from_rows_to_a_posted_review() {
     let deadline = Instant::now() + Duration::from_secs(20);
     let keymaps = loop {
         let text = std::fs::read_to_string(paths.config_dir.join("keymaps.ron")).unwrap();
-        if text.contains("\"prs:row\"") {
+        if text.contains("\"page:prs:prs\"") {
             break text;
         }
         assert!(Instant::now() < deadline, "no defaults added: {text}");
@@ -327,7 +341,17 @@ async fn first_party_packages_work_from_rows_to_a_posted_review() {
     assert!(keymaps.contains("Follow up {row.pr}"), "theirs kept");
 
     let mut ui = Ui::open(&paths, client).await;
-    let out = ui.app.switch(&TabId::from("reviews")).await;
+    // Every page loads without being visited.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    for page in EVERY_PAGE {
+        let page = TabId::from(page);
+        while ui.app.tab(&page.0).is_none_or(|t| t.view.loading()) {
+            assert!(Instant::now() < deadline, "`{page}` did not load");
+            ui.pump().await;
+        }
+        assert_ne!(ui.app.active(), Some(&TabId::from("reviews:requests")));
+    }
+    let out = ui.app.switch(&TabId::from("reviews:requests")).await;
     ui.send(out).await;
 
     // Rows from the package, drawn by the package.
@@ -370,9 +394,9 @@ async fn first_party_packages_work_from_rows_to_a_posted_review() {
     ui.until(&["no `nothing`"]).await;
     ui.type_key('T').await;
     ui.until(&["Follow up", "#7"]).await;
-    assert_eq!(ui.app.active(), Some(&TabId::from("tasks")));
+    assert_eq!(ui.app.active(), Some(&TabId::from("tasks:tasks")));
     ui.press(KeyCode::Esc).await;
-    let out = ui.app.switch(&TabId::from("reviews")).await;
+    let out = ui.app.switch(&TabId::from("reviews:requests")).await;
     ui.send(out).await;
     ui.until(&["drafted"]).await;
 
@@ -394,15 +418,7 @@ async fn first_party_packages_work_from_rows_to_a_posted_review() {
     ui.until(&["posted"]).await;
 
     // Every tab draws without an error.
-    for tab in [
-        "dashboard",
-        "tasks",
-        "prs",
-        "worktrees",
-        "builds",
-        "milestones",
-        "settings",
-    ] {
+    for tab in EVERY_PAGE {
         let out = ui.app.switch(&TabId::from(tab)).await;
         ui.send(out).await;
         let deadline = Instant::now() + Duration::from_secs(30);
@@ -468,7 +484,7 @@ async fn a_wedged_package_never_blocks_the_ui() {
     let host = ExecutableHost::new(paths.clone());
     let runtime = serve(ports, &paths, host).await;
     let mut ui = Ui::open(&paths, vett_client::Client::new(paths.socket())).await;
-    let out = ui.app.switch(&TabId::from("slow")).await;
+    let out = ui.app.switch(&TabId::from("slow:slow")).await;
     ui.send(out).await;
 
     let started = Instant::now();

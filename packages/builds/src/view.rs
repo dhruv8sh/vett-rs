@@ -119,7 +119,7 @@ fn task_of(r: &Value) -> Value {
             ui::s(&r["short_id"])
         ));
     }
-    ui::open_tab_at("tasks", &format!("id:{}", ui::s(&r["task"])))
+    ui::open_tab_at("page:tasks:tasks", &format!("id:{}", ui::s(&r["task"])))
 }
 
 /// An RFC 3339 time to the second: `2026-12-22 19:54:16 UTC`.

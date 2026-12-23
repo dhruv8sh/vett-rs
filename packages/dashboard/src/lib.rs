@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 use vett_sdk::protocol::{Declaration, Error, ViewContext};
 use vett_sdk::{Host, Package};
 
-const TAB: &str = "dashboard";
+const TAB: &str = "projects";
 
 /// The package's `package.ron`, as vett installs it.
 pub const MANIFEST: &str = include_str!("../package.ron");

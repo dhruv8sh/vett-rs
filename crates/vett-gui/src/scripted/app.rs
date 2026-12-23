@@ -26,8 +26,6 @@ pub struct ScriptedApp {
     show_diagnostics: bool,
     /// The rail shows icons only.
     nav_collapsed: bool,
-    /// When the active tab last changed (egui time), for the body's fade-in.
-    switched_at: f64,
     /// The view area last reported.
     body_size: egui::Vec2,
 }
@@ -35,7 +33,6 @@ pub struct ScriptedApp {
 const NAV_WIDE: f32 = 208.0;
 const NAV_NARROW: f32 = 60.0;
 const NAV_ROW: f32 = 38.0;
-const FADE_SECS: f32 = 0.22;
 
 /// Ease out (cubic): fast start, soft landing.
 fn ease_out(t: f32) -> f32 {
@@ -53,7 +50,6 @@ impl ScriptedApp {
             forms: FormBuffers::default(),
             show_diagnostics: false,
             nav_collapsed: false,
-            switched_at: 0.0,
             body_size: egui::Vec2::ZERO,
         }
     }
@@ -68,9 +64,6 @@ impl ScriptedApp {
                 ToUi::Frame(f) => {
                     let switched = f.active != self.frame.active;
                     let query_changed = f.query != self.frame.query || switched;
-                    if switched {
-                        self.switched_at = ctx.input(|i| i.time);
-                    }
                     self.frame = *f;
                     if query_changed {
                         self.query.clone_from(&self.frame.query);
@@ -157,7 +150,7 @@ impl ScriptedApp {
             let y = ctx.animate_value_with_time(
                 egui::Id::unique("nav-pill"),
                 top + i as f32 * (NAV_ROW + 4.0),
-                0.18,
+                c::GLIDE_SECS,
             );
             let pill = egui::Rect::from_min_size(egui::pos2(left, y), egui::vec2(width, NAV_ROW));
             ui.painter().rect_filled(pill, 10.0, theme::bg3());
@@ -327,6 +320,11 @@ impl ScriptedApp {
                 });
             });
         });
+        let mut out = Vec::new();
+        render::page_switcher(ui, &self.frame, &mut out);
+        for c in out {
+            self.send(c);
+        }
         for p in &self.frame.problems {
             ui.add_space(6.0);
             c::alert(ui, c::Tone::Warning, p);
@@ -774,14 +772,6 @@ impl eframe::App for ScriptedApp {
             .show(ui, |ui| self.header(ui));
         self.diagnostics(ui);
         let now = ctx.input(|i| i.time);
-        #[allow(
-            clippy::cast_possible_truncation,
-            reason = "seconds since a tab switch"
-        )]
-        let fade = ease_out(((now - self.switched_at) as f32) / FADE_SECS);
-        if fade < 1.0 {
-            ctx.request_repaint();
-        }
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
@@ -794,10 +784,8 @@ impl eframe::App for ScriptedApp {
                     }),
             )
             .show(ui, |ui| {
-                ui.set_opacity(fade);
-                ui.add_space((1.0 - fade) * 10.0);
                 let size = ui.available_size().round();
-                if fade >= 1.0 && size != self.body_size {
+                if size != self.body_size {
                     self.body_size = size;
                     self.send(Command::Resize {
                         width: size.x,

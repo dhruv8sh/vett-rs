@@ -4,6 +4,11 @@
     binary: "vett-pkg-milestones",
     permissions: ["forge_read", "forge_write", "store_read", "store_write", "agent"],
     exports: ["new_milestone", "new_issue", "draft_issue"],
+    // What `tabs` in vett.ron places, as "page:milestones:id".
+    pages: [
+        (id: "milestones", title: "Milestones"),
+        (id: "items", title: "Items"),
+    ],
     // What keys (keymaps.ron) and other packages may use, as "milestones:context:name".
     actions: [
         (id: "row:items"),

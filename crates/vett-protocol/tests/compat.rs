@@ -135,6 +135,8 @@ fn surfaces_parse_and_filter() {
         shortcut: None,
         position: pos,
         parent: None,
+        tab_title: None,
+        page_title: None,
         schema: vett_protocol::Schema::default(),
         initial_query: String::new(),
     };

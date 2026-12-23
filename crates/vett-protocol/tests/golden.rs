@@ -148,6 +148,8 @@ fn welcome_and_catalogue() {
                 shortcut: None,
                 position: 10,
                 parent: None,
+                tab_title: None,
+                page_title: None,
                 schema: vett_protocol::Schema::default(),
                 initial_query: String::new(),
             }],

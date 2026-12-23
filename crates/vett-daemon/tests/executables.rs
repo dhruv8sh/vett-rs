@@ -158,7 +158,7 @@ impl H {
         confirmed: bool,
     ) -> (StatusCode, Value) {
         let body = json!({
-            "tab": "sh",
+            "tab": "sh:sh",
             "action": "run",
             "args": { "primitive": primitive, "primitive_args": args, "zz": 0 },
             "dry_run": dry_run,
@@ -178,11 +178,11 @@ async fn frontends_reach_packages_through_the_daemon() {
     assert_eq!(s, StatusCode::OK, "{b}");
     let p = &b["packages"][0];
     assert_eq!(p["state"], "running", "{b}");
-    assert_eq!(p["tabs"]["sh"]["title"], "Sh");
+    assert_eq!(p["tabs"]["sh:sh"]["title"], "Sh");
     assert_eq!(p["commands"][0]["keys"], json!(["g"]));
 
     let (s, b) = h
-        .call("POST", "/v1/packages/source", json!({ "tab": "sh" }))
+        .call("POST", "/v1/packages/source", json!({ "tab": "sh:sh" }))
         .await;
     assert_eq!((s, &b), (StatusCode::OK, &json!([{ "id": "one" }])));
 
@@ -288,7 +288,7 @@ async fn package_tabs_are_tab_models() {
     h.install("[\"forge_write\"]", "[]");
     let runtime = h.start().await;
     let models = runtime.loaded().models.clone();
-    let tab = TabId::from("sh");
+    let tab = TabId::from("sh:sh");
     assert!(models.tab(&tab).is_some(), "{:?}", runtime.diagnostics());
     models.refresh(&tab).await.unwrap();
     let snap = models.snapshot(&tab).unwrap();

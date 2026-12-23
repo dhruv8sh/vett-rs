@@ -57,7 +57,8 @@ pages: [
 
 Page ids are `[a-z][a-z0-9_-]*` and unique within the package. They must match the page
 specifications the binary declares; a difference is reported, and a page only one side knows
-is not loaded. A manifest without `pages` offers every page its binary declares.
+is not loaded. When none match, the binary is of another version: its own pages are shown and
+the diagnostics say to rebuild it. A manifest without `pages` offers every page its binary declares.
 
 ### vett.ron
 
@@ -256,8 +257,8 @@ Each step leaves vett working and is its own pull request.
 1. References and old spellings, with no visible change.
 2. Pages and layout: `pages`, `tabs`, the switcher and the switch keys.
 3. Panes and handed-out keys in `vett-ui` and the TUI, then each first-party package.
-4. The desktop app: the same switcher and panes. Until then it keeps the grouping it gets from
-   the catalogue, and moves between a tab's pages with the packages' own buttons and keys.
+4. The desktop app's panes. Its page switcher came with step 2: both frontends take the pages,
+   the keys that turn them and the pair shown from `vett_view::Pages`.
 
 ## 10. Testing
 

@@ -4,6 +4,10 @@
     binary: "vett-pkg-tasks",
     permissions: ["store_read", "store_write", "vcs_read", "vcs_write", "forge_read", "forge_write", "fs_read", "agent"],
     exports: ["new_task", "suggest_base", "sync_tasks"],
+    // What `tabs` in vett.ron places, as "page:tasks:id".
+    pages: [
+        (id: "tasks", title: "Tasks"),
+    ],
     // What keys (keymaps.ron) and other packages may use, as "tasks:context:name".
     actions: [
         (id: "page:close"),

@@ -332,7 +332,7 @@ fn task_of(r: &Value) -> Value {
     if empty(&r["task"]) {
         return ui::notify(format!("no task uses {}", s(&r["path"])));
     }
-    ui::open_tab_at("tasks", &format!("slug:{}", s(&r["task"])))
+    ui::open_tab_at("page:tasks:tasks", &format!("slug:{}", s(&r["task"])))
 }
 
 /// What the highlighted worktree can do (desktop).

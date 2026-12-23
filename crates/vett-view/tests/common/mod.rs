@@ -63,6 +63,8 @@ pub fn info(with_project: bool) -> TabInfo {
         shortcut: None,
         position: 0,
         parent: None,
+        tab_title: None,
+        page_title: None,
         schema: schema(with_project),
         initial_query: String::new(),
     }

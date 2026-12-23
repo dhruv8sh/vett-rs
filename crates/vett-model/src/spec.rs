@@ -44,6 +44,11 @@ pub struct TabSpec {
     /// The tab this is a sub-tab of (see `TabInfo::parent`).
     #[serde(default)]
     pub parent: Option<String>,
+    /// See `TabInfo::tab_title` and `TabInfo::page_title`; vett sets both from `vett.ron`.
+    #[serde(default)]
+    pub tab_title: Option<String>,
+    #[serde(default)]
+    pub page_title: Option<String>,
     #[serde(default = "default_surfaces")]
     pub surfaces: Vec<String>,
     #[serde(default = "default_key")]
@@ -440,6 +445,8 @@ impl Tab {
             shortcut: self.spec.shortcut.clone(),
             position: self.spec.position,
             parent: self.spec.parent.as_deref().map(TabId::from),
+            tab_title: self.spec.tab_title.clone(),
+            page_title: self.spec.page_title.clone(),
             schema: self.schema.clone(),
             initial_query: self.spec.initial_query.clone(),
         }

@@ -82,7 +82,7 @@ fn rows_come_from_the_forge() {
         })
     );
     host.take_calls();
-    let rows = host.source("milestone_items");
+    let rows = host.source("items");
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0]["id"], "o/demo#10");
     assert_eq!(rows[0]["blocked_by"], json!(["#11"]));
@@ -131,16 +131,12 @@ fn milestones_views_on_both_surfaces() {
 
     let gui = Screen::open(&mut host, "milestones", Surface::Gui);
     let tree = gui.render(&mut host).to_string();
-    for wanted in [
-        "New milestone",
-        "Items",
-        "New issue",
-        "Close",
-        "Open on GitHub",
-    ] {
+    for wanted in ["New milestone", "New issue", "Close", "Open on GitHub"] {
         assert!(tree.contains(wanted), "`{wanted}`: {tree}");
     }
     assert!(tree.contains(r#""type":"progress""#));
+    // The switcher of the tab goes there.
+    assert!(!tree.contains(r#""label":"Items""#), "{tree}");
 
     for surface in SURFACES {
         let mut v = Screen::open(&mut host, "milestones", surface);
@@ -172,7 +168,7 @@ fn milestone_keys() {
     assert_eq!(
         v.press(&mut host, "enter"),
         json!({
-            "open_tab": "milestone_items",
+            "open_tab": "page:milestones:items",
             "notify": "items of v1.0: filter with milestone:v1.0",
         })
     );
@@ -313,7 +309,7 @@ fn milestone_wizards_run_the_primitives() {
 #[test]
 fn item_views_on_both_surfaces() {
     let mut host = host();
-    let mut tui = Screen::open(&mut host, "milestone_items", Surface::Tui);
+    let mut tui = Screen::open(&mut host, "items", Surface::Tui);
     let screen = tui.text(&mut host);
     for wanted in [
         "Milestone items (2)",
@@ -331,18 +327,19 @@ fn item_views_on_both_surfaces() {
         assert!(screen.contains(wanted), "`{wanted}`:\n{screen}");
     }
 
-    let mut gui = Screen::open(&mut host, "milestone_items", Surface::Gui);
+    let mut gui = Screen::open(&mut host, "items", Surface::Gui);
     let tree = gui.render(&mut host).to_string();
-    for wanted in ["Issue o/demo#10", "Milestones", "Task", "Labels"] {
+    for wanted in ["Issue o/demo#10", "Task", "Labels"] {
         assert!(tree.contains(wanted), "`{wanted}`: {tree}");
     }
+    assert!(!tree.contains(r#""label":"Milestones""#), "{tree}");
     // A pull request has no task button.
     gui.focus("o/demo#12");
     let tree = gui.render(&mut host).to_string();
     assert!(!tree.contains(r#""label":"Task""#), "{tree}");
 
     for surface in SURFACES {
-        let mut v = Screen::open(&mut host, "milestone_items", surface);
+        let mut v = Screen::open(&mut host, "items", surface);
         for (key, heading) in [
             ("l", "Task for o/demo#10"),
             ("m", "Milestone of o/demo#10"),
@@ -358,8 +355,11 @@ fn item_views_on_both_surfaces() {
         }
     }
 
-    let mut v = Screen::open(&mut host, "milestone_items", Surface::Tui);
-    assert_eq!(v.press(&mut host, "M"), json!({ "open_tab": "milestones" }));
+    let mut v = Screen::open(&mut host, "items", Surface::Tui);
+    assert_eq!(
+        v.press(&mut host, "M"),
+        json!({ "open_tab": "page:milestones:milestones" })
+    );
     assert_eq!(
         v.press(&mut host, "o"),
         json!({ "open_url": "https://github.com/o/demo/issues/10" })
@@ -376,7 +376,7 @@ fn item_views_on_both_surfaces() {
 #[test]
 fn item_wizards_run_the_primitives() {
     let mut host = host();
-    let mut run = |key, values| drive(&mut host, "milestone_items", "o/demo#10", key, values).1;
+    let mut run = |key, values| drive(&mut host, "items", "o/demo#10", key, values).1;
     let one = |name: &str, args: Value| vec![(name.to_owned(), args)];
     assert_eq!(
         run("m", json!({ "milestone": "v2.0" })),

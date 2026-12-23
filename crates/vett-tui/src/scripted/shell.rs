@@ -24,8 +24,8 @@ use vett_protocol::{
     ServerMsg, Severity, Surface, TabId, TabInfo, Value,
 };
 use vett_view::{
-    Confirmation, Effect, FormField, Input, Move, Scope, TabView, UiConfig, ViewError, ViewEvent,
-    ViewHost,
+    Confirmation, Effect, Feeds, FormField, Input, Move, Pages, Scope, TabView, UiConfig,
+    ViewError, ViewEvent, ViewHost,
 };
 
 use super::form::{
@@ -35,7 +35,7 @@ use super::keys::key_name;
 use super::mouse::{self, Click, Hit};
 use super::render::{self, Ctx, Drawn};
 use super::widget::{FieldKind, FormFieldSpec, TuiWidget};
-use crate::theme::key_style;
+use crate::theme::{chosen_style, key_style};
 
 /// Builds the view host (again after a reload, so changed packages take effect).
 pub type HostFactory =
@@ -149,7 +149,7 @@ pub struct ScriptedApp {
     show_diagnostics: bool,
     tabs: BTreeMap<TabId, Tab>,
     active: Option<TabId>,
-    subscribed: Option<TabId>,
+    feeds: Feeds,
     mode: Mode,
     focus: Vec<String>,
     projects: Vec<String>,
@@ -183,7 +183,7 @@ impl ScriptedApp {
             show_diagnostics: false,
             tabs: BTreeMap::new(),
             active: None,
-            subscribed: None,
+            feeds: Feeds::default(),
             mode: Mode::Normal,
             focus: Vec::new(),
             projects: Vec::new(),
@@ -286,6 +286,16 @@ impl ScriptedApp {
         Some(self.catalogue.as_ref().map_or(a, |c| c.slot(a)).clone())
     }
 
+    /// The switcher between the pages of the active tab.
+    fn pages(&self) -> Pages {
+        let (Some(c), Some(a)) = (&self.catalogue, &self.active) else {
+            return Pages::default();
+        };
+        let used = self.active_tab().map(|t| t.view.key_help());
+        let used = used.unwrap_or_default();
+        Pages::of(c, a, &Surface::Tui, &self.ui.global, &used)
+    }
+
     /// The registered projects for the focus picker.
     pub fn set_projects(&mut self, projects: Vec<String>) {
         self.projects = projects;
@@ -335,7 +345,7 @@ impl ScriptedApp {
     ) -> Vec<Out> {
         let reconnect = self.catalogue.is_some();
         self.connected = true;
-        self.subscribed = None;
+        self.feeds.stop();
         self.diagnostics = diagnostics;
         if reconnect {
             self.say(NoticeKind::Success, "reconnected to the daemon");
@@ -346,7 +356,7 @@ impl ScriptedApp {
     /// The session ended; the runtime reconnects.
     pub fn disconnect(&mut self) {
         self.connected = false;
-        self.subscribed = None;
+        self.feeds.stop();
         self.pending.clear();
         if matches!(self.mode, Mode::Confirm { .. }) {
             self.mode = Mode::Normal;
@@ -354,9 +364,11 @@ impl ScriptedApp {
         self.say(NoticeKind::Error, "lost the daemon; reconnecting");
     }
 
-    /// Replaces the catalogue. With `reload`, the view host is rebuilt and every open tab
-    /// reopened (keeping its query), so changed packages take effect.
+    /// Replaces the catalogue and opens every tab that is not. With `reload`, the view host
+    /// is rebuilt and the open ones reopened (keeping their query), so changed packages take
+    /// effect.
     async fn apply_catalogue(&mut self, catalogue: Catalogue, reload: bool) -> Vec<Out> {
+        let first = self.catalogue.is_none();
         self.catalogue = Some(catalogue);
         let infos: BTreeMap<TabId, TabInfo> = self
             .all_tabs()
@@ -383,24 +395,25 @@ impl ScriptedApp {
                 }
             }
         }
-        let mut out = Vec::new();
-        if let Some(a) = &self.active
-            && !infos.contains_key(a)
-        {
-            if self.subscribed.as_ref() == Some(a) {
-                out.push(Out::Send(ClientMsg::Unsubscribe { tab: a.clone() }));
+        for (id, info) in &infos {
+            if !self.tabs.contains_key(id) {
+                let t = self.open_view(info.clone()).await;
+                self.tabs.insert(id.clone(), t);
             }
+        }
+        if self.active.as_ref().is_some_and(|a| !infos.contains_key(a)) {
             self.active = None;
-            self.subscribed = None;
         }
         let target = self
             .active
             .clone()
             .or_else(|| self.bar().first().map(|t| t.id.clone()));
+        let mut out = Vec::new();
         if let Some(t) = target {
-            // A reload (or reconnect) loses the daemon's subscription: subscribe again.
-            if reload {
-                self.subscribed = None;
+            // A new connection has no subscriptions, and a reload replaced the models.
+            if self.connected && (reload || first) {
+                let pages: Vec<TabId> = self.all_tabs().iter().map(|t| t.id.clone()).collect();
+                out.extend(self.feeds.restart(&t, pages).into_iter().map(Out::Send));
             }
             out.extend(self.switch(&t).await);
         }
@@ -426,7 +439,7 @@ impl ScriptedApp {
     /// Makes `id` the active tab: opens it if needed, moves the subscription.
     pub async fn switch(&mut self, id: &TabId) -> Vec<Out> {
         let Some(info) = self.all_tabs().into_iter().find(|t| &t.id == id).cloned() else {
-            self.say(NoticeKind::Error, format!("no tab `{id}`"));
+            self.say(NoticeKind::Error, vett_view::page_not_shown(&id.0));
             return Vec::new();
         };
         if !self.tabs.contains_key(id) {
@@ -435,14 +448,11 @@ impl ScriptedApp {
         }
         self.active = Some(id.clone());
         self.mode = Mode::Normal;
-        let mut out = Vec::new();
-        if self.connected && self.subscribed.as_ref() != Some(id) {
-            if let Some(old) = self.subscribed.take() {
-                out.push(Out::Send(ClientMsg::Unsubscribe { tab: old }));
-            }
-            out.push(Out::Send(ClientMsg::Subscribe { tab: id.clone() }));
-            self.subscribed = Some(id.clone());
-        }
+        let out = if self.connected {
+            self.feeds.show(id).into_iter().map(Out::Send).collect()
+        } else {
+            Vec::new()
+        };
         self.refresh().await;
         out
     }
@@ -519,6 +529,7 @@ impl ScriptedApp {
                 let id = s.tab.clone();
                 if let Some(t) = self.tabs.get_mut(&id) {
                     t.view.apply_snapshot(s);
+                    out.extend(self.let_go_if_loaded(&id));
                     self.refresh_if_active(&id).await;
                     out.extend(self.run_pending_command().await);
                 }
@@ -532,6 +543,7 @@ impl ScriptedApp {
                             out.push(Out::Send(ClientMsg::Resync { tab: id }));
                         }
                     } else {
+                        out.extend(self.let_go_if_loaded(&id));
                         self.refresh_if_active(&id).await;
                         out.extend(self.run_pending_command().await);
                     }
@@ -608,6 +620,14 @@ impl ScriptedApp {
                 Vec::new()
             }
         }
+    }
+
+    /// Ends the subscription of a page that only loaded in the background.
+    fn let_go_if_loaded(&mut self, id: &TabId) -> Option<Out> {
+        if self.tabs.get(id)?.view.loading() {
+            return None;
+        }
+        self.feeds.has_loaded(id).map(Out::Send)
     }
 
     /// Runs the command a package asked for once its tab has rows.
@@ -921,6 +941,9 @@ impl ScriptedApp {
                 (Some(i), false) => (i + n - 1) % n,
             };
             return self.switch(&bar[i].clone()).await;
+        }
+        if let Some(page) = self.pages().go(name, global).cloned() {
+            return self.switch(&page).await;
         }
         if is(&global.focus_projects) {
             let items = self
@@ -1565,8 +1588,12 @@ impl ScriptedApp {
     pub fn draw(&self, frame: &mut Frame<'_>) -> Drawn {
         let area = frame.area();
         let query = self.query_line();
-        let [bar, body, qline, status] = Layout::vertical([
+        let pages = self.pages();
+        let several = !pages.pages.is_empty();
+        let [bar, switcher, _margin, body, qline, status] = Layout::vertical([
             Constraint::Length(1),
+            Constraint::Length(u16::from(several)),
+            Constraint::Length(u16::from(several && area.height >= ROOMY)),
             Constraint::Fill(1),
             Constraint::Length(u16::from(query.is_some())),
             Constraint::Length(1),
@@ -1574,6 +1601,8 @@ impl ScriptedApp {
         .areas(area);
         let mut drawn = Drawn::default();
         frame.render_widget(self.bar_line(bar, &mut drawn), bar);
+        let band = self.page_line(pages, switcher, &mut drawn);
+        frame.render_widget(Paragraph::new(band).style(chosen_style()), switcher);
         drawn.body = body;
         self.draw_body(frame, body, &mut drawn);
         if let Some(q) = query {
@@ -1799,6 +1828,10 @@ impl ScriptedApp {
                 [first(&g.next_tab), first(&g.prev_tab)].join("/"),
                 "next / previous tab",
             ),
+            (
+                self.pages().keys.unwrap_or_default(),
+                "previous / next page of the tab",
+            ),
             ("ctrl+1-9 (or alt+)".into(), "go to tab"),
             (
                 "ctrl+<letter> (or alt+)".into(),
@@ -1854,13 +1887,20 @@ impl ScriptedApp {
         let bar = self.bar();
         let active = self.active_slot();
         let at = bar.iter().position(|t| Some(&t.id) == active.as_ref());
+        let several: Vec<bool> = bar
+            .iter()
+            .map(|t| {
+                let c = self.catalogue.as_ref();
+                c.is_some_and(|c| c.pages(&t.id, &Surface::Tui).len() > 1)
+            })
+            .collect();
         // The status after the tabs keeps its room, up to half the line.
         let room = usize::from(area.width).saturating_sub(after.min(usize::from(area.width) / 2));
-        for (t, label) in bar.iter().zip(tab_labels(&bar, at, room)) {
+        for (t, label) in bar.iter().zip(tab_labels(&bar, &several, at, room)) {
             let s = Span::from(label);
             hit(&s, Click::Tab(t.id.clone()));
             spans.push(if Some(&t.id) == self.active_slot().as_ref() {
-                s.bold().reversed()
+                s.style(chosen_style()).bold()
             } else {
                 s
             });
@@ -1876,6 +1916,63 @@ impl ScriptedApp {
             spans.push(Span::from(" ● offline").red());
         }
         Line::from(spans)
+    }
+
+    /// The pages of the active tab and the keys that turn them: a band in the colour of the
+    /// tab above, the page shown cut out of it.
+    fn page_line(&self, pages: Pages, area: Rect, drawn: &mut Drawn) -> Line<'static> {
+        let n = pages.pages.len();
+        let names: Vec<(TabId, String)> = pages
+            .pages
+            .into_iter()
+            .enumerate()
+            .map(|(i, (id, name))| {
+                let view = self.tabs.get(&id).map(|t| &t.view);
+                let count = view.filter(|v| !v.loading()).map(|v| v.rows().len());
+                let count = count.map(|c| format!(" ({c})")).unwrap_or_default();
+                (id, format!("{} {name}{count}", i + 1))
+            })
+            .collect();
+        let keys = pages.keys.unwrap_or_default();
+        let hint = match (keys.is_empty(), pages.digits) {
+            (true, _) => String::new(),
+            (_, true) => format!("{keys} or 1-{}  switch page", n.min(9)),
+            (_, false) => format!("{keys}  switch page"),
+        };
+        let width = |s: &str| Span::from(s).width();
+        let room = usize::from(area.width);
+        let of = |pad: usize| {
+            let names = names.iter().map(|(_, s)| width(s) + 2 * pad + 1);
+            pad + names.sum::<usize>()
+        };
+        // The words go first where it is narrow, then the space around the names.
+        let (pad, hint) = if of(PAGE_PAD) + width(&hint) + PAGE_PAD <= room {
+            (PAGE_PAD, hint)
+        } else {
+            (1, keys)
+        };
+        let space = |n: usize| " ".repeat(n);
+        let mut spans = vec![Span::from(space(pad))];
+        let mut x = area.x.saturating_add(u16::try_from(pad).unwrap_or(0));
+        for (i, (id, name)) in names.iter().enumerate() {
+            let s = Span::from(format!("{0}{name}{0}", space(pad)));
+            let w = u16::try_from(s.width()).unwrap_or(u16::MAX);
+            drawn.hit(
+                Rect::new(x, area.y, w, 1).intersection(area),
+                Click::Tab(id.clone()),
+            );
+            x = x.saturating_add(w).saturating_add(1);
+            spans.push(if i == pages.shown {
+                s.not_reversed().bold()
+            } else {
+                s
+            });
+            spans.push(Span::from(" "));
+        }
+        let gap = room.saturating_sub(of(pad) + width(&hint) + pad);
+        spans.push(Span::from(space(gap)));
+        spans.push(Span::from(hint));
+        Line::from(spans).style(chosen_style())
     }
 
     fn draw_body(&self, frame: &mut Frame<'_>, area: Rect, drawn: &mut Drawn) {
@@ -2021,22 +2118,38 @@ impl ScriptedApp {
     }
 }
 
+/// Cells around each name in the page switcher.
+const PAGE_PAD: usize = 3;
+/// A terminal this high has a line to spare under the page switcher.
+const ROOMY: u16 = 20;
+
 /// A heading of the help screen and its `(key, help)` pairs.
 type HelpSection = (Option<String>, Vec<(String, String)>);
 
 /// The bar's labels in `room` cells, so that every tab stays on screen: in full, then
 /// without the shortcuts, then with the inactive titles cut ever shorter, down to their
-/// numbers. The `active` tab keeps its title.
-fn tab_labels(tabs: &[&TabInfo], active: Option<usize>, room: usize) -> Vec<String> {
+/// numbers. The `active` tab keeps its title. In full, `▾` marks a tab of `several` pages.
+fn tab_labels(
+    tabs: &[&TabInfo],
+    several: &[bool],
+    active: Option<usize>,
+    room: usize,
+) -> Vec<String> {
     let full = |shortcuts: bool| -> Vec<String> {
         tabs.iter()
             .enumerate()
-            .map(|(i, t)| match &t.shortcut {
-                Some(s) if shortcuts && !s.contains(' ') => {
-                    format!(" {} {} (^{s}) ", i + 1, t.title)
+            .map(|(i, t)| {
+                let more = if several.get(i) == Some(&true) {
+                    " ▾"
+                } else {
+                    ""
+                };
+                let name = format!("{} {}{more}", i + 1, t.bar_name());
+                match &t.shortcut {
+                    Some(s) if shortcuts && !s.contains(' ') => format!(" {name} (^{s}) "),
+                    Some(s) if shortcuts => format!(" {name} ({s}) "),
+                    _ => format!(" {name} "),
                 }
-                Some(s) if shortcuts => format!(" {} {} ({s}) ", i + 1, t.title),
-                _ => format!(" {} {} ", i + 1, t.title),
             })
             .collect()
     };
@@ -2053,18 +2166,18 @@ fn tab_labels(tabs: &[&TabInfo], active: Option<usize>, room: usize) -> Vec<Stri
             return labels;
         }
     }
-    let longest = tabs.iter().map(|t| t.title.chars().count()).max();
+    let longest = tabs.iter().map(|t| t.bar_name().chars().count()).max();
     let cut = |keep: usize| -> Vec<String> {
         tabs.iter()
             .enumerate()
             .map(|(i, t)| {
                 let n = i + 1;
-                if Some(i) == active || t.title.chars().count() <= keep {
-                    format!(" {n} {} ", t.title)
+                if Some(i) == active || t.bar_name().chars().count() <= keep {
+                    format!(" {n} {} ", t.bar_name())
                 } else if keep == 0 {
                     format!(" {n} ")
                 } else {
-                    let head: String = t.title.chars().take(keep).collect();
+                    let head: String = t.bar_name().chars().take(keep).collect();
                     format!(" {n} {}… ", head.trim_end())
                 }
             })

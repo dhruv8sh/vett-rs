@@ -56,7 +56,7 @@ fn host() -> FakeHost {
 }
 
 fn open(host: &mut FakeHost, surface: Surface) -> Screen {
-    Screen::open(host, "dashboard", surface)
+    Screen::open(host, "projects", surface)
 }
 
 fn has(text: &str, wanted: &[&str]) {
@@ -80,7 +80,7 @@ fn declaration_is_complete() {
 #[test]
 fn rows_and_summary() {
     let mut host = host();
-    let rows = host.source("dashboard");
+    let rows = host.source("projects");
     assert_eq!(rows[0]["project"], "site");
     assert_eq!(rows[0]["health"], "idle");
     assert!(rows[0].get("url").is_none(), "no repository, no link");
@@ -100,7 +100,7 @@ fn rows_and_summary() {
     assert!(calls.contains(&("cost.summary".into(), json!({"project": "vett"}))));
     assert!(calls.contains(&("project.list".into(), Value::Null)));
 
-    let s = host.summary("dashboard", &rows);
+    let s = host.summary("projects", &rows);
     assert_eq!(s["totals"]["projects"], 2);
     assert_eq!(s["totals"]["tasks"], 2);
     assert_eq!(s["totals"]["cost_week"], 38.0);
@@ -233,7 +233,7 @@ fn wizards_actions_and_results() {
     );
     host.take_calls();
     host.action(
-        "dashboard",
+        "projects",
         &sent.action,
         screen.action_input(&sent.rows),
         sent.args,
@@ -254,14 +254,14 @@ fn wizards_actions_and_results() {
 
     screen.press(&mut host, "A");
     let sent = screen.submit(&mut host, "add_project", json!({"path": "/src/new"}));
-    host.action("dashboard", &sent.action, Vec::new(), sent.args)
+    host.action("projects", &sent.action, Vec::new(), sent.args)
         .unwrap();
     assert_eq!(
         host.take_calls(),
         [("project.register".to_owned(), json!({"path": "/src/new"}))]
     );
     assert!(
-        host.action("dashboard", "add", Vec::new(), json!({"path": ""}))
+        host.action("projects", "add", Vec::new(), json!({"path": ""}))
             .is_err()
     );
     let failed = host.action_result(
@@ -284,7 +284,7 @@ fn wizards_actions_and_results() {
     host.take_calls();
     for (action, primitive) in [("remove", "project.remove"), ("sync", "task.sync_prs")] {
         host.action(
-            "dashboard",
+            "projects",
             action,
             screen.action_input(&["p2".to_owned()]),
             Value::Null,

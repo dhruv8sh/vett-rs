@@ -14,6 +14,7 @@ pub mod files;
 pub mod first_party;
 mod host;
 pub mod install;
+mod layout;
 mod process;
 mod reference;
 mod ron_edit;

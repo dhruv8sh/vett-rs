@@ -301,6 +301,8 @@ pub fn tab_info() -> impl Strategy<Value = TabInfo> {
                 shortcut,
                 position,
                 parent: None,
+                tab_title: None,
+                page_title: None,
                 schema: vett_protocol::Schema::default(),
                 initial_query: String::new(),
             },

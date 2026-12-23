@@ -5,11 +5,10 @@ use vett_sdk::protocol::{Surface, ViewContext};
 use vett_ui::{
     Model, Page, TableOpts, ViewState, block, button, col, counts, detail_open, empty, field_spec,
     fill, form, kv, len, link, markdown, nothing, num, page, pair, prune, s, table, text, title,
-    toolbar, truthy, v, with_toolbar,
+    toolbar, truthy, v,
 };
 
 use crate::keys::{edit_request_draft, postable};
-use crate::{REQUESTS, RUNS};
 
 const EFFORTS: [&str; 5] = ["", "low", "medium", "high", "max"];
 const PRIORITIES: [&str; 5] = ["", "urgent", "high", "normal", "low"];
@@ -303,16 +302,14 @@ fn table_of(view: &ViewContext, none: &str, beside: &[&str]) -> Value {
     block(Some(&title(model, model.query())), table(&none, opts), None)
 }
 
-/// The layout both tabs share, with the desktop's button to the other tab.
-fn layout(view: &ViewContext, mut page_of: Page, other: (&str, &str)) -> Value {
+/// The layout both pages share.
+fn layout(view: &ViewContext, mut page_of: Page) -> Value {
     let model = Model::of(view);
-    let gui = view.surface == Surface::Gui;
-    if !gui {
+    if view.surface == Surface::Tui {
         page_of.actions = None;
         page_of.item_hints = Some(model.focused().is_some());
     }
-    let bar = gui.then(|| toolbar(vec![button(other.0, json!({ "open_tab": other.1 }))]));
-    prune(with_toolbar(bar.flatten(), page(page_of)))
+    prune(page(page_of))
 }
 
 pub(crate) fn requests(view: &ViewContext) -> Value {
@@ -342,7 +339,6 @@ pub(crate) fn requests(view: &ViewContext) -> Value {
             wizard,
             ..Page::default()
         },
-        ("Runs", RUNS),
     )
 }
 
@@ -498,6 +494,5 @@ pub(crate) fn runs(view: &ViewContext) -> Value {
             wizard,
             ..Page::default()
         },
-        ("Requests", REQUESTS),
     )
 }

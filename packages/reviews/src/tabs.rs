@@ -103,7 +103,6 @@ fn runs() -> Value {
         "title": "Review runs",
         "icon": "agent",
         "position": 31,
-        "parent": REQUESTS,
         "key": "id",
         "fields": [
             text("short_id"),

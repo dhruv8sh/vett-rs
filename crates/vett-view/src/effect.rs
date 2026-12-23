@@ -108,11 +108,16 @@ pub(crate) struct Parsed {
     pub effects: Vec<Effect>,
 }
 
-/// `open_tab = "tab"` or `open_tab = { tab, query }`.
+/// A page as frontends name it: `page:prs:prs` is `prs:prs`.
+fn page_id(tab: &str) -> String {
+    tab.strip_prefix("page:").unwrap_or(tab).to_owned()
+}
+
+/// `open_tab = "page:package:page"` or `open_tab = { tab, query }`.
 fn parse_open_tab(v: Option<&Json>) -> Result<Option<Effect>, String> {
     match v {
         None | Some(Json::Null) => Ok(None),
-        Some(Json::String(t)) => Ok(Some(Effect::OpenTab(t.clone()))),
+        Some(Json::String(t)) => Ok(Some(Effect::OpenTab(page_id(t)))),
         Some(Json::Object(o)) => {
             let tab = text(o, "tab")?.ok_or("`open_tab.tab` is required")?;
             let query = text(o, "query")?.unwrap_or_default();
@@ -121,7 +126,10 @@ fn parse_open_tab(v: Option<&Json>) -> Result<Option<Effect>, String> {
                     "unknown `open_tab` key `{k}`; use `tab` and `query`"
                 ));
             }
-            Ok(Some(Effect::OpenTabQuery { tab, query }))
+            Ok(Some(Effect::OpenTabQuery {
+                tab: page_id(&tab),
+                query,
+            }))
         }
         Some(other) => Err(format!(
             "`open_tab` must be a tab id or {{ tab, query }}, got {}",

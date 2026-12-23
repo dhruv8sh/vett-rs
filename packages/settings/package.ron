@@ -5,6 +5,10 @@
     // `exec`: settings such as `apps.editor` name programs to run.
     permissions: ["store_read", "store_write", "exec"],
     exports: [],
+    // What `tabs` in vett.ron places, as "page:settings:id".
+    pages: [
+        (id: "settings", title: "Settings"),
+    ],
     // What keys (keymaps.ron) and other packages may use, as "settings:context:name".
     actions: [
         (id: "page:prev"),

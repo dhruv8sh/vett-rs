@@ -86,6 +86,8 @@ fn info(id: &str, position: i32) -> TabInfo {
         shortcut: None,
         position,
         parent: None,
+        tab_title: None,
+        page_title: None,
         schema: Schema::new(vec![
             Field::new("name", SchemaKind::Text).text(),
             Field::new("project", SchemaKind::Text),
@@ -359,12 +361,7 @@ fn tabs() -> Vec<TabInfo> {
 async fn connected() -> Harness {
     let mut h = harness().await;
     let out = h.app.connect(catalogue(1, tabs()), Vec::new()).await;
-    assert_eq!(
-        out,
-        [Out::Send(ClientMsg::Subscribe {
-            tab: "items".into()
-        })]
-    );
+    assert_eq!(subscribed(&out), ["items", "other", "new", "broken"]);
     h.app
         .server(ServerMsg::Snapshot(snap(
             "items",
@@ -1245,6 +1242,17 @@ async fn connecting_subscribes_the_first_tab_and_draws_it() {
 #[tokio::test]
 async fn switching_tabs_moves_the_subscription() {
     let mut h = connected().await;
+    let out = h
+        .app
+        .server(ServerMsg::Snapshot(snap("other", 1, vec![])))
+        .await;
+    assert_eq!(
+        sent(&out),
+        [&ClientMsg::Unsubscribe {
+            tab: "other".into()
+        }],
+        "a page in the background is let go once it loaded"
+    );
     let out = h.app.key(ctrl('2')).await;
     assert_eq!(
         sent(&out),
@@ -1489,9 +1497,13 @@ async fn local_effects_reach_the_runtime() {
     assert_eq!(h.app.notice().unwrap().text, "hello");
     let out = h.app.key(key('o')).await;
     assert_eq!(h.app.active(), Some(&TabId::from("other")));
-    assert!(sent(&out).contains(&&ClientMsg::Subscribe {
-        tab: "other".into()
-    }));
+    assert_eq!(
+        sent(&out),
+        [&ClientMsg::Unsubscribe {
+            tab: "items".into()
+        }],
+        "`other` is loading since the start"
+    );
     assert_eq!(h.app.key(key('q')).await, [Out::Quit]);
     assert!(h.app.quit());
 }
@@ -1588,12 +1600,7 @@ async fn reload_rebuilds_views_and_resubscribes() {
         .app
         .server(ServerMsg::Catalogue(catalogue(2, tabs())))
         .await;
-    assert_eq!(
-        sent(&out),
-        [&ClientMsg::Subscribe {
-            tab: "items".into()
-        }]
-    );
+    assert_eq!(subscribed(&out), ["items", "other", "new", "broken"]);
     assert_eq!(h.app.notice().unwrap().text, "packages reloaded");
     assert_eq!(h.app.active_tab().unwrap().view.query(), "a", "query kept");
     let (buf, _) = app_screen(&h.app, 40, 6);
@@ -1615,14 +1622,9 @@ async fn removed_tabs_close_and_the_first_takes_over() {
         .await;
     assert_eq!(
         sent(&out),
-        [
-            &ClientMsg::Unsubscribe {
-                tab: "items".into()
-            },
-            &ClientMsg::Subscribe {
-                tab: "other".into()
-            }
-        ]
+        [&ClientMsg::Subscribe {
+            tab: "other".into()
+        }]
     );
     assert!(h.app.tab("items").is_none());
 }
@@ -1663,12 +1665,7 @@ async fn disconnect_and_reconnect_resubscribe() {
     // Keys still work offline but send nothing.
     nothing(&sent(&h.app.key(ctrl('2')).await));
     let out = h.app.connect(catalogue(1, tabs()), Vec::new()).await;
-    assert_eq!(
-        sent(&out),
-        [&ClientMsg::Subscribe {
-            tab: "other".into()
-        }]
-    );
+    assert_eq!(subscribed(&out), ["other", "items", "new", "broken"]);
     assert_eq!(h.app.notice().unwrap().text, "reconnected to the daemon");
 }
 
@@ -1931,7 +1928,7 @@ async fn open_tab_with_a_query_switches_and_filters() {
     let out = h.app.key(key('t')).await;
     assert_eq!(h.app.active(), Some(&TabId::from("items")));
     assert_eq!(h.app.active_tab().unwrap().view.query(), "project:alpha");
-    assert!(sent(&out).contains(&&ClientMsg::Subscribe {
+    assert!(!sent(&out).contains(&&ClientMsg::Unsubscribe {
         tab: "items".into()
     }));
 }
@@ -2785,4 +2782,155 @@ fn a_preview_reads_as_lines_without_empty_or_repeated_parts() {
             "      key: k1",
         ]
     );
+}
+
+// ------------------------------------------------------------------ pages of a tab
+
+/// A tab "Work" holding Items and Other, then New on its own.
+async fn paged() -> Harness {
+    let mut h = harness().await;
+    let first = TabInfo {
+        tab_title: Some("Work".into()),
+        ..info("items", 0)
+    };
+    let second = TabInfo {
+        parent: Some("items".into()),
+        page_title: Some("Rest".into()),
+        ..info("other", 1)
+    };
+    h.app
+        .connect(
+            catalogue(1, vec![first, second, info("new", 100)]),
+            Vec::new(),
+        )
+        .await;
+    h
+}
+
+#[tokio::test]
+async fn brackets_turn_the_pages_of_a_tab_and_tab_moves_on() {
+    let mut h = paged().await;
+    let mut press = async |k: KeyEvent| {
+        h.app.key(k).await;
+        h.app.active().unwrap().0.clone()
+    };
+    assert_eq!(press(key(']')).await, "other");
+    assert_eq!(press(key(']')).await, "items", "wraps around");
+    assert_eq!(press(key('[')).await, "other");
+    assert_eq!(press(key('}')).await, "items");
+    assert_eq!(press(key('{')).await, "other");
+    let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
+    assert_eq!(press(tab).await, "new");
+    assert_eq!(press(key(']')).await, "new", "a single page stays");
+}
+
+#[tokio::test]
+async fn the_page_switcher_shows_only_for_several_pages() {
+    let mut h = paged().await;
+    let (buf, _) = app_screen(&h.app, 100, 24);
+    // The bar marks the tab that holds pages, and only that one.
+    let bar = line_text(&buf, 0);
+    assert!(bar.contains("1 Work ▾") && bar.contains("2 New"), "{bar}");
+    assert_eq!(bar.matches('▾').count(), 1, "{bar}");
+    let line = line_text(&buf, 1);
+    for wanted in ["   1 Items   ", "   2 Rest   ", "[ ] or 1-2  switch page"] {
+        assert!(line.contains(wanted), "{wanted}: {line}");
+    }
+    // A band across the screen, with the page shown cut out of it.
+    let band = |x: u16| buf[(x, 1)].modifier.contains(Modifier::REVERSED);
+    let at = |text: &str| find_text(&buf, text).unwrap().0;
+    assert!(band(at("Rest")) && band(at("switch page")) && band(99));
+    assert!(!band(at("Items")));
+    assert_eq!(line_text(&buf, 2).trim(), "", "a margin below");
+    // A small terminal has no line to spare, nor a narrow one the words.
+    let (buf, _) = app_screen(&h.app, 30, 12);
+    assert_ne!(line_text(&buf, 2).trim(), "", "{}", screen(&buf));
+    let line = line_text(&buf, 1);
+    assert!(
+        line.contains("1 Items") && line.contains("2 Rest"),
+        "{line}"
+    );
+    assert!(line.contains("[ ]") && !line.contains("switch"), "{line}");
+    let click = MouseEventKind::Down(MouseButton::Left);
+    mouse_at(&mut h.app, click, "Rest", 1, KeyModifiers::NONE).await;
+    assert_eq!(h.app.active(), Some(&TabId::from("other")));
+
+    h.app.switch(&TabId::from("new")).await;
+    let (buf, _) = app_screen(&h.app, 100, 24);
+    assert!(!screen(&buf).contains("Rest"), "{}", screen(&buf));
+}
+
+#[tokio::test]
+async fn the_switcher_names_the_other_keys_when_the_page_uses_brackets() {
+    let mut h = app_over(tui(&[(
+        "items",
+        Fake::new(|_| Ok(table_and_hints())).keys(&[("]", "next panel")], |_, _| {
+            Ok(json!({ "notify": "panel" }))
+        }),
+    )]))
+    .await;
+    let second = TabInfo {
+        parent: Some("items".into()),
+        ..info("other", 1)
+    };
+    h.app
+        .connect(catalogue(1, vec![info("items", 0), second]), Vec::new())
+        .await;
+    let (buf, _) = app_screen(&h.app, 100, 24);
+    assert!(line_text(&buf, 1).contains("{ }"), "{}", screen(&buf));
+    h.app.key(key(']')).await;
+    assert_eq!(
+        h.app.active(),
+        Some(&TabId::from("items")),
+        "the page's key"
+    );
+    h.app.key(key('}')).await;
+    assert_eq!(h.app.active(), Some(&TabId::from("other")));
+}
+
+#[tokio::test]
+async fn digits_pick_a_page_of_the_tab() {
+    let mut h = paged().await;
+    h.app.key(key('2')).await;
+    assert_eq!(h.app.active(), Some(&TabId::from("other")));
+    h.app.key(key('9')).await;
+    assert_eq!(h.app.active(), Some(&TabId::from("other")), "no such page");
+    h.app.key(key('1')).await;
+    assert_eq!(h.app.active(), Some(&TabId::from("items")));
+}
+
+/// The pages `out` subscribes to, in order.
+fn subscribed(out: &[Out]) -> Vec<&str> {
+    sent(out)
+        .into_iter()
+        .filter_map(|m| match m {
+            ClientMsg::Subscribe { tab } => Some(tab.0.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_page_loaded_in_the_background_shows_its_rows_at_once() {
+    let mut h = connected().await;
+    let rows = vec![row("early", "alpha")];
+    h.app
+        .server(ServerMsg::Snapshot(snap("other", 1, rows)))
+        .await;
+    h.app.switch(&TabId::from("other")).await;
+    let (buf, _) = app_screen(&h.app, 80, 12);
+    assert!(screen(&buf).contains("early"), "{}", screen(&buf));
+}
+
+#[tokio::test]
+async fn the_switcher_counts_the_rows_of_loaded_pages() {
+    let mut h = paged().await;
+    let rows = vec![row("a", "p"), row("b", "p")];
+    h.app
+        .server(ServerMsg::Snapshot(snap("other", 1, rows)))
+        .await;
+    let (buf, _) = app_screen(&h.app, 100, 24);
+    let line = line_text(&buf, 1);
+    assert!(line.contains("2 Rest (2)"), "{line}");
+    assert!(!line.contains("Items ("), "still loading: {line}");
 }

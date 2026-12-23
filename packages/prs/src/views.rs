@@ -571,7 +571,7 @@ pub(crate) fn render(view: &ViewContext) -> Value {
 /// The Review runs tab, showing this PR's runs.
 fn review_runs(r: &Value) -> Value {
     let query = format!("repo:{} number:{}", cell(r, "repo"), cell(r, "number"));
-    open_tab_at("review_runs", &query)
+    open_tab_at("page:reviews:runs", &query)
 }
 
 /// Opens wizard `mode` on the highlighted PR.

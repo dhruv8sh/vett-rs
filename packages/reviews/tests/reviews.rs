@@ -302,7 +302,7 @@ fn other_request_keys() {
         s.press(&mut host, "o")["open_url"],
         "https://github.com/o/demo/pull/5"
     );
-    assert_eq!(s.press(&mut host, "J")["open_tab"], RUNS);
+    assert_eq!(s.press(&mut host, "J")["open_tab"], "page:reviews:runs");
     assert_eq!(s.press(&mut host, "y")["copy"], "feat-5");
     let mut none = Screen::with_rows(&host, REQUESTS, Surface::Tui, &[]);
     assert_eq!(none.press(&mut host, "s")["notify"], "no request selected");
@@ -397,7 +397,7 @@ fn run_keys_and_the_draft_editor() {
         s.press(&mut host, "d"),
         json!({ "notify": "enter opens the draft first" })
     );
-    assert_eq!(s.press(&mut host, "K")["open_tab"], REQUESTS);
+    assert_eq!(s.press(&mut host, "K")["open_tab"], "page:reviews:requests");
 
     s.press(&mut host, "enter");
     assert_eq!(s.state["mode"], "draft");
@@ -523,14 +523,7 @@ fn the_desktop_opens_the_pane_and_offers_post_for_a_draft() {
     assert!(json.contains("Review r300 · o/demo#5"), "{json}");
     assert_eq!(
         buttons(&tree),
-        [
-            "Runs",
-            "Start review",
-            "Edit draft",
-            "Post",
-            "Milestone",
-            "Labels"
-        ]
+        ["Start review", "Edit draft", "Post", "Milestone", "Labels"]
     );
     s.press(&mut host, "v");
     assert!(
@@ -554,13 +547,13 @@ fn the_desktop_opens_the_pane_and_offers_post_for_a_draft() {
     let mut runs = Screen::open(&mut host, RUNS, Surface::Gui);
     assert_eq!(
         buttons(&runs.render(&mut host)),
-        ["Requests", "Edit draft", "Post", "Delete"]
+        ["Edit draft", "Post", "Delete"]
     );
     runs.press(&mut host, "enter");
     assert!(runs.render(&mut host).to_string().contains("Save draft"));
     runs.press(&mut host, "esc");
     runs.focus("r302aaaa");
-    assert_eq!(buttons(&runs.render(&mut host)), ["Requests", "Cancel"]);
+    assert_eq!(buttons(&runs.render(&mut host)), ["Cancel"]);
 }
 
 /// A run that drafted after the row was drawn is not posted unseen.

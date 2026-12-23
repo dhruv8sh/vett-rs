@@ -32,6 +32,12 @@ pub struct TabInfo {
     /// parent's (which stays highlighted).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<TabId>,
+    /// The bar's name for the tab this page is the first of, when it is not `title`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_title: Option<String>,
+    /// The page switcher's name for this page, when it is not `title`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_title: Option<String>,
     /// The fields of the tab's rows, for filtering with `vett-query` on the client.
     #[serde(default, skip_serializing_if = "Schema::is_empty")]
     pub schema: Schema,
@@ -42,6 +48,16 @@ pub struct TabInfo {
 }
 
 impl TabInfo {
+    /// Its name in the tab bar.
+    pub fn bar_name(&self) -> &str {
+        self.tab_title.as_deref().unwrap_or(&self.title)
+    }
+
+    /// Its name among the pages of its tab.
+    pub fn page_name(&self) -> &str {
+        self.page_title.as_deref().unwrap_or(&self.title)
+    }
+
     /// Whether `surface` has a view for this tab.
     pub fn supports(&self, surface: &Surface) -> bool {
         self.surfaces.contains(surface)
@@ -75,6 +91,16 @@ impl Catalogue {
             .unwrap_or(id)
     }
 
+    /// The pages of the bar tab that `id` shows in, in order: the tab's first page, then its
+    /// sub-tabs.
+    pub fn pages(&self, id: &TabId, surface: &Surface) -> Vec<&TabInfo> {
+        let slot = self.slot(id);
+        self.for_surface(surface)
+            .into_iter()
+            .filter(|t| self.slot(&t.id) == slot)
+            .collect()
+    }
+
     /// Tabs `surface` can show (sub-tabs included), sorted by `position` then `id`.
     pub fn for_surface(&self, surface: &Surface) -> Vec<&TabInfo> {
         let mut v: Vec<&TabInfo> = self.tabs.iter().filter(|t| t.supports(surface)).collect();
@@ -97,6 +123,8 @@ mod sub_tab_tests {
             shortcut: None,
             position: 0,
             parent: parent.map(TabId::from),
+            tab_title: None,
+            page_title: None,
             schema: Schema::default(),
             initial_query: String::new(),
         }
@@ -117,5 +145,28 @@ mod sub_tab_tests {
         assert_eq!(c.for_surface(&Surface::Tui).len(), 2);
         assert_eq!(c.slot(&TabId::from("review_runs")).0, "reviews");
         assert_eq!(c.slot(&TabId::from("reviews")).0, "reviews");
+    }
+
+    #[test]
+    fn pages_are_those_of_the_tab_in_order() {
+        let at = |id: &str, parent, position| TabInfo {
+            position,
+            ..tab(id, parent)
+        };
+        let c = Catalogue {
+            tabs: vec![
+                at("z", Some("a"), 1),
+                at("b", Some("a"), 2),
+                at("a", None, 0),
+                at("alone", None, 100),
+            ],
+            rev: 1,
+        };
+        let id = |s: &str| TabId::from(s);
+        for of in ["a", "z", "b"] {
+            let pages = c.pages(&id(of), &Surface::Tui);
+            let ids: Vec<&str> = pages.iter().map(|t| t.id.0.as_str()).collect();
+            assert_eq!(ids, ["a", "z", "b"], "{of}");
+        }
     }
 }

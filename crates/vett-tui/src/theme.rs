@@ -60,3 +60,9 @@ pub fn badge_style(tone: Option<crate::scripted::Tone>) -> Style {
 pub fn key_style() -> Style {
     Style::new().fg(custom("accent").unwrap_or(Color::Cyan))
 }
+
+/// What is chosen among tabs, and the band of the pages that belong to it: the accent
+/// reversed, so the terminal's own background is the text.
+pub fn chosen_style() -> Style {
+    key_style().add_modifier(Modifier::REVERSED)
+}

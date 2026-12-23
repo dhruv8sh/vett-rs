@@ -75,7 +75,6 @@ fn items_spec() -> Value {
         "title": "Milestone items",
         "icon": "issue",
         "position": 61,
-        "parent": MILESTONES,
         "key": "id",
         "fields": [
             field("project", "text", json!({ "text": true })),
