@@ -243,6 +243,7 @@ async fn event_loop(
     let mut backoff = FIRST_BACKOFF;
     let mut retry_at = tokio::time::Instant::now();
     app.set_projects(projects(client).await);
+    app.set_components(remote.components().clone());
     loop {
         // The draw learns the table height; feed it back and redraw once if it changed.
         let mut learned = render::Drawn::default();

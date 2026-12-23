@@ -126,6 +126,8 @@ pub enum Call {
     },
     /// Answered with a widget tree.
     Render(ViewContext),
+    /// Draw a component of a page. Answered with [`FrameReply`].
+    Frame(Box<FrameRequest>),
     /// A key bound to `command` (see the keymap), answered with an effects object.
     Command {
         command: String,
@@ -184,6 +186,133 @@ pub enum Input {
     Key { key: String },
     Click { x: f32, y: f32, button: u8 },
     Scroll { x: f32, y: f32, delta: f32 },
+}
+
+/// The modifier keys held.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[allow(clippy::struct_excessive_bools, reason = "independent keys")]
+pub struct Mods {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub shift: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ctrl: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub alt: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub mac_cmd: bool,
+    /// The key of shortcuts: `ctrl`, or `cmd` on a Mac.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub command: bool,
+}
+
+/// Input on a component. Places are from its top left, in points or cells.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "on", rename_all = "snake_case")]
+pub enum FrameEvent {
+    Move {
+        x: f32,
+        y: f32,
+    },
+    /// The pointer left the component.
+    Leave,
+    Button {
+        x: f32,
+        y: f32,
+        /// 1 is the main one, 2 the secondary, 3 the middle.
+        button: u8,
+        down: bool,
+        #[serde(default)]
+        mods: Mods,
+    },
+    /// Turned by points on the desktop, by rows in the terminal; down is negative, as in
+    /// egui.
+    Wheel {
+        dx: f32,
+        dy: f32,
+        #[serde(default)]
+        mods: Mods,
+    },
+    /// `key` is egui's name on the desktop (`ArrowUp`), and as keys are written in
+    /// `keymaps.ron` in the terminal (`up`, `ctrl+s`), where `mods` is empty.
+    Key {
+        key: String,
+        down: bool,
+        #[serde(default)]
+        repeat: bool,
+        #[serde(default)]
+        mods: Mods,
+    },
+    Text {
+        text: String,
+    },
+    Paste {
+        text: String,
+    },
+    Copy,
+    Cut,
+}
+
+impl FrameEvent {
+    /// The modifiers held, where the event says.
+    pub fn mods(&self) -> Option<Mods> {
+        match self {
+            Self::Button { mods, .. } | Self::Wheel { mods, .. } | Self::Key { mods, .. } => {
+                Some(*mods)
+            }
+            _ => None,
+        }
+    }
+}
+
+/// One frame of a component. The package keeps what it needs between frames by `instance`,
+/// `tab` and `id`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FrameRequest {
+    pub tab: String,
+    /// The app that shows it.
+    pub instance: String,
+    /// The component, as the page's tree names it.
+    pub id: String,
+    pub surface: Surface,
+    /// The page. Left out while it is as in the frame before; an answer of `no_view` asks
+    /// for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<ViewContext>,
+    pub size: Size,
+    /// Pixels per point.
+    pub scale: f32,
+    /// Seconds, on a clock of the app's own.
+    pub time: f64,
+    /// The keyboard goes to it.
+    pub focused: bool,
+    /// The number of the picture the app has; 0 for none.
+    #[serde(default)]
+    pub have: u64,
+    #[serde(default)]
+    pub events: Vec<FrameEvent>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FrameReply {
+    pub number: u64,
+    /// A [`Picture`](crate::drawing::Picture) as text; none when it is the one the app has.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
+    /// As a command answers.
+    pub effects: Value,
+    /// Draw again after this many seconds, though nothing happens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repaint_after: Option<f32>,
+    /// The pointer over it: `hand`, `text`, ... or nothing.
+    pub cursor: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open_url: Option<String>,
+    /// It is being typed in.
+    pub wants_keys: bool,
 }
 
 /// What a package offers, from `init`. Its permissions and exported function names are in

@@ -6,6 +6,7 @@
 
 use serde::de::{self, Deserializer};
 use serde::{Deserialize, Serialize};
+pub use vett_api::drawing::CellRun;
 
 /// Operations one canvas may hold.
 pub const MAX_CANVAS_OPS: usize = 2048;
@@ -26,29 +27,6 @@ pub enum CanvasColor {
     Danger,
     Muted,
     Accent,
-}
-
-/// Styled text in a [`CanvasOp::Cells`] row. Colors are ratatui's names (`red`, `#rrggbb`,
-/// an index), so what a package drew into a buffer arrives as it was.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-#[allow(clippy::struct_excessive_bools, reason = "independent text attributes")]
-pub struct CellRun {
-    pub text: String,
-    #[serde(default)]
-    pub fg: Option<String>,
-    #[serde(default)]
-    pub bg: Option<String>,
-    #[serde(default)]
-    pub bold: bool,
-    #[serde(default)]
-    pub dim: bool,
-    #[serde(default)]
-    pub italic: bool,
-    #[serde(default)]
-    pub underlined: bool,
-    #[serde(default)]
-    pub reversed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -5829,6 +5829,7 @@ dependencies = [
  "vett-launch",
  "vett-paths",
  "vett-protocol",
+ "vett-sdk",
  "vett-view",
 ]
 
@@ -6086,6 +6087,7 @@ dependencies = [
 name = "vett-sdk"
 version = "0.4.1"
 dependencies = [
+ "egui",
  "ratatui",
  "serde",
  "serde_json",
@@ -6154,6 +6156,7 @@ dependencies = [
  "vett-launch",
  "vett-paths",
  "vett-protocol",
+ "vett-sdk",
  "vett-view",
 ]
 

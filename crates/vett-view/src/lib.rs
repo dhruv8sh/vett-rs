@@ -24,6 +24,7 @@
 //! [`TabView::form_set`] and [`TabView::form_submit`].
 
 mod canvas;
+mod components;
 mod effect;
 mod error;
 mod feeds;
@@ -45,6 +46,7 @@ pub use canvas::{
     CanvasColor, CanvasOp, CellRun, MAX_CANVAS_COORD, MAX_CANVAS_KEYS, MAX_CANVAS_OPS,
     MAX_CANVAS_TEXT, canvas_keys, canvas_ops,
 };
+pub use components::{Ask, Components, MIN_REPAINT, Place, Shown};
 pub use effect::{EFFECT_KEYS, Effect, Launch};
 pub use error::ViewError;
 pub use feeds::Feeds;

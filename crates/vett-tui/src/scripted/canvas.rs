@@ -4,6 +4,7 @@
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
+use vett_api::drawing::CellRow;
 use vett_view::{CanvasColor, CanvasOp, CellRun};
 
 use super::widget::Tone;
@@ -171,6 +172,19 @@ impl Cells<'_> {
                     self.put(i64::from(col), i64::from(row), symbol, style);
                 }
             }
+        }
+    }
+}
+
+/// The rows of a component; what does not fit is cut.
+pub fn rows(rows: &[CellRow], area: Rect, buf: &mut Buffer) {
+    let area = area.intersection(buf.area);
+    for row in rows.iter().filter(|r| r.y < area.height) {
+        let mut at = area.x;
+        for run in &row.runs {
+            let room = usize::from(area.right().saturating_sub(at));
+            let y = area.y + row.y;
+            (at, _) = buf.set_stringn(at, y, &run.text, room, run_style(run));
         }
     }
 }

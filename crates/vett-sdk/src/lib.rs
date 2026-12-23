@@ -5,12 +5,19 @@
 //! be re-entered while it waits for the host. Never write to stdout yourself; log to
 //! stderr.
 
+pub mod drawing;
+mod frames;
+#[cfg(feature = "egui")]
+pub mod gui;
 mod parts;
 pub mod protocol;
 mod runtime;
+pub mod testing;
 #[cfg(feature = "ratatui")]
 pub mod tui;
 
+#[cfg(feature = "egui")]
+pub use egui;
 #[cfg(feature = "ratatui")]
 pub use ratatui;
 

@@ -13,8 +13,11 @@ rust-version.workspace = true
 [features]
 # Draw views with ratatui: see `vett_sdk::tui`.
 ratatui = ["dep:ratatui"]
+# Draw desktop components with egui: see `vett_sdk::gui`.
+egui = ["dep:egui"]
 
 [dependencies]
+egui = { workspace = true, optional = true }
 ratatui = { workspace = true, optional = true, default-features = false }
 serde.workspace = true
 serde_json.workspace = true

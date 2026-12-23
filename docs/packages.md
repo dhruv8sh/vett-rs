@@ -425,8 +425,41 @@ succeeds, and takes the keys when it appears.
 `vett-ui` (`crates/vett-ui`) is what vett's own packages are built from, and is public API for
 yours: widgets (tables, forms, lists, layout, badges, overlays), view state and wizards,
 effects (notify, open a tab or URL, copy), draft-then-confirm, tab specifications and
-declared actions, and the canvas. Widgets take colour **roles** (`Role::Danger`), never
+declared actions, components and the canvas. Widgets take colour **roles** (`Role::Danger`), never
 colours. See the crate's documentation.
+
+### Components
+
+What the shared widgets cannot show, a package draws itself, once for each app:
+
+```rust
+// In `render`, for either app; the listed keys go to the component:
+component("graph", &["+", "-"])
+
+// Features `egui` and `ratatui` of `vett-sdk`:
+fn component(&self, _: &Host, id: &str, view: &ViewContext, ui: &mut egui::Ui)
+    -> Result<Value, Error>;
+fn cells(&self, _: &Host, id: &str, view: &ViewContext, cells: &mut tui::Cells<'_>)
+    -> Result<Value, Error>;
+```
+
+- **On the desktop** it is ordinary egui, from the re-exported `vett_sdk::egui`: buttons,
+  fields, scroll areas, hover, `request_repaint`. Take colours from
+  `vett_sdk::gui::style::DARK`; the person's theme replaces them. Images and fonts of your own
+  are refused.
+- **In the terminal** draw into `cells.buf` with ratatui. `cells.clicks()`, `keys()` and
+  `wheel()` are what happened since the last frame, `cells.memory` is kept until the next, and
+  `cells.wants_keys = true` gives the component every key but `ctrl+c` once it was clicked.
+  Use the terminal's own sixteen colours: RGB and indexed ones are refused.
+- Both answer with effects, as a command does, or `null`.
+- Both are called for every frame, pointer moves too, so they must not wait for anything: read
+  `view` and leave work to commands. The app never waits for them: it shows the last picture
+  meanwhile. Asking for an animation gives at most 60 frames a second.
+- egui's own state and `cells.memory` last until the component has not shown for five minutes
+  or the package restarts. Keep anything else in the view's state.
+- A frame may take 5 seconds and 8 MiB, and hold 65,536 points. One that fails shows its error
+  where the component is; the rest of the page keeps working.
+- To test one, use `vett_sdk::testing::Local`.
 
 ### Canvas
 

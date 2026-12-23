@@ -34,6 +34,12 @@ pub fn kv(pairs: Vec<Value>) -> Value {
     json!({ "type": "kv", "pairs": pairs })
 }
 
+/// What the package draws itself: `Package::component` on the desktop, `Package::cells` in the
+/// terminal. `keys` go to it while it shows.
+pub fn component(id: &str, keys: &[&str]) -> Value {
+    json!({ "type": "component", "id": id, "keys": keys })
+}
+
 pub fn block(title: Option<&str>, child: Value, tone: Option<&str>) -> Value {
     json!({ "type": "block", "title": title, "child": child, "tone": tone })
 }

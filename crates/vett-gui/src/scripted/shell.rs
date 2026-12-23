@@ -17,8 +17,8 @@ use vett_protocol::{
     RowId, ServerMsg, Severity, Surface, TabId, TabInfo,
 };
 use vett_view::{
-    Effect, Focus, FocusDialog, FocusStep, Input, KeyHelp, Launch, Move, Progress, Remote, TabView,
-    Theme, UiConfig, ViewEvent, ViewHost,
+    Components, Effect, Focus, FocusDialog, FocusStep, Input, KeyHelp, Launch, Move, Progress,
+    Remote, TabView, Theme, UiConfig, ViewEvent, ViewHost,
 };
 
 use super::launch::Launcher;
@@ -190,6 +190,8 @@ pub struct Frame {
     pub focus: Vec<String>,
     /// The name of the group they are.
     pub focus_group: Option<String>,
+    /// What the packages draw themselves.
+    pub components: Option<Components>,
     pub groups: Vec<FocusGroupDto>,
     pub toasts: Vec<Toast>,
     pub confirm: Option<Confirmation>,
@@ -220,6 +222,7 @@ impl Default for Frame {
             projects: Vec::new(),
             focus: Vec::new(),
             focus_group: None,
+            components: None,
             groups: Vec::new(),
             toasts: Vec::new(),
             confirm: None,
@@ -269,6 +272,8 @@ pub struct Shell {
     launches: Vec<Launch>,
     /// The daemon-backed views' connection; `None` in tests.
     remote: Option<Remote>,
+    /// What the packages draw themselves.
+    components: Option<Components>,
     /// Key bindings and theme.
     ui: UiConfig,
     /// What a confirmation without a token confirms.
@@ -281,6 +286,8 @@ pub struct Shell {
     popup_forms: Vec<String>,
     /// The keys the drawn canvases take.
     captured: Vec<String>,
+    /// The keys the drawn components take, each with its component.
+    component_keys: Vec<(String, String)>,
 }
 
 impl Shell {
@@ -314,17 +321,27 @@ impl Shell {
             effects: Vec::new(),
             open_tab: None,
             remote: None,
+            components: None,
             ui: UiConfig::default(),
             view_confirm: None,
             pending_command: None,
             running: Progress::default(),
             popup_forms: Vec::new(),
             captured: Vec::new(),
+            component_keys: Vec::new(),
         }
     }
 
     pub fn set_remote(&mut self, remote: Remote) {
+        // The window's thread has no runtime of its own.
+        let runtime = tokio::runtime::Handle::current();
+        self.components = Some(remote.components().on(runtime));
         self.remote = Some(remote);
+    }
+
+    #[cfg(test)]
+    pub fn set_components(&mut self, components: Components) {
+        self.components = Some(components);
     }
 
     /// Applies the person's key bindings and theme; reports what in them was ignored.
@@ -345,7 +362,8 @@ impl Shell {
     pub async fn view_event(&mut self, event: ViewEvent) {
         match event {
             // The next frame draws it.
-            ViewEvent::Redraw(_) => {}
+            // The window looks at the components for itself.
+            ViewEvent::Redraw(_) | ViewEvent::Drawn => {}
             ViewEvent::Invalidate(tab) => {
                 if let Some(r) = &self.remote {
                     r.invalidate(Some(&tab));
@@ -945,6 +963,12 @@ impl Shell {
         if key != "esc" && self.popup_busy() {
             return;
         }
+        if let Some((_, id)) = self.component_keys.iter().find(|(k, _)| k == key) {
+            if let (Some(components), Some(tab)) = (&self.components, &self.active) {
+                components.send(&tab.0, id, super::keys::event(key));
+            }
+            return;
+        }
         if self.captured.iter().any(|k| k == key) {
             self.canvas_input(Input::Key {
                 key: key.to_owned(),
@@ -1174,6 +1198,7 @@ impl Shell {
             focus: self.focus.projects.clone(),
             focus_group: self.focus.group.as_ref().map(|g| g.name.clone()),
             groups: self.groups.clone(),
+            components: self.components.clone(),
             toasts: self.toasts.clone(),
             confirm: self.confirm.clone(),
             overlay: self.overlay.clone(),
@@ -1193,6 +1218,7 @@ impl Shell {
                 f.body = Body::None;
             }
             self.captured.clear();
+            self.component_keys.clear();
             return f;
         };
         f.body = match v.render().await {
@@ -1216,6 +1242,7 @@ impl Shell {
                     f.forms.insert(id.to_owned(), v.form_values(id));
                 }
                 self.captured = tree.captured_keys();
+                self.component_keys = tree.component_keys();
                 self.popup_forms = tree.popup_forms().into_iter().map(str::to_owned).collect();
                 Body::Tree(tree)
             }

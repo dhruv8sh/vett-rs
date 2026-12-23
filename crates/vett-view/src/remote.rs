@@ -25,6 +25,7 @@ use vett_client::Client;
 use vett_engine::{ErrKind, PrimError};
 use vett_protocol::{Surface, TabId};
 
+use crate::components::{Ask, Components};
 use crate::focus::GroupChange;
 use crate::host::{View, ViewFuture, ViewInput, ViewSource};
 use crate::view::{KeyText, Scope};
@@ -63,6 +64,8 @@ pub enum ViewEvent {
     },
     /// Packages started, stopped or changed.
     Changed,
+    /// A component has something new to draw.
+    Drawn,
     /// The registered projects and the focus groups, as they are now.
     Projects {
         projects: Vec<String>,
@@ -127,6 +130,7 @@ struct Inner {
     epochs: Mutex<(u64, HashMap<String, u64>)>,
     /// What the views were last built from.
     shape: Mutex<String>,
+    components: Components,
 }
 
 fn sdk_surface(s: &Surface) -> vett_api::Surface {
@@ -159,6 +163,12 @@ impl Remote {
                 height: 24.0,
             },
         };
+        let asked = client.clone();
+        let ask: Ask = Arc::new(move |req| {
+            let client = asked.clone();
+            Box::pin(async move { client.package_frame(&req).await.map_err(|e| e.body()) })
+        });
+        let components = Components::new(sdk_surface(&surface), events.clone(), ask);
         let inner = Inner {
             client,
             render_grace: match surface {
@@ -170,8 +180,14 @@ impl Remote {
             size: Mutex::new(size),
             epochs: Mutex::default(),
             shape: Mutex::default(),
+            components,
         };
         (Self(Arc::new(inner)), rx)
+    }
+
+    /// What the packages draw themselves.
+    pub fn components(&self) -> &Components {
+        &self.0.components
     }
 
     /// The area views draw in. Returns whether it changed (then draw again).
@@ -283,7 +299,10 @@ impl Remote {
                     command,
                     args,
                 },
-                PackageNotice::Changed { .. } => ViewEvent::Changed,
+                PackageNotice::Changed { .. } => {
+                    self.0.components.reset();
+                    ViewEvent::Changed
+                }
                 PackageNotice::Projects => {
                     self.read_projects().await;
                     continue;
@@ -424,25 +443,6 @@ impl RemoteView {
         (epochs.0, epochs.1.get(&self.tab).copied().unwrap_or(0))
     }
 
-    /// Rows for an action effect naming none, from the model as it was when asked, so a
-    /// late answer cannot act on whatever is highlighted by then.
-    fn fill_rows(&self, view: &ViewContext, mut out: Json) -> Json {
-        let Some(action) = out.get("action").and_then(Json::as_str) else {
-            return out;
-        };
-        if out.get("rows").is_some_and(|r| !r.is_null()) {
-            return out;
-        }
-        let arity = self.arity.get(action).map_or("one", String::as_str);
-        let rows = if arity == "none" {
-            Vec::new()
-        } else {
-            action_rows(&view.model)
-        };
-        out["rows"] = json!(rows);
-        out
-    }
-
     /// Sends `request` and waits [`COMMAND_GRACE`] for the effects.
     async fn effects(
         self: Arc<Self>,
@@ -555,7 +555,7 @@ impl RemoteView {
                     });
                     return Ok(Json::Null);
                 }
-                Ok(self.fill_rows(request.view(), result))
+                Ok(fill_rows(&self.arity, request.view(), result))
             }
             PackageOutcomeDto::NeedsConfirmation { effects, params } => {
                 // What a command was given shows too.
@@ -667,6 +667,25 @@ fn key_text(b: &BindingDto) -> KeyText {
     }
 }
 
+/// Rows for an action effect naming none, from the model as it was when asked, so a late
+/// answer cannot act on whatever is highlighted by then.
+fn fill_rows(arity: &HashMap<String, String>, view: &ViewContext, mut out: Json) -> Json {
+    let Some(action) = out.get("action").and_then(Json::as_str) else {
+        return out;
+    };
+    if out.get("rows").is_some_and(|r| !r.is_null()) {
+        return out;
+    }
+    let arity = arity.get(action).map_or("one", String::as_str);
+    let rows = if arity == "none" {
+        Vec::new()
+    } else {
+        action_rows(&view.model)
+    };
+    out["rows"] = json!(rows);
+    out
+}
+
 /// The selection in display order, else the highlighted row.
 fn action_rows(model: &Json) -> Vec<String> {
     let selected: Vec<&str> = model["selected"]
@@ -727,6 +746,9 @@ impl View for RemoteView {
             serde_json::to_string(&view).unwrap_or_default()
         );
         let grace = self.inner.render_grace;
+        let arity = self.arity.clone();
+        let fill = Arc::new(move |view: &ViewContext, out| fill_rows(&arity, view, out));
+        self.inner.components.page(&self.tab, &key, &view, fill);
         Box::pin(async move {
             let (stale, rx) = {
                 let mut render = lock(&self.render);

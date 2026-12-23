@@ -287,6 +287,8 @@ impl Screen {
             root: &widget,
             busy: &std::collections::BTreeMap::new(),
             now: jiff::Timestamp::now(),
+            components: None,
+            component: None,
         };
         let mut buf = Buffer::empty(Rect::new(0, 0, self.size.0, self.size.1));
         let mut drawn = Drawn::default();

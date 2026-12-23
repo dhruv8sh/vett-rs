@@ -11,8 +11,9 @@ use ratatui::widgets::{
     Scrollbar, ScrollbarOrientation, ScrollbarState, Table, Widget, Wrap,
 };
 use serde_json::{Map, Value as Json};
+use vett_api::drawing::Picture;
 use vett_protocol::{Column, Value, ValueKind};
-use vett_view::{KeyHelp, Scope, ViewModel};
+use vett_view::{Components, KeyHelp, Place, Scope, ViewModel};
 
 use super::form::{FormUi, Target, field_value};
 use super::mouse::{Click, Hit};
@@ -34,6 +35,10 @@ pub struct Ctx<'a> {
     /// Forms whose action runs, and what to say in place of their button.
     pub busy: &'a BTreeMap<String, String>,
     pub now: jiff::Timestamp,
+    /// What the packages draw themselves, and the page shown.
+    pub components: Option<(&'a Components, &'a str)>,
+    /// The component the keyboard goes to.
+    pub component: Option<&'a str>,
 }
 
 /// What drawing learnt.
@@ -271,6 +276,11 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
             let line = hints_scoped(cx.keys, *scope, cx.model.title, area.width);
             super::mouse::keys(&line, area, Click::Key, &mut out.hits);
             line.render(area, buf);
+        }
+        TuiWidget::Component { id, height, .. } => {
+            let mut area = area;
+            area.height = height.map_or(area.height, |h| h.min(area.height));
+            component(id, area, buf, cx, out);
         }
         TuiWidget::Canvas { ops, .. } => {
             out.hit(
@@ -1591,5 +1601,35 @@ fn form(
             out.hit(super::mouse::line(inner, y), Click::Pick(i));
         }
         scrolled_list(items, Some(p.cursor), inner, buf);
+    }
+}
+/// The last picture of a component; an error in place of it.
+fn component(id: &str, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &mut Drawn) {
+    let Some((components, tab)) = cx.components else {
+        return;
+    };
+    out.hit(
+        area,
+        Click::Component {
+            id: id.to_owned(),
+            x: area.x,
+            y: area.y,
+        },
+    );
+    let place = Place {
+        size: vett_api::Size {
+            width: f32::from(area.width),
+            height: f32::from(area.height),
+        },
+        scale: 1.0,
+        focused: cx.component == Some(id),
+    };
+    let shown = components.show(tab, id, place);
+    if let Some(why) = &shown.error {
+        Paragraph::new(why.clone().red())
+            .wrap(Wrap { trim: true })
+            .render(area, buf);
+    } else if let Some(Picture::Cells(rows)) = shown.picture.as_deref() {
+        super::canvas::rows(rows, area, buf);
     }
 }

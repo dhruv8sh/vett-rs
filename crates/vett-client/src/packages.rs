@@ -5,8 +5,9 @@ use std::pin::Pin;
 use futures::Stream;
 use serde_json::Value;
 use vett_api::{
-    PackageActReq, PackageActionReq, PackageActionResultReq, PackageCommandReq, PackageInputReq,
-    PackageNotice, PackageOutcomeDto, PackageSourceReq, PackagesDto, UiDto, ViewContext, routes,
+    FrameReply, FrameRequest, PackageActReq, PackageActionReq, PackageActionResultReq,
+    PackageCommandReq, PackageInputReq, PackageNotice, PackageOutcomeDto, PackageSourceReq,
+    PackagesDto, UiDto, ViewContext, routes,
 };
 
 use crate::{Client, ClientError};
@@ -31,6 +32,11 @@ impl Client {
     /// A tab's widget tree.
     pub async fn package_render(&self, view: &ViewContext) -> Result<Value, ClientError> {
         self.post(routes::PACKAGES_RENDER, view).await
+    }
+
+    /// One frame of a component.
+    pub async fn package_frame(&self, req: &FrameRequest) -> Result<FrameReply, ClientError> {
+        self.post(routes::PACKAGES_FRAME, req).await
     }
 
     pub async fn package_command(

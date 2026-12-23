@@ -3,6 +3,7 @@
 //! `enter`, `tab`), modifiers as a prefix (`ctrl+a`, `alt+x`, `shift+tab`).
 
 use eframe::egui::{Event, Key, Modifiers};
+use vett_api::{FrameEvent, Mods};
 
 fn named(key: Key) -> Option<&'static str> {
     Some(match key {
@@ -88,9 +89,64 @@ fn key_event(key: Key, m: Modifiers) -> Option<String> {
     Some(prefix + &base)
 }
 
+/// The key named `name` as a component takes it: the reverse of [`keys`].
+pub fn event(name: &str) -> FrameEvent {
+    let (mut rest, mut mods) = (name, Mods::default());
+    loop {
+        if let Some(r) = rest.strip_prefix("ctrl+") {
+            (rest, mods.ctrl, mods.command) = (r, true, true);
+        } else if let Some(r) = rest.strip_prefix("alt+") {
+            (rest, mods.alt) = (r, true);
+        } else if let Some(r) = rest.strip_prefix("shift+") {
+            (rest, mods.shift) = (r, true);
+        } else {
+            break;
+        }
+    }
+    let known = Key::ALL.iter().find(|k| named(**k) == Some(rest));
+    let key = match (known, rest) {
+        (Some(k), _) => Some(*k),
+        (None, "space") => Some(Key::Space),
+        (None, _) => {
+            mods.shift |= rest.chars().any(char::is_uppercase);
+            Key::from_name(&rest.to_uppercase())
+        }
+    };
+    match key {
+        Some(key) => FrameEvent::Key {
+            key: key.name().to_owned(),
+            down: true,
+            repeat: false,
+            mods,
+        },
+        None => FrameEvent::Text {
+            text: rest.to_owned(),
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_is_the_key_a_component_takes() {
+        let key = |name: &str| match event(name) {
+            FrameEvent::Key { key, mods, .. } => (key, mods.shift, mods.ctrl, mods.alt),
+            other => panic!("{name}: {other:?}"),
+        };
+        assert_eq!(key("j"), ("J".into(), false, false, false));
+        assert_eq!(key("G"), ("G".into(), true, false, false));
+        assert_eq!(key("ctrl+d"), ("D".into(), false, true, false));
+        assert_eq!(key("shift+tab"), ("Tab".into(), true, false, false));
+        assert_eq!(key("alt+pagedown"), ("PageDown".into(), false, false, true));
+        assert_eq!(key("space").0, "Space");
+        for name in ["/", "?", "up", "enter", "esc", "+", "5"] {
+            let known = Key::from_name(&key(name).0);
+            assert!(known.is_some(), "{name}");
+        }
+        assert_eq!(event("é"), FrameEvent::Text { text: "é".into() });
+    }
 
     fn press(key: Key, modifiers: Modifiers) -> Event {
         Event::Key {

@@ -42,10 +42,10 @@ pub use theme::Role;
 pub use vett_sdk::protocol::{ActionContext, Command, Param, ParamType};
 pub use view::{Model, beside_detail, empty_text, on_row};
 pub use widget::{
-    Page, TabPage, TableOpts, badge, block, button, card, col, counts, dashboard, field_spec, fill,
-    form, grid, hints, kv, len, link, list, markdown, master_detail, nothing, overlay, page, paged,
-    pair, pct, progress_bar, row, scroll, sidebar, spacer, span, spans, split, table, tabs, text,
-    title, toolbar, with_actions, with_toolbar,
+    Page, TabPage, TableOpts, badge, block, button, card, col, component, counts, dashboard,
+    field_spec, fill, form, grid, hints, kv, len, link, list, markdown, master_detail, nothing,
+    overlay, page, paged, pair, pct, progress_bar, row, scroll, sidebar, spacer, span, spans,
+    split, table, tabs, text, title, toolbar, with_actions, with_toolbar,
 };
 
 use serde_json::Value;

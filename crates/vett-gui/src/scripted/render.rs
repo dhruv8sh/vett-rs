@@ -282,6 +282,11 @@ pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
             cx,
         ),
         GuiWidget::Spacer { size } => ui.add_space(size.unwrap_or(SPACER)),
+        GuiWidget::Component { id, height, .. } => {
+            if let (Some(components), Some(tab)) = (&cx.frame.components, &cx.frame.active) {
+                super::component::component(ui, components, &tab.0, id, *height);
+            }
+        }
         GuiWidget::Canvas { ops, .. } => super::canvas::draw(ui, ops, cx.out),
     }
 }

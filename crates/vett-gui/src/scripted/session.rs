@@ -96,7 +96,10 @@ pub fn spawn(
                 }
             };
             rt.block_on(run(
-                Out { tx, waker },
+                Out {
+                    tx,
+                    waker: Arc::new(waker),
+                },
                 rx,
                 socket,
                 factory,
@@ -110,7 +113,7 @@ pub fn spawn(
 
 struct Out<W> {
     tx: std::sync::mpsc::Sender<ToUi>,
-    waker: W,
+    waker: Arc<W>,
 }
 
 impl<W: Waker> Out<W> {
@@ -176,6 +179,8 @@ async fn run<W: Waker>(
     };
     if let Some(r) = &remote {
         shell.set_remote(r.clone());
+        let waker = out.waker.clone();
+        r.components().on_change(move || waker.wake());
     }
     let mut follower: Option<tokio::task::JoinHandle<()>> = None;
     let mut backoff = BACKOFF_MIN;

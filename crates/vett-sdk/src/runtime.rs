@@ -7,6 +7,7 @@ use std::thread;
 
 use serde_json::{Value, json};
 
+use crate::frames::Frames;
 use crate::protocol::{
     Call, Declaration, Error, Input, Message, Outcome, PROTOCOL_VERSION, ViewContext, read_message,
     write_message,
@@ -65,6 +66,36 @@ pub trait Package: Send + Sync + 'static {
         Ok(json!({}))
     }
 
+    /// Draws component `id` of the page `view` on the desktop, and answers with effects as a
+    /// command does (`null` for none). It is called for every frame, also of pointer moves,
+    /// so it must not wait for anything: read `view`, and leave the rest to commands.
+    ///
+    /// egui keeps scroll positions, open menus and text cursors for as long as the
+    /// component shows. What must outlast the package belongs in `view.state`.
+    #[cfg(feature = "egui")]
+    fn component(
+        &self,
+        _host: &Host,
+        id: &str,
+        _view: &ViewContext,
+        _ui: &mut egui::Ui,
+    ) -> Result<Value, Error> {
+        Err(crate::frames::nothing(id, "the desktop"))
+    }
+
+    /// Draws component `id` of the page `view` in the terminal: see
+    /// [`tui::Cells`](crate::tui::Cells), and `component` for what holds for both.
+    #[cfg(feature = "ratatui")]
+    fn cells(
+        &self,
+        _host: &Host,
+        id: &str,
+        _view: &ViewContext,
+        _cells: &mut crate::tui::Cells<'_>,
+    ) -> Result<Value, Error> {
+        Err(crate::frames::nothing(id, "the terminal"))
+    }
+
     fn invoke(&self, _host: &Host, function: &str, _args: Value) -> Result<Value, Error> {
         Err(unknown(format!("no function `{function}`")))
     }
@@ -78,10 +109,10 @@ fn unknown(message: String) -> Error {
     Error::new("unknown_method", message)
 }
 
-type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
-type Pending = Arc<Mutex<Option<HashMap<u64, Sender<Outcome>>>>>;
+pub(crate) type Writer = Arc<Mutex<Box<dyn Write + Send>>>;
+pub(crate) type Pending = Arc<Mutex<Option<HashMap<u64, Sender<Outcome>>>>>;
 
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -95,6 +126,15 @@ pub struct Host {
 }
 
 impl Host {
+    pub(crate) fn new(out: Writer, pending: Pending, next: Arc<AtomicU64>, parent: u64) -> Self {
+        Self {
+            out,
+            pending,
+            next,
+            parent,
+        }
+    }
+
     fn request(&self, call: Call) -> Result<Value, Error> {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = channel();
@@ -167,6 +207,7 @@ pub fn serve(
     output: impl Write + Send + 'static,
 ) -> io::Result<()> {
     let package = Arc::new(package);
+    let frames = Arc::new(Frames::default());
     let out: Writer = Arc::new(Mutex::new(Box::new(output)));
     let pending: Pending = Arc::new(Mutex::new(Some(HashMap::new())));
     let next = Arc::new(AtomicU64::new(1));
@@ -190,14 +231,17 @@ pub fn serve(
                     break write_message(&mut *lock(&out), &reply);
                 }
                 let package = Arc::clone(&package);
-                let host = Host {
-                    out: Arc::clone(&out),
-                    pending: Arc::clone(&pending),
-                    next: Arc::clone(&next),
-                    parent: id,
-                };
+                let frames = Arc::clone(&frames);
+                let host = Host::new(
+                    Arc::clone(&out),
+                    Arc::clone(&pending),
+                    Arc::clone(&next),
+                    id,
+                );
                 workers.retain(|w| !w.is_finished());
-                workers.push(thread::spawn(move || answer(&*package, &host, id, call)));
+                workers.push(thread::spawn(move || {
+                    answer(&*package, &frames, &host, id, call);
+                }));
             }
             Ok(None) => break Ok(()),
             Err(e) => break Err(e),
@@ -212,9 +256,9 @@ pub fn serve(
     result
 }
 
-fn answer(package: &impl Package, host: &Host, id: u64, call: Call) {
+fn answer(package: &impl Package, frames: &Frames, host: &Host, id: u64, call: Call) {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        dispatch(package, host, call)
+        dispatch(package, frames, host, call)
     }))
     .unwrap_or_else(|_| Err(Error::new("panic", "the package panicked; see its log")));
     let reply = Message::Response {
@@ -229,7 +273,12 @@ fn answer(package: &impl Package, host: &Host, id: u64, call: Call) {
     }
 }
 
-fn dispatch(package: &impl Package, host: &Host, call: Call) -> Result<Value, Error> {
+fn dispatch(
+    package: &impl Package,
+    frames: &Frames,
+    host: &Host,
+    call: Call,
+) -> Result<Value, Error> {
     match call {
         Call::Init { protocol, config } => {
             if protocol != PROTOCOL_VERSION {
@@ -253,6 +302,10 @@ fn dispatch(package: &impl Package, host: &Host, call: Call) -> Result<Value, Er
             dry_run,
         } => package.action(host, &tab, &action, rows, args, dry_run),
         Call::Render(view) => package.render(host, view),
+        Call::Frame(req) => {
+            let reply = frames.draw(package, host, *req)?;
+            serde_json::to_value(reply).map_err(|e| Error::failed(e.to_string()))
+        }
         Call::Command {
             command,
             args,

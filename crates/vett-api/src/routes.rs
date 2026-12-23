@@ -375,6 +375,7 @@ pub const PACKAGES_RELOAD: &str = "/v1/packages/reload";
 pub const PACKAGES_SOURCE: &str = "/v1/packages/source";
 /// A tab's widget tree (`POST` `ViewContext`).
 pub const PACKAGES_RENDER: &str = "/v1/packages/render";
+pub const PACKAGES_FRAME: &str = "/v1/packages/frame";
 /// A command bound to a key (`POST` [`crate::PackageCommandReq`]).
 pub const PACKAGES_COMMAND: &str = "/v1/packages/command";
 /// Input on a canvas (`POST` [`crate::PackageInputReq`]).

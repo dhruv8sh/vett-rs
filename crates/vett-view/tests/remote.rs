@@ -417,3 +417,224 @@ async fn focus_groups_are_changed_without_waiting() {
     assert!(matches!(f.event().await, ViewEvent::GroupFailed(m) if m == "it is conflict"));
     f.quiet();
 }
+
+/// `n` shows as a word; the drawing a package sends as text.
+fn drawing(n: u64, word: &str) -> Json {
+    let picture = json!({ "shapes": { "colors": ["text"], "shapes": [
+        { "t": [0, 0, 0, word, 13, "s", false, 1] }
+    ] } });
+    json!({ "number": n, "picture": picture.to_string(), "effects": null })
+}
+
+fn word(shown: &vett_view::Shown) -> Option<String> {
+    use vett_api::drawing::{Picture, Shape};
+    match &**shown.picture.as_ref()? {
+        Picture::Shapes(d) => match &d.shapes[0] {
+            Shape::Text(t) => Some(t.text.clone()),
+            other => panic!("{other:?}"),
+        },
+        other @ Picture::Cells(_) => panic!("{other:?}"),
+    }
+}
+
+/// The frontend's component `load` and a word for each time it changed.
+struct Component {
+    components: vett_view::Components,
+    changes: UnboundedReceiver<()>,
+    place: vett_view::Place,
+}
+
+impl Component {
+    async fn of(f: &mut Frontend) -> Self {
+        if f.drawn().await != "drawn" {
+            // The desktop does not wait for a page.
+            assert!(matches!(f.event().await, ViewEvent::Redraw(_)));
+        }
+        let (tx, changes) = tokio::sync::mpsc::unbounded_channel();
+        let components = f.remote.components().clone();
+        components.on_change(move || {
+            let _ = tx.send(());
+        });
+        Self {
+            components,
+            changes,
+            place: vett_view::Place {
+                size: vett_api::Size {
+                    width: 100.0,
+                    height: 50.0,
+                },
+                scale: 1.0,
+                focused: false,
+            },
+        }
+    }
+
+    fn show(&self) -> vett_view::Shown {
+        self.components.show("items", "load", self.place)
+    }
+
+    async fn changed(&mut self) {
+        let wait = tokio::time::timeout(Duration::from_secs(5), self.changes.recv());
+        wait.await.expect("a change").unwrap();
+    }
+
+    fn moves(&self, x: f32) {
+        let event = vett_api::FrameEvent::Move { x, y: 1.0 };
+        self.components.send("items", "load", event);
+    }
+}
+
+#[tokio::test]
+async fn a_component_is_asked_for_only_when_there_is_reason() {
+    let mut f = frontend(Surface::Gui).await;
+    f.daemon.say("frame", [ok(drawing(1, "one"))]);
+    let mut c = Component::of(&mut f).await;
+    assert!(c.show().picture.is_none(), "nobody waits");
+    c.changed().await;
+    assert_eq!(word(&c.show()).as_deref(), Some("one"));
+    c.show();
+    assert_eq!(f.daemon.asked("frame").len(), 1, "nothing changed");
+    // Another size, input, and a page that changed.
+    c.place.size.width = 200.0;
+    c.show();
+    c.changed().await;
+    c.moves(3.0);
+    c.changed().await;
+    f.view.apply_snapshot(snap(2, &["a", "b", "c"]));
+    f.drawn().await;
+    c.show();
+    c.changed().await;
+    let asked = f.daemon.asked("frame");
+    assert_eq!(asked.len(), 4);
+    let views: Vec<bool> = asked.iter().map(|r| r["view"].is_object()).collect();
+    assert_eq!(
+        views,
+        [true, false, false, true],
+        "the page only when it changed"
+    );
+    let have: Vec<_> = asked.iter().map(|r| r["have"].as_u64().unwrap()).collect();
+    assert_eq!(have, [0, 1, 1, 1]);
+    assert_eq!(
+        asked[2]["events"],
+        json!([{ "on": "move", "x": 3.0, "y": 1.0 }])
+    );
+    assert_eq!(asked[1]["size"]["width"], 200.0);
+}
+
+#[tokio::test]
+async fn input_during_a_frame_goes_into_the_next_as_one() {
+    let mut f = frontend(Surface::Gui).await;
+    let (slow, gate) = held(ok(drawing(1, "one")));
+    f.daemon.say("frame", [slow, ok(drawing(2, "two"))]);
+    let mut c = Component::of(&mut f).await;
+    c.show();
+    for x in [1.0, 2.0, 3.0] {
+        c.moves(x);
+    }
+    gate.notify_one();
+    c.changed().await;
+    c.changed().await;
+    assert_eq!(word(&c.show()).as_deref(), Some("two"));
+    let asked = f.daemon.asked("frame");
+    assert_eq!(asked.len(), 2);
+    assert_eq!(
+        asked[1]["events"],
+        json!([{ "on": "move", "x": 3.0, "y": 1.0 }])
+    );
+}
+
+#[tokio::test]
+async fn a_package_that_forgot_the_page_gets_it_with_the_same_input() {
+    let mut f = frontend(Surface::Gui).await;
+    let replies = [
+        ok(drawing(1, "one")),
+        failed(409, "conflict"),
+        ok(drawing(1, "again")),
+    ];
+    f.daemon.say("frame", replies);
+    let mut c = Component::of(&mut f).await;
+    c.show();
+    c.changed().await;
+    c.moves(4.0);
+    c.changed().await;
+    c.changed().await;
+    assert_eq!(word(&c.show()).as_deref(), Some("again"));
+    assert!(c.show().error.is_none());
+    let asked = f.daemon.asked("frame");
+    assert_eq!(asked[1]["events"], asked[2]["events"]);
+    assert!(asked[2]["view"].is_object());
+}
+
+#[tokio::test]
+async fn a_failing_component_keeps_its_picture_and_says_why() {
+    let mut f = frontend(Surface::Gui).await;
+    let bad = json!({ "number": 2, "picture": "{\"shapes\":7}", "effects": null });
+    let replies = [
+        ok(drawing(1, "one")),
+        failed(503, "unavailable"),
+        ok(bad),
+        ok(drawing(3, "three")),
+    ];
+    f.daemon.say("frame", replies);
+    let mut c = Component::of(&mut f).await;
+    c.show();
+    c.changed().await;
+    c.moves(1.0);
+    c.changed().await;
+    let shown = c.show();
+    assert_eq!(shown.error.as_deref(), Some("it is unavailable"));
+    assert_eq!(word(&shown).as_deref(), Some("one"));
+    assert_eq!(
+        f.daemon.asked("frame").len(),
+        2,
+        "it is not asked over and over"
+    );
+    c.moves(2.0);
+    c.changed().await;
+    assert!(c.show().error.is_some(), "not a drawing");
+    c.moves(3.0);
+    c.changed().await;
+    assert_eq!(word(&c.show()).as_deref(), Some("three"));
+    assert_eq!(c.show().error, None);
+}
+
+#[tokio::test]
+async fn a_component_answers_with_effects_and_repaints_when_it_said() {
+    let mut f = frontend(Surface::Gui).await;
+    let mut first = drawing(1, "one");
+    first["effects"] = json!({ "action": "go" });
+    first["copy"] = "text".into();
+    first["repaint_after"] = json!(0.0);
+    first["cursor"] = "hand".into();
+    f.daemon.say(
+        "frame",
+        [ok(first), ok(json!({ "number": 1, "effects": null }))],
+    );
+    let mut c = Component::of(&mut f).await;
+    c.show();
+    c.changed().await;
+    let shown_at = Instant::now();
+    assert_eq!(c.show().cursor, "hand");
+    match f.event().await {
+        // The highlighted row is filled in, as for a command.
+        ViewEvent::Effects { key: None, out, .. } => {
+            assert_eq!(
+                out,
+                json!({ "action": "go", "rows": ["a"], "copy": "text" })
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(f.daemon.asked("frame").len(), 1, "not before its time");
+    c.changed().await;
+    assert!(shown_at.elapsed() >= Duration::from_millis(10));
+    c.show();
+    c.changed().await;
+    assert_eq!(f.daemon.asked("frame").len(), 2);
+    assert_eq!(
+        word(&c.show()).as_deref(),
+        Some("one"),
+        "the same as before"
+    );
+    f.quiet();
+}

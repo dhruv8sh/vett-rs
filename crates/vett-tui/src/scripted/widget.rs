@@ -389,6 +389,16 @@ pub enum TuiWidget {
         #[serde(default)]
         title: Option<String>,
     },
+    /// Drawn by the package: see `vett_sdk::Package::cells`.
+    Component {
+        id: String,
+        /// In rows; else what the space has.
+        #[serde(default)]
+        height: Option<u16>,
+        /// Keys that go to it while it shows.
+        #[serde(default, deserialize_with = "vett_view::canvas_keys")]
+        keys: Vec<String>,
+    },
     /// Direct drawing, in cells; see [`vett_view::CanvasOp`].
     Canvas {
         #[serde(deserialize_with = "vett_view::canvas_ops")]
@@ -439,6 +449,19 @@ impl TuiWidget {
             }
         });
         out
+    }
+
+    /// The component that takes `key` while it shows.
+    pub fn component_for(&self, key: &str) -> Option<&str> {
+        let mut found = None;
+        self.walk(&mut |w| {
+            if let TuiWidget::Component { id, keys, .. } = w
+                && keys.iter().any(|k| k == key)
+            {
+                found = Some(id.as_str());
+            }
+        });
+        found
     }
 
     /// Whether the tree has a `table`.

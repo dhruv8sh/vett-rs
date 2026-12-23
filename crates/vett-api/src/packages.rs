@@ -5,7 +5,11 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-pub use vett_sdk::protocol::{Command, Input, Param, ParamType, Size, Surface, ViewContext};
+pub use vett_sdk::drawing;
+pub use vett_sdk::protocol::{
+    Command, FrameEvent, FrameReply, FrameRequest, Input, Mods, Param, ParamType, Size, Surface,
+    ViewContext,
+};
 
 /// A key in effect on a tab, from `keymaps.ron` over the packages' defaults.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

@@ -108,6 +108,28 @@ impl Package for Parts {
         self.of(&view.tab)?.input(host, view, input)
     }
 
+    #[cfg(feature = "egui")]
+    fn component(
+        &self,
+        host: &Host,
+        id: &str,
+        view: &ViewContext,
+        ui: &mut egui::Ui,
+    ) -> Result<Value, Error> {
+        self.of(&view.tab)?.component(host, id, view, ui)
+    }
+
+    #[cfg(feature = "ratatui")]
+    fn cells(
+        &self,
+        host: &Host,
+        id: &str,
+        view: &ViewContext,
+        cells: &mut crate::tui::Cells<'_>,
+    ) -> Result<Value, Error> {
+        self.of(&view.tab)?.cells(host, id, view, cells)
+    }
+
     fn invoke(&self, host: &Host, function: &str, args: Value) -> Result<Value, Error> {
         self.0
             .iter()

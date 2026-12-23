@@ -164,6 +164,15 @@ fn respond(id: RequestId, outcome: ActionOutcome) -> ServerMsg {
     ServerMsg::ActionResponse(ActionResponse { id, outcome })
 }
 
+/// A shell whose only page is drawn by `view`.
+pub async fn shell_showing(id: &str, view: Fake) -> Shell {
+    let mut s = shell_over(&[(id, view)], FakeLauncher::new());
+    s.connected(catalogue(1, &[(id, 0)]), Vec::new()).await;
+    s.server(ServerMsg::Snapshot(snap(id, 1, &[("a", "vett")])))
+        .await;
+    s
+}
+
 #[tokio::test]
 async fn connecting_subscribes_the_first_gui_tab() {
     let mut s = shell().await;

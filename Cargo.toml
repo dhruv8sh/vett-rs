@@ -142,6 +142,7 @@ hyper-util = { version = "0.1", features = ["tokio"] }
 jiff = { version = "1.1.0", features = ["serde"] }
 percent-encoding = "2"
 ratatui = "0.30"
+egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 ron = "0.12"
 rustix = { version = "1", features = ["process"] }

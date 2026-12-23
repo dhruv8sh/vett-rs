@@ -25,6 +25,7 @@ vett-client.workspace = true
 vett-paths.workspace = true
 vett-engine.workspace = true
 vett-protocol.workspace = true
+vett-sdk = { workspace = true, features = ["egui"] }
 vett-view.workspace = true
 jiff.workspace = true
 eframe = { version = "0.38", features = ["persistence"] }

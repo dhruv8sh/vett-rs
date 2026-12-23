@@ -2,6 +2,7 @@
 //! over package views ([`vett_view::testing`]).
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -156,6 +157,8 @@ fn draw_tree(
         root: tree,
         busy: &BTreeMap::new(),
         now: now(),
+        components: None,
+        component: None,
     };
     let mut buf = Buffer::empty(Rect::new(0, 0, w, h));
     let mut drawn = Drawn::default();
@@ -2124,6 +2127,8 @@ async fn a_long_hints_line_never_overflows_a_narrow_screen() {
             root: &tree,
             busy: &BTreeMap::new(),
             now: now(),
+            components: None,
+            component: None,
         };
         // Drawn into a 20-wide area of the 30-wide screen: nothing may land past it.
         let area = Rect::new(0, 0, 20, 4);
@@ -3629,4 +3634,146 @@ async fn the_focus_dialog_is_clicked_and_scrolls_with_its_highlight() {
     click(&mut h.app, "[ ] p45").await;
     press(&mut h.app, "\n").await;
     assert!(h.app.focus().contains(&"p45".to_owned()));
+}
+
+struct Counter;
+
+impl vett_sdk::Package for Counter {
+    fn declare(
+        &self,
+        _: Json,
+    ) -> Result<vett_sdk::protocol::Declaration, vett_sdk::protocol::Error> {
+        Ok(vett_sdk::protocol::Declaration::default())
+    }
+
+    /// Counts presses; typed in after the second.
+    fn cells(
+        &self,
+        _: &vett_sdk::Host,
+        id: &str,
+        _: &vett_api::ViewContext,
+        c: &mut vett_sdk::tui::Cells<'_>,
+    ) -> Result<Json, vett_sdk::protocol::Error> {
+        if id == "broken" {
+            return Err(vett_sdk::protocol::Error::failed("it broke"));
+        }
+        let mut seen = c
+            .memory
+            .get("seen")
+            .and_then(Json::as_str)
+            .unwrap_or("")
+            .to_owned();
+        for (x, y) in c.clicks() {
+            let _ = write!(seen, "({x},{y})");
+        }
+        seen.extend(c.keys().map(|k| format!("[{k}]")));
+        if c.wheel() != 0.0 {
+            let _ = write!(seen, "~{}", c.wheel());
+        }
+        c.wants_keys = seen.contains('(') && !seen.contains("[esc]");
+        let red = ratatui::style::Style::new().fg(ratatui::style::Color::Red);
+        c.buf.set_string(0, 0, format!("seen {seen}"), red);
+        c.memory.insert("seen".into(), seen.into());
+        Ok(Json::Null)
+    }
+}
+
+fn above(id: &str) -> Json {
+    json!({ "type": "col", "sizes": [{ "len": 3 }, { "fill": 1 }], "children": [
+        { "type": "component", "id": id, "keys": ["x"] },
+        { "type": "text", "text": "below" },
+    ] })
+}
+
+/// An app whose page is a component taking `x`, above a line of text.
+async fn with_component(id: &str) -> (Harness, tokio::sync::mpsc::UnboundedReceiver<()>) {
+    // A view is a plain function: the id is told apart in it.
+    let view = match id {
+        "count" => Fake::new(|_| Ok(above("count"))),
+        _ => Fake::new(|_| Ok(above("broken"))),
+    };
+    let mut h = app_over(tui(&[("items", view)])).await;
+    h.app
+        .connect(catalogue(1, vec![info("items", 0)]), Vec::new())
+        .await;
+    let rows = vec![row("a", "alpha")];
+    h.app
+        .server(ServerMsg::Snapshot(snap("items", 1, rows)))
+        .await;
+    let local = Arc::new(vett_sdk::testing::Local::new(Counter));
+    let ask: vett_view::Ask = Arc::new(move |req| {
+        let local = local.clone();
+        Box::pin(async move {
+            let failed = |e: vett_sdk::protocol::Error| {
+                vett_api::ErrorBody::new(vett_api::ErrorCode::Invalid, e.message)
+            };
+            local.frame(req).map_err(failed)
+        })
+    });
+    let (tx, _) = tokio::sync::mpsc::unbounded_channel();
+    let components = vett_view::Components::new(vett_api::Surface::Tui, tx, ask);
+    let view = vett_api::ViewContext {
+        tab: "items".into(),
+        surface: vett_api::Surface::Tui,
+        size: vett_api::Size {
+            width: 80.0,
+            height: 10.0,
+        },
+        model: json!({}),
+        state: json!({}),
+    };
+    components.page("items", "1", &view, Arc::new(|_, out| out));
+    let (tx, changes) = tokio::sync::mpsc::unbounded_channel();
+    components.on_change(move || {
+        let _ = tx.send(());
+    });
+    h.app.set_components(components);
+    (h, changes)
+}
+
+/// The screen once the component answered.
+async fn settled(
+    app: &ScriptedApp,
+    changes: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
+) -> String {
+    app_screen(app, 100, 24);
+    let wait = Duration::from_millis(60);
+    while tokio::time::timeout(wait, changes.recv()).await.is_ok() {
+        app_screen(app, 100, 24);
+    }
+    screen(&app_screen(app, 100, 24).0)
+}
+
+#[tokio::test]
+async fn a_component_takes_its_presses_and_keys() {
+    let (mut h, mut changes) = with_component("count").await;
+    let text = settled(&h.app, &mut changes).await;
+    assert!(text.contains("seen") && text.contains("below"), "{text}");
+    // Its own key goes to it, another to the page.
+    h.app.key(key('x')).await;
+    h.app.key(key('z')).await;
+    assert!(settled(&h.app, &mut changes).await.contains("seen [x]"));
+    click(&mut h.app, "seen").await;
+    let up = MouseEventKind::ScrollDown;
+    mouse_at(&mut h.app, up, "seen", 5, KeyModifiers::NONE).await;
+    let text = settled(&h.app, &mut changes).await;
+    assert!(text.contains("seen [x](0,0)~3"), "{text}");
+    // Being typed in, it takes every key, until it says otherwise.
+    for k in [key('z'), code(KeyCode::Esc)] {
+        h.app.key(k).await;
+    }
+    let text = settled(&h.app, &mut changes).await;
+    assert!(text.contains("[z][esc]"), "{text}");
+    h.app.key(key('z')).await;
+    assert!(!settled(&h.app, &mut changes).await.contains("[esc][z]"));
+}
+
+#[tokio::test]
+async fn a_failing_component_shows_why_and_leaves_the_rest() {
+    let (h, mut changes) = with_component("broken").await;
+    let text = settled(&h.app, &mut changes).await;
+    assert!(
+        text.contains("it broke") && text.contains("below"),
+        "{text}"
+    );
 }

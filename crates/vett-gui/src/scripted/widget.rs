@@ -371,6 +371,15 @@ pub enum GuiWidget {
     Spacer {
         size: Option<f32>,
     },
+    /// Drawn by the package: see `vett_sdk::Package::component`.
+    Component {
+        id: String,
+        /// In points; else what the space has.
+        height: Option<f32>,
+        /// Keys that go to it while it shows and nothing is typed in.
+        #[serde(default, deserialize_with = "vett_view::canvas_keys")]
+        keys: Vec<String>,
+    },
     /// Direct drawing, in points; see [`vett_view::CanvasOp`].
     Canvas {
         #[serde(deserialize_with = "vett_view::canvas_ops")]
@@ -458,6 +467,17 @@ impl GuiWidget {
         self.walk(&mut |w| {
             if let GuiWidget::Canvas { keys, .. } = w {
                 out.extend(keys.iter().cloned());
+            }
+        });
+        out
+    }
+
+    /// The keys the drawn components take, each with its component.
+    pub fn component_keys(&self) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        self.walk(&mut |w| {
+            if let GuiWidget::Component { id, keys, .. } = w {
+                out.extend(keys.iter().map(|k| (k.clone(), id.clone())));
             }
         });
         out

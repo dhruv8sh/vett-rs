@@ -13,7 +13,7 @@ use tokio::time::Instant;
 use vett_api::{PackageDto, PackageNotice, PackageState, PackagesDto};
 use vett_engine::Caps;
 use vett_paths::Paths;
-use vett_sdk::protocol::{Call, Command, Declaration, Error, Input, ViewContext};
+use vett_sdk::protocol::{Call, Command, Declaration, Error, FrameRequest, Input, ViewContext};
 
 use crate::bindings::{Catalog, KeyFile, Step};
 use crate::context::{Context, ProjectRef};
@@ -26,6 +26,8 @@ use crate::supervisor::{Spec, Supervisor, Timings};
 use crate::trust::TrustStore;
 
 /// Events waiting for one package before new ones are dropped.
+/// A component that takes longer than this for a frame shows an error instead.
+const FRAME_LIMIT: Duration = Duration::from_secs(5);
 const EVENT_QUEUE: usize = 256;
 /// Events delivered to one package per minute, so a hook that causes its own event stops.
 const EVENTS_PER_MINUTE: usize = 240;
@@ -657,6 +659,18 @@ impl Host {
         let (p, view) = self.0.view(view)?;
         let ui = Some(self.0.timings.ui);
         self.0.request(&p, Call::Render(view), context, ui).await
+    }
+
+    /// Draws a component: answered with a [`FrameReply`](vett_sdk::protocol::FrameReply).
+    pub async fn frame(&self, mut req: FrameRequest, context: Context) -> Result<Value, Error> {
+        let (p, page) = self.0.page(&req.tab)?;
+        req.tab.clone_from(&page);
+        if let Some(view) = &mut req.view {
+            view.tab = page;
+        }
+        let limit = Some(self.0.timings.ui.min(FRAME_LIMIT));
+        let call = Call::Frame(Box::new(req));
+        self.0.request(&p, call, context, limit).await
     }
 
     /// A command of the view's tab: answered with an effects object.

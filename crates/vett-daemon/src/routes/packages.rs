@@ -22,7 +22,7 @@ use vett_api::{
 use vett_engine::ErrKind;
 use vett_host::files::{RootConfig, theme};
 use vett_host::{Context, Error, Host};
-use vett_sdk::protocol::ViewContext;
+use vett_sdk::protocol::{FrameRequest, ViewContext};
 
 use crate::error::ApiError;
 use crate::executables::ExecutableHost;
@@ -36,6 +36,7 @@ pub fn routes() -> axum::Router<AppState> {
         .route(routes::PACKAGES_RELOAD, post(reload))
         .route(routes::PACKAGES_SOURCE, post(source))
         .route(routes::PACKAGES_RENDER, post(render))
+        .route(routes::PACKAGES_FRAME, post(frame))
         .route(routes::PACKAGES_COMMAND, post(command))
         .route(routes::PACKAGES_INPUT, post(input))
         .route(routes::PACKAGES_ACTION, post(action))
@@ -66,7 +67,8 @@ fn api_error(e: Error) -> ApiError {
     let code = match e.code.as_str() {
         "not_found" | "unknown_method" => ErrorCode::NotFound,
         "denied" | "out_of_scope" | "needs_confirmation" => ErrorCode::Refused,
-        "conflict" => ErrorCode::Conflict,
+        // `no_view`: a component's page has to be sent again.
+        "conflict" | "no_view" => ErrorCode::Conflict,
         "unavailable" | "timeout" | "closed" | "busy" | "budget" | "external" => {
             ErrorCode::Unavailable
         }
@@ -154,6 +156,15 @@ async fn render(
     let host = host(&s)?;
     let tree = host.render(view, Context::hook()).await;
     tree.map(Json).map_err(api_error)
+}
+
+async fn frame(
+    State(s): State<AppState>,
+    ApiJson(req): ApiJson<FrameRequest>,
+) -> Result<Json<Value>, ApiError> {
+    let host = host(&s)?;
+    let reply = host.frame(req, Context::hook()).await;
+    reply.map(Json).map_err(api_error)
 }
 
 async fn command(

@@ -20,15 +20,15 @@ use ratatui::style::{Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Wrap};
 use serde_json::{Map, Value as Json};
-use vett_api::FocusGroupDto;
+use vett_api::{FocusGroupDto, FrameEvent, Mods};
 use vett_protocol::{
     ActionOutcome, Catalogue, ClientMsg, Confirm, ConfirmToken, Diagnostic, RequestId, Row, RowId,
     ServerMsg, Severity, Surface, TabId, TabInfo, Value,
 };
 use vett_view::{
-    Confirmation, Effect, Feeds, Focus, FocusAsk, FocusDialog, FocusItem, FocusStep, FormField,
-    GroupChange, Input, Move, Pages, Progress, Scope, TabView, UiConfig, ViewError, ViewEvent,
-    ViewHost, in_progress,
+    Components, Confirmation, Effect, Feeds, Focus, FocusAsk, FocusDialog, FocusItem, FocusStep,
+    FormField, GroupChange, Input, Move, Pages, Progress, Scope, TabView, UiConfig, ViewError,
+    ViewEvent, ViewHost, in_progress,
 };
 
 use super::form::{
@@ -156,6 +156,9 @@ pub struct ScriptedApp {
     mode: Mode,
     focus: Focus,
     groups: Vec<FocusGroupDto>,
+    components: Option<Components>,
+    /// The component pressed last, and its page.
+    component: Option<(TabId, String)>,
     projects: Vec<String>,
     notice: Option<Notice>,
     pending: BTreeMap<RequestId, Pending>,
@@ -193,6 +196,8 @@ impl ScriptedApp {
             mode: Mode::Normal,
             focus: Focus::default(),
             groups: Vec::new(),
+            components: None,
+            component: None,
             projects: Vec::new(),
             notice: None,
             pending: BTreeMap::new(),
@@ -643,6 +648,8 @@ impl ScriptedApp {
                 }
                 Vec::new()
             }
+            // Every event draws again.
+            ViewEvent::Drawn => Vec::new(),
             ViewEvent::GroupFailed(why) => {
                 self.say(NoticeKind::Error, why);
                 Vec::new()
@@ -714,6 +721,65 @@ impl ScriptedApp {
                 Vec::new()
             }
         }
+    }
+
+    /// Whether a component takes `key`: the one being typed in takes every one but `ctrl+c`.
+    fn component_key(&mut self, key: &str) -> bool {
+        let (Some(components), Some(tab)) = (&self.components, &self.active) else {
+            return false;
+        };
+        let tree = self.active_tab().and_then(|t| t.shown().ok());
+        let typed = self
+            .component
+            .as_ref()
+            .filter(|(at, id)| at == tab && key != "ctrl+c" && components.wants_keys(&tab.0, id));
+        let takes = tree.and_then(|t| t.component_for(key));
+        let Some(id) = typed.map(|(_, id)| id.as_str()).or(takes) else {
+            return false;
+        };
+        let event = FrameEvent::Key {
+            key: key.to_owned(),
+            down: true,
+            repeat: false,
+            mods: Mods::default(),
+        };
+        components.send(&tab.0, id, event);
+        true
+    }
+
+    /// Passes the pointer on to component `id`.
+    fn component_press(&mut self, id: &str, x: u16, y: u16, button: u8) {
+        let (Some(components), Some(tab)) = (&self.components, &self.active) else {
+            return;
+        };
+        for down in [true, false] {
+            let event = FrameEvent::Button {
+                x: f32::from(x),
+                y: f32::from(y),
+                button,
+                down,
+                mods: Mods::default(),
+            };
+            components.send(&tab.0, id, event);
+        }
+        self.component = Some((tab.clone(), id.to_owned()));
+    }
+
+    fn component_wheel(&self, id: &str, dy: f32) -> Vec<Out> {
+        if let (Some(components), Some(tab)) = (&self.components, &self.active) {
+            let event = FrameEvent::Wheel {
+                dx: 0.0,
+                dy,
+                mods: Mods::default(),
+            };
+            components.send(&tab.0, id, event);
+        }
+        Vec::new()
+    }
+
+    /// What the packages draw themselves.
+    pub fn set_components(&mut self, components: Components) {
+        self.components = Some(components);
     }
 
     fn captures(&self, key: &str) -> bool {
@@ -898,6 +964,9 @@ impl ScriptedApp {
         if let Some(out) = self.form_key(ev, &name).await {
             return out;
         }
+        if self.component_key(&name) {
+            return Vec::new();
+        }
         if self.captures(&name) {
             return self.canvas_input(Input::Key { key: name }).await;
         }
@@ -1018,6 +1087,23 @@ impl ScriptedApp {
     pub async fn turn(&mut self, ev: MouseEvent, turns: u16, hits: &[Hit]) -> Vec<Out> {
         let on = mouse::at(hits, ev.column, ev.row);
         match ev.kind {
+            kind if matches!(on, Some(Click::Component { .. })) && self.mode == Mode::Normal => {
+                let Some(Click::Component { id, x, y }) = on else {
+                    return Vec::new();
+                };
+                let (x, y) = (ev.column.saturating_sub(*x), ev.row.saturating_sub(*y));
+                let rows = f32::from(WHEEL_ROWS.saturating_mul(turns));
+                let button = match kind {
+                    MouseEventKind::Down(MouseButton::Left) => 1,
+                    MouseEventKind::Down(MouseButton::Right) => 2,
+                    MouseEventKind::Down(MouseButton::Middle) => 3,
+                    MouseEventKind::ScrollUp => return self.component_wheel(id, rows),
+                    MouseEventKind::ScrollDown => return self.component_wheel(id, -rows),
+                    _ => return Vec::new(),
+                };
+                self.component_press(id, x, y, button);
+                Vec::new()
+            }
             MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
                 if matches!(on, Some(Click::Canvas { .. })) && self.mode == Mode::Normal =>
             {
@@ -1136,7 +1222,8 @@ impl ScriptedApp {
             return Vec::new();
         }
         match click {
-            Click::Nothing | Click::Scroll { .. } => {}
+            // A component takes its presses in `turn`.
+            Click::Nothing | Click::Scroll { .. } | Click::Component { .. } => {}
             Click::Tab(id) => return self.switch(&id).await,
             Click::Key(k) => return self.plain_key(&k).await,
             Click::Shell(k) => return self.shell_key(&k).await,
@@ -2068,6 +2155,15 @@ impl ScriptedApp {
                         .map(|t| self.busy_forms(t))
                         .unwrap_or_default(),
                     now: self.now,
+                    components: self
+                        .components
+                        .as_ref()
+                        .zip(self.active.as_ref().map(|t| t.0.as_str())),
+                    component: self
+                        .component
+                        .as_ref()
+                        .filter(|(at, _)| self.active.as_ref() == Some(at))
+                        .map(|(_, id)| id.as_str()),
                 };
                 render::render(tree, area, frame.buffer_mut(), &cx, drawn);
             }
