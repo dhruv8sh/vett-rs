@@ -28,10 +28,9 @@ pub(crate) struct Place {
 
 /// The stacks among `links`, lowest number first; what is in no stack is left out.
 ///
-/// A fork's branch can have the name of one here, and the data does not say which pull
-/// requests come from forks. Two kinds are certainly not a stack's lower part: one from a
-/// branch with the name of its own base, and one from the `default` branch, on which nearly
-/// every pull request would then sit.
+/// An empty `head` is a fork's branch, on which nothing here is built. Two more kinds are not
+/// a stack's lower part: one from a branch with the name of its own base, and one from the
+/// `default` branch, on which nearly every pull request would then sit.
 pub(crate) fn places(links: &[Link<'_>], default: &str) -> Vec<Place> {
     let mut heads: HashMap<&str, Vec<usize>> = HashMap::new();
     for (i, l) in links.iter().enumerate() {

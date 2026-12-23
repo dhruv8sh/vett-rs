@@ -157,7 +157,12 @@ pub(crate) fn source(host: &Host) -> Result<(Vec<Value>, Vec<String>), Error> {
             .iter()
             .map(|pr| Link {
                 number: pr["number"].as_u64().unwrap_or(0),
-                head: string(&pr["head_ref"]),
+                // Nothing here is built on a fork's branch, whatever its name.
+                head: if pr["cross_repository"] == true {
+                    ""
+                } else {
+                    string(&pr["head_ref"])
+                },
                 base: string(&pr["base_ref"]),
             })
             .collect();

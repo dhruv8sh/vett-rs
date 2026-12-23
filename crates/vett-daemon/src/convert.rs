@@ -49,6 +49,7 @@ pub fn pr(p: PullRequest) -> PullRequestDto {
         draft: p.is_draft,
         url: p.url,
         head_ref: p.head_ref,
+        cross_repository: p.cross_repository,
         base_ref: p.base_ref,
         milestone: p.milestone,
         labels: p.labels,

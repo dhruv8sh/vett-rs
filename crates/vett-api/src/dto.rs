@@ -287,6 +287,9 @@ pub struct PullRequestDto {
     pub draft: bool,
     pub url: String,
     pub head_ref: String,
+    /// `head_ref` is a branch of a fork, whatever this repository has by that name.
+    #[serde(default)]
+    pub cross_repository: bool,
     #[serde(default)]
     pub base_ref: String,
     /// Title of the milestone, if any.

@@ -433,6 +433,9 @@ effects (notify, open a tab or URL, copy), draft-then-confirm, tab specification
 declared actions and components. Widgets take colour **roles** (`Role::Danger`), never
 colours. See the crate's documentation.
 
+Form fields are `text`, `area` (several lines: `enter` starts a new one, `ctrl+enter` sends),
+`secret`, `select`, `check` and `multi`.
+
 ### Components
 
 What the shared widgets cannot show, a package draws itself, once for each app:

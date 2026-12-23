@@ -293,7 +293,8 @@ fn misplaced(pr: &Value, open: &Open, train: &[&Entry], at: usize) -> Option<Wai
     let below = open.prs.iter().find(|p| {
         p["number"] != pr["number"]
             && p["head_ref"] == pr["base_ref"]
-            // From a fork's branch of the same name (`main` into `main`): not a stack.
+            // A fork's branch of the same name (`main` into `main`, say): not a stack.
+            && p["cross_repository"] != true
             && p["head_ref"] != p["base_ref"]
     })?;
     let n = below["number"].as_u64()?;

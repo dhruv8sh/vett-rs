@@ -355,3 +355,21 @@ fn the_desktop_has_buttons_for_the_same() {
 fn every_state_draws_on_both_surfaces() {
     check_every_state(&mut host(), "stacks");
 }
+
+#[test]
+fn nothing_is_built_on_a_fork_s_branch_of_the_same_name() {
+    let rows = |fork: bool| {
+        let mut host = FakeHost::start(vett_pkg_github::package(), move |name, _| {
+            Ok(match name {
+                "project.list" => json!([{ "name": "vett", "repo": "o/vett" }]),
+                "pr.list" => json!({ "items": [
+                    pr(1, "main", json!({ "head_ref": "dev", "cross_repository": fork })),
+                    pr(2, "dev", json!({})),
+                ] }),
+                _ => json!({}),
+            })
+        });
+        host.source("stacks").len()
+    };
+    assert_eq!((rows(false), rows(true)), (2, 0));
+}

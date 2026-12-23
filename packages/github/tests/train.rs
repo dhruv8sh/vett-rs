@@ -218,6 +218,19 @@ fn a_wrong_order_in_a_stack_is_a_warning() {
         (&rows[1]["misplaced"], &rows[1]["ready"]),
         (&json!(false), &json!(true))
     );
+
+    // The same names, but #1 comes from a fork.
+    f.lock().unwrap()["o/a"] = json!({ "items": [
+        pr("o/a", 1, json!({ "cross_repository": true })),
+        pr("o/a", 2, json!({ "base_ref": "b1" })),
+    ] });
+    h.action("train", "remove", vec![rows[0].clone()], Value::Null)
+        .unwrap();
+    // A change of the order shows with the list it had; the next refresh asks again.
+    h.source("train");
+    let rows = h.source("train");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["state"], "✔ ready");
 }
 
 #[test]

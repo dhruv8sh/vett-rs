@@ -249,6 +249,24 @@ and press `?` for every key.
   `enter` or `v` opens its details (mergeability, failing checks with their links, who
   approved, requested changes or is still asked), `o` opens it in the browser. `K` and `J` jump
   between your pull requests and the ones asking for your review.
+- **Stacks** (with Pull requests). Open pull requests that build on each other, bottom first,
+  tagged `Holds up`, `Waits`, `Conflict` or `Loop`. `enter` shows why one waits, `V` goes to it
+  on the Pull requests page, `M` merges it with everything below it. Whether a branch is behind
+  its base is not checked.
+- **Merge train** (with Pull requests). The order in which you want to merge, one train per
+  repository. `T` on the Pull requests page adds the selected ones; `K` and `J` move, `x` takes
+  one out, `M` merges the first once it is ready. The order is kept over restarts, and nothing
+  is ever merged by itself.
+- **Issues.** Every open issue, in a milestone or not (the 500 changed last), with what blocks
+  it. `s` shows those that can start now, `b` the blocked ones and `a` yours; queries take
+  `is:ready`, `is:blocked`, `is:in_progress`, `is:epic` and `is:mine`. `n` opens or drafts one;
+  `L` labels, `m` milestone, `A` assign, `c` comment, `B` blocker, `P` parent (`F` picks the
+  focus here), `l` start a task.
+- **Releases** (with Milestones). How far each milestone is and what is still open. `n` has an
+  agent draft the notes, `e` edits them and creates the draft release on GitHub (asks first),
+  `x` throws them away. Notes are kept until vett closes.
+- **Costs** (with Projects). What agents cost by project, action, day or model: `h` and `l`
+  change the grouping, `p` the period, `V` goes to the setting with the daily cap.
 - **Loading.** Pull requests and review requests appear repository by repository as they
   arrive, small batches first, and a background refresh only replaces the list once it is
   complete. The title says `streaming…` while loading and `capped` when a repository had more
@@ -344,8 +362,11 @@ vett worktree gc [--dry-run] [--yes]                    # apply the cleanup poli
   claude with no prompt. When a session already runs there it asks first; with `--yes` it
   refuses instead, so two sessions are never started unasked.
 - In the TUI, the Worktrees tab (`7`) shows the same table, refreshed every 10 seconds while
-  open, with a `size` column (measured every 2 minutes). Keys: `t` open a terminal, `e` editor, `l` launch (asks when a session runs), `x` remove, `X` prune,
+  open, with a `size` column (measured every 10 minutes). Keys: `t` open a terminal, `e` editor, `l` launch (asks when a session runs), `x` remove, `X` prune,
   `S` suggest worktrees for removal (clean, pushed/up-to-date, merged/done, idle; asks first), `i` idle only, `/` filter, `r` refresh.
+- In the TUI and the desktop app `X` and `S` keep to the focused projects, and a removal says
+  what it kept and why. A worktree of an unfinished task stays: finish, abandon or delete the
+  task first.
 - `--suggested` works completely offline using local git state (clean tree, no unpushed commits,
   and ancestry, cherry-pick, or squash-merge into the default branch) plus locally synced task/PR
   state, moving linked tasks to `done` and optionally deleting their local branches (`--delete-branch`).
