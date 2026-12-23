@@ -527,12 +527,21 @@ impl Host {
     fn resolved(&self, diagnostics: &mut Vec<String>) -> crate::bindings::Resolved {
         let (catalog, problems) = self.catalog();
         diagnostics.extend(problems);
-        let file = RootConfig::load(&self.0.paths)
-            .and_then(|r| files::keymaps(&r.keymaps_path(&self.0.paths)))
-            .unwrap_or_else(|e| {
-                diagnostics.push(e.to_string());
-                KeyFile::default()
-            });
+        let mut say = |e: files::FileError| {
+            let e = e.to_string();
+            if !diagnostics.contains(&e) {
+                diagnostics.push(e);
+            }
+        };
+        // A mistake in vett.ron is no reason to forget the keys.
+        let root = RootConfig::load(&self.0.paths).unwrap_or_else(|e| {
+            say(e);
+            RootConfig::default()
+        });
+        let file = files::keymaps(&root.keymaps_path(&self.0.paths)).unwrap_or_else(|e| {
+            say(e);
+            KeyFile::default()
+        });
         let resolved = catalog.resolve(&file);
         diagnostics.extend(resolved.reported().map(|p| format!("keymaps.ron: {p}")));
         resolved

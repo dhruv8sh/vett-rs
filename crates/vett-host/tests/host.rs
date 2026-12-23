@@ -633,3 +633,20 @@ async fn a_package_that_names_its_pages_differently_still_shows() {
     );
     host.source("a:a-tab", Context::hook()).await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mistake_in_vett_ron_leaves_the_persons_keys() {
+    let h = H::new();
+    vett_host::files::scaffold(&h.paths).unwrap();
+    h.package("a", &[]);
+    let keymaps = h.paths.config_dir.join("keymaps.ron");
+    fs::write(keymaps, r#"{ "global": { "n": "shell:list:down" } }"#).unwrap();
+    let host = h.start(timings()).await;
+    assert_eq!(host.keys().builtins["down"], ["n"]);
+    fs::write(h.paths.config_dir.join("vett.ron"), "(tabs: [").unwrap();
+    host.reload().await;
+    assert_eq!(host.keys().builtins["down"], ["n"]);
+    let said = host.status().diagnostics;
+    let about = said.iter().filter(|d| d.contains("vett.ron")).count();
+    assert_eq!(about, 1, "said once: {said:?}");
+}
