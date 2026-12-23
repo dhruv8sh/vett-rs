@@ -227,7 +227,7 @@ impl PackageRuntime {
             state.clock.now(),
         );
         if let Some(old) = old {
-            models = models.with_rows_of(&old.models);
+            models = models.continuing(&old.models);
         }
         Loaded {
             packages,

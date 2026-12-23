@@ -460,6 +460,64 @@ async fn confirmation_is_refused_when_rows_changed() {
     assert!(w.store.log.lock().unwrap().is_empty());
 }
 
+/// The packages may load again between the question and the answer.
+#[tokio::test]
+async fn a_confirmation_outlives_a_reload() {
+    let w = world(None);
+    w.models.refresh(&tab()).await.unwrap();
+    let demo = demo(&w.store);
+    let load = |decls| {
+        let now = "2026-03-01T00:00:00Z".parse().unwrap();
+        Models::load(decls, None, demo.journal.clone(), now)
+    };
+    let ask = || async {
+        match w.models.action(req("delete", &["2"])).await.outcome {
+            ActionOutcome::NeedsConfirmation { token, .. } => Confirm {
+                id: RequestId(8),
+                token,
+            },
+            other => panic!("{other:?}"),
+        }
+    };
+    let refused = |r: vett_protocol::ActionResponse| match r.outcome {
+        ActionOutcome::Failed { error } => error.kind,
+        other => panic!("{other:?}"),
+    };
+
+    // The action now does something else than what was shown, or is another package's.
+    let changed = |package: &str, code: Arc<dyn TabCode>| {
+        let decl = TabDecl {
+            name: "items".into(),
+            package: package.into(),
+            spec: decls(&demo)[1].spec.clone(),
+            code,
+        };
+        load(vec![decl]).continuing(&w.models)
+    };
+    let c = ask().await;
+    let other = changed("demo", Arc::new(Sneaky(demo.clone())));
+    assert_eq!(refused(other.confirm(c).await), ErrKind::Conflict);
+    let c = ask().await;
+    let other = changed("other", Arc::new(Items(demo.clone())));
+    assert_eq!(refused(other.confirm(c).await), ErrKind::Conflict);
+    assert!(w.store.log.lock().unwrap().is_empty(), "nothing ran");
+
+    let early = ask().await;
+    let next = load(decls(&demo)).continuing(&w.models);
+    // Asked of the old packages while the new ones took over.
+    let late = ask().await;
+    let done = next.confirm(early.clone()).await.outcome;
+    assert_eq!(done, ActionOutcome::Done { result: json!(1) });
+    assert_eq!(*w.store.log.lock().unwrap(), ["delete [2]"]);
+    // Still only once, and the late one is known: its row is gone.
+    assert_eq!(
+        refused(next.confirm(early.clone()).await),
+        ErrKind::NotFound
+    );
+    assert_eq!(refused(w.models.confirm(early).await), ErrKind::NotFound);
+    assert_eq!(refused(next.confirm(late).await), ErrKind::Conflict);
+}
+
 #[tokio::test]
 async fn confirmations_expire() {
     let w = world(Some(Duration::from_millis(1)));
@@ -588,7 +646,7 @@ async fn rows_outlive_a_reload_until_the_source_runs_again() {
     let before = w.models.snapshot(&tab()).unwrap();
     assert_ne!(before.rows, []);
 
-    let same = world(None).models.with_rows_of(&w.models);
+    let same = world(None).models.continuing(&w.models);
     assert_eq!(same.snapshot(&tab()).unwrap(), before);
     // The next refresh is a change to what clients have.
     let delta = same.refresh(&tab()).await.unwrap();
@@ -612,7 +670,7 @@ async fn rows_outlive_a_reload_until_the_source_runs_again() {
         };
         let now = "2026-03-01T00:00:00Z".parse().unwrap();
         let next = Models::load(vec![decl], None, demo.journal.clone(), now);
-        let next = next.with_rows_of(&w.models);
+        let next = next.continuing(&w.models);
         assert_eq!(next.snapshot(&tab()).unwrap().rev, 0);
     }
 }

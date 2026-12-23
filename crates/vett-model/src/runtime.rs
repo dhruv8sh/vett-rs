@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value as Json, json};
@@ -56,6 +56,11 @@ struct Slot {
 
 struct Pending {
     tab: TabId,
+    package: String,
+    /// The tab as it was asked of. After a reload it is another one.
+    slot: Weak<Slot>,
+    /// What the person was shown.
+    preview: Json,
     action: String,
     rows: Vec<Row>,
     args: Json,
@@ -67,7 +72,8 @@ pub struct Models {
     journal: Arc<Journal>,
     slots: BTreeMap<TabId, Arc<Slot>>,
     diagnostics: Vec<Diagnostic>,
-    pending: Mutex<HashMap<String, Pending>>,
+    /// Shared with the models these continue.
+    pending: Arc<Mutex<HashMap<String, Pending>>>,
     rev: AtomicU64,
     ttl: Duration,
 }
@@ -202,16 +208,18 @@ impl Models {
             journal,
             slots,
             diagnostics,
-            pending: Mutex::new(HashMap::new()),
+            pending: Arc::default(),
             rev: AtomicU64::new(1),
             ttl: CONFIRM_TTL,
         }
     }
 
     /// Starts from the rows `old` had, for every tab declared as it was: until its source
-    /// has run again, what is on people's screens can still be acted on.
+    /// has run again, what is on people's screens can still be acted on. Questions `old`
+    /// asked can be answered here.
     #[must_use]
-    pub fn with_rows_of(self, old: &Models) -> Models {
+    pub fn continuing(mut self, old: &Models) -> Models {
+        self.pending = old.pending.clone();
         for (id, slot) in &self.slots {
             let Some(was) = old.slots.get(id) else {
                 continue;
@@ -466,24 +474,10 @@ impl Models {
             ))
         })?;
         let rows = Self::selection(&slot, spec.rows, &req.rows)?;
-        let trace = self.journal.new_trace();
-        let opts = CallOpts {
-            initiator: Initiator::Person,
-            mode: Mode::DryRun,
-            trace: Some(trace),
-        };
-        let result = Self::run(&slot, &req.action, &rows, &req.args, opts).await?;
-        let effects = self.journal.for_trace(trace);
-        let preview = json!({
-            "result": result,
-            "effects": effects.iter().map(|e| json!({
-                "primitive": e.primitive, "effect": e.effect, "preview": e.preview,
-            })).collect::<Vec<_>>(),
-        });
+        let (preview, destructive) = self.preview(&slot, &req.action, &rows, &req.args).await?;
         if req.dry_run {
             return Ok(ActionOutcome::Preview { preview });
         }
-        let destructive = effects.iter().any(|e| e.effect == Effect::Destructive);
         if destructive || spec.confirm == ConfirmPolicy::Always {
             let token = uuid::Uuid::new_v4().to_string();
             let mut pending = lock(&self.pending);
@@ -501,6 +495,9 @@ impl Models {
                 token.clone(),
                 Pending {
                     tab: req.tab.clone(),
+                    package: slot.tab.package.clone(),
+                    slot: Arc::downgrade(&slot),
+                    preview: preview.clone(),
                     action: req.action.clone(),
                     rows,
                     args: req.args.clone(),
@@ -513,6 +510,32 @@ impl Models {
             });
         }
         self.live(&slot, &req.action, &rows, &req.args).await
+    }
+
+    /// What an action would do, and whether some of it is destructive.
+    async fn preview(
+        &self,
+        slot: &Slot,
+        action: &str,
+        rows: &[Row],
+        args: &Json,
+    ) -> Result<(Json, bool), PrimError> {
+        let trace = self.journal.new_trace();
+        let opts = CallOpts {
+            initiator: Initiator::Person,
+            mode: Mode::DryRun,
+            trace: Some(trace),
+        };
+        let result = Self::run(slot, action, rows, args, opts).await?;
+        let effects = self.journal.for_trace(trace);
+        let preview = json!({
+            "result": result,
+            "effects": effects.iter().map(|e| json!({
+                "primitive": e.primitive, "effect": e.effect, "preview": e.preview,
+            })).collect::<Vec<_>>(),
+        });
+        let destructive = effects.iter().any(|e| e.effect == Effect::Destructive);
+        Ok((preview, destructive))
     }
 
     async fn live(
@@ -563,6 +586,16 @@ impl Models {
                     "the selected rows changed since the preview; run the action again to see the new preview",
                 ));
             }
+        }
+        // The packages loaded again since: it must still do what the person agreed to.
+        if !std::ptr::eq(p.slot.as_ptr(), Arc::as_ptr(&slot))
+            && (p.package != slot.tab.package
+                || self.preview(&slot, &p.action, &p.rows, &p.args).await?.0 != p.preview)
+        {
+            return Err(PrimError::new(
+                ErrKind::Conflict,
+                "the package changed since the preview; run the action again to see the new preview",
+            ));
         }
         self.live(&slot, &p.action, &p.rows, &p.args).await
     }
