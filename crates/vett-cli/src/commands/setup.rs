@@ -35,6 +35,8 @@ struct SetupReport {
     login: Option<String>,
     project: Option<ProjectDto>,
     note: Option<String>,
+    /// What became of the suggested packages.
+    packages: Option<String>,
 }
 
 fn probe(lookup: impl Fn(&str) -> Option<String>) -> Vec<Dependency> {
@@ -169,12 +171,15 @@ pub async fn run(ctx: &Ctx, args: SetupArgs) -> CmdResult {
         (None, Some("skipped project registration".to_string()))
     };
 
+    let packages = super::package::offer_defaults(ctx, interactive).await?;
+
     if ctx.json {
         output::print_json(&SetupReport {
             dependencies,
             login,
             project,
             note,
+            packages,
         });
     } else {
         match (&project, &note) {
@@ -184,6 +189,9 @@ pub async fn run(ctx: &Ctx, args: SetupArgs) -> CmdResult {
             (Some(p), _) => out!("✓ project: {} ({})", p.name, p.repo),
             (None, Some(n)) => out!("- {n}"),
             (None, None) => {}
+        }
+        if let Some(p) = &packages {
+            out!("- {p}");
         }
         out!("Setup complete.");
     }

@@ -1,6 +1,7 @@
 //! What the `vett package` commands do to the config directory. They work without a running
 //! daemon; the daemon notices or is asked to reload.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,7 @@ use vett_paths::Paths;
 use crate::files::{
     self, FileError, MANIFEST_FILE, Manifest, PACKAGE_CONFIG_FILE, PackageEntry, RootConfig,
 };
+use crate::registry::{FromRegistry, Origin, Origins};
 use crate::trust::{Grant, TrustStore, hash_file};
 
 #[derive(Debug, thiserror::Error)]
@@ -22,6 +24,10 @@ pub enum InstallError {
     Unknown(String),
     #[error("package `{0}` is already installed")]
     Exists(String),
+    #[error("the checksum of `{0}` is not confirmed")]
+    Unconfirmed(String),
+    #[error("the checksum of `{program}` does not match: it is {got}")]
+    Mismatch { program: String, got: String },
     #[error("{}: {message}", path.display())]
     Source { path: PathBuf, message: String },
 }
@@ -147,42 +153,139 @@ pub fn list(paths: &Paths) -> Result<PackagesDto, FileError> {
     })
 }
 
-/// Copies the package in `source` (its `package.ron`, `config.ron` and binary) into the
+/// SHA-256 sums of programs, from someone who vouches for them: a registry's verified index,
+/// or the person. Nothing is installed or approved without one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Checksums(BTreeSet<String>);
+
+impl Checksums {
+    pub fn parse<S: AsRef<str>>(sums: impl IntoIterator<Item = S>) -> Result<Self, String> {
+        sums.into_iter()
+            .map(|s| {
+                let s = s.as_ref().trim().to_ascii_lowercase();
+                if s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit()) {
+                    Ok(s)
+                } else {
+                    Err(format!("`{s}` is no SHA-256: it has 64 hexadecimal digits"))
+                }
+            })
+            .collect::<Result<_, _>>()
+            .map(Self)
+    }
+
+    fn confirm(&self, program: &str, got: &str) -> Result<(), InstallError> {
+        if self.0.is_empty() {
+            return Err(InstallError::Unconfirmed(program.to_owned()));
+        }
+        if self.0.contains(got) {
+            return Ok(());
+        }
+        Err(InstallError::Mismatch {
+            program: program.to_owned(),
+            got: got.to_owned(),
+        })
+    }
+}
+
+/// The programs a package ships, relative to its directory: its binary, then the method
+/// plugins in it.
+fn programs(manifest: &Manifest) -> Vec<String> {
+    let plugins = manifest
+        .plugins
+        .iter()
+        .filter(|p| p.local_program(Path::new("")).is_some())
+        .filter_map(|p| p.command.first().cloned());
+    std::iter::once(manifest.binary.clone())
+        .chain(plugins)
+        .collect()
+}
+
+/// A file copied beside its place, removed unless put there.
+struct Staged {
+    tmp: PathBuf,
+    to: PathBuf,
+}
+
+impl Staged {
+    fn copy(from: &Path, to: PathBuf, mode: u32) -> Result<Self, InstallError> {
+        let parent = to.parent().unwrap_or(Path::new("."));
+        fs::create_dir_all(parent).map_err(|e| source_error(parent, e))?;
+        let mut tmp = to.clone().into_os_string();
+        tmp.push(format!(".{}.tmp", std::process::id()));
+        let staged = Self {
+            tmp: tmp.into(),
+            to,
+        };
+        fs::copy(from, &staged.tmp)
+            .and_then(|_| fs::set_permissions(&staged.tmp, fs::Permissions::from_mode(mode)))
+            .map_err(|e| source_error(from, e))?;
+        Ok(staged)
+    }
+
+    fn place(self) -> Result<(), InstallError> {
+        fs::rename(&self.tmp, &self.to).map_err(|e| source_error(&self.to, e))
+    }
+}
+
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.tmp);
+    }
+}
+
+/// Copies the package in `source` (its `package.ron`, `config.ron` and programs) into the
 /// config directory and lists it in `vett.ron`. It does not run until approved.
-/// `binary` is where the executable is now, when not beside the manifest.
+///
+/// Every program must have one of `sums`; the copies are checked, before any is put in place.
+/// `binary` is where the executable is now, when not beside the manifest; `registry` is where
+/// it came from, if from one.
 pub fn add(
     paths: &Paths,
     source: &Path,
     binary: Option<&Path>,
     projects: Vec<String>,
     replace: bool,
+    sums: &Checksums,
+    registry: Option<FromRegistry>,
 ) -> Result<Manifest, InstallError> {
     let manifest = Manifest::load(source, None)?;
     let binary = binary.map_or_else(|| source.join(&manifest.binary), Path::to_path_buf);
     if !binary.is_file() {
         return Err(source_error(&binary, "no such binary (build it first)"));
     }
+    if sums.0.is_empty() {
+        return Err(InstallError::Unconfirmed(manifest.binary));
+    }
     files::scaffold(paths)?;
     let dir = paths.packages_dir().join(&manifest.name);
     if dir.exists() && !replace {
         return Err(InstallError::Exists(manifest.name));
     }
-    let target = dir.join(&manifest.binary);
-    let parent = target.parent().unwrap_or(&dir);
-    fs::create_dir_all(parent).map_err(|e| source_error(parent, e))?;
-    copy_atomic(&binary, &target, 0o755)?;
-    copy_atomic(&source.join(MANIFEST_FILE), &dir.join(MANIFEST_FILE), 0o644)?;
-    for plugin in &manifest.plugins {
-        if let (Some(from), Some(to)) = (plugin.local_program(source), plugin.local_program(&dir)) {
-            let parent = to.parent().unwrap_or(&dir);
-            fs::create_dir_all(parent).map_err(|e| source_error(parent, e))?;
-            copy_atomic(&from, &to, 0o755)?;
-        }
+    let new = !dir.exists();
+    let staged = stage(source, &binary, &dir, &manifest, sums);
+    if staged.is_err() && new {
+        // Only the empty directories staging made: it removed its files.
+        let _ = fs::remove_dir_all(&dir);
+    }
+    let (staged, confirmed) = staged?;
+    let mut origins = Origins::load(paths)?;
+    origins.packages.insert(
+        manifest.name.clone(),
+        Origin {
+            registry,
+            version: manifest.version.clone(),
+            programs: confirmed,
+        },
+    );
+    // First, so an interrupted install leaves programs that do not match, never unknown ones.
+    origins.save()?;
+    for file in staged {
+        file.place()?;
     }
     // The person's settings survive an upgrade.
     let config = source.join(PACKAGE_CONFIG_FILE);
     if config.is_file() && !dir.join(PACKAGE_CONFIG_FILE).exists() {
-        copy_atomic(&config, &dir.join(PACKAGE_CONFIG_FILE), 0o644)?;
+        Staged::copy(&config, dir.join(PACKAGE_CONFIG_FILE), 0o644)?.place()?;
     }
     files::add_entry(
         paths,
@@ -195,15 +298,54 @@ pub fn add(
     Ok(manifest)
 }
 
-fn copy_atomic(from: &Path, to: &Path, mode: u32) -> Result<(), InstallError> {
-    let tmp = to.with_extension(format!("{}.tmp", std::process::id()));
-    fs::copy(from, &tmp)
-        .and_then(|_| fs::set_permissions(&tmp, fs::Permissions::from_mode(mode)))
-        .and_then(|()| fs::rename(&tmp, to))
-        .map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            source_error(from, e)
-        })
+/// The manifest and programs copied beside their places, and each program's confirmed sum.
+fn stage(
+    source: &Path,
+    binary: &Path,
+    dir: &Path,
+    manifest: &Manifest,
+    sums: &Checksums,
+) -> Result<(Vec<Staged>, BTreeMap<String, String>), InstallError> {
+    let mut staged = vec![Staged::copy(
+        &source.join(MANIFEST_FILE),
+        dir.join(MANIFEST_FILE),
+        0o644,
+    )?];
+    let mut confirmed = BTreeMap::new();
+    for (i, program) in programs(manifest).into_iter().enumerate() {
+        let from = if i == 0 {
+            binary.to_path_buf()
+        } else {
+            source.join(&program)
+        };
+        let file = Staged::copy(&from, dir.join(&program), 0o755)?;
+        let got = hash_file(&file.tmp).map_err(|e| source_error(&from, e))?;
+        sums.confirm(&program, &got)?;
+        confirmed.insert(program, got);
+        staged.push(file);
+    }
+    Ok((staged, confirmed))
+}
+
+/// Confirms the programs of `name` as they are on disk now, for one changed there by hand.
+pub fn confirm(paths: &Paths, name: &str, sums: &Checksums) -> Result<(), InstallError> {
+    let found = inspect(paths, &entry(paths, name)?);
+    let manifest = found.manifest.map_err(|e| source_error(&found.dir, e))?;
+    let mut confirmed = BTreeMap::new();
+    for program in programs(&manifest) {
+        let path = found.dir.join(&program);
+        let got = hash_file(&path).map_err(|e| source_error(&path, e))?;
+        sums.confirm(&program, &got)?;
+        confirmed.insert(program, got);
+    }
+    let mut origins = Origins::load(paths)?;
+    let origin = Origin {
+        registry: None,
+        version: manifest.version,
+        programs: confirmed,
+    };
+    origins.packages.insert(name.to_owned(), origin);
+    Ok(origins.save()?)
 }
 
 fn entry(paths: &Paths, name: &str) -> Result<PackageEntry, InstallError> {
@@ -227,7 +369,19 @@ pub fn pending_approval(
 }
 
 /// Approves exactly what [`pending_approval`] returned, so what the person saw is what runs.
+/// Refused unless the checksum of every program in it was confirmed.
 pub fn approve(paths: &Paths, name: &str, hash: &str, grant: &Grant) -> Result<(), InstallError> {
+    let origins = Origins::load(paths)?;
+    let confirmed = origins.packages.get(name).map(|o| &o.programs);
+    let known = |sum: &str| confirmed.is_some_and(|c| c.values().any(|v| v == sum));
+    if !known(hash) {
+        return Err(InstallError::Unconfirmed(name.to_owned()));
+    }
+    for sum in grant.plugin_sums() {
+        if !known(sum) {
+            return Err(InstallError::Unconfirmed(name.to_owned()));
+        }
+    }
     Ok(TrustStore::load(paths.package_trust_file())?.approve(name, hash, grant)?)
 }
 
@@ -273,6 +427,10 @@ pub fn remove(paths: &Paths, name: &str, purge: bool) -> Result<(), InstallError
         return Err(InstallError::Unknown(name.to_owned()));
     }
     TrustStore::load(paths.package_trust_file())?.forget(name)?;
+    let mut origins = Origins::load(paths)?;
+    if purge && origins.packages.remove(name).is_some() {
+        origins.save()?;
+    }
     if purge && dir.is_dir() {
         fs::remove_dir_all(&dir).map_err(|e| source_error(&dir, e))?;
     }

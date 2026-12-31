@@ -46,6 +46,7 @@ daemon creates the missing ones when it starts.
     config: "config.ron",
     theme: "theme.ron",
     mobile: "mobile.ron",
+    registry: "dhruv8sh/vett-packages",   // where packages come from by name
     packages: [
         (name: "reviews", enabled: true),
         (name: "guard", projects: ["owner/name", "~/work/thing"]),
@@ -251,7 +252,7 @@ binding. Its `quit` does nothing while a wizard is open.
 First-party packages give one verb one key: `enter` inspect, `o` open in the browser, `t`
 terminal, `e` editor (also `c`), `x` remove or delete, `y` copy, `l` start a task or agent,
 `n` new, `L` labels, `m` milestone, `c` cancel (builds, review runs). A test
-(`packages/testkit/tests/default_keys.rs`) fails on any conflicting default.
+(`e2e/tests/default_keys.rs` in vett-packages) fails on any conflicting default.
 
 A changed default does not change a `keymaps.ron` that is already there: the file lists the
 keys each action had when it was written, and those stay. Only actions and shell keys the file
@@ -410,9 +411,12 @@ with `Call::Call` runs with no more than what every caller on the way has.
 ## Commands
 
 ```text
-vett package add <dir> [--binary PATH] [--project P]... [--replace] [--yes]
+vett package search [--registry R]
+vett package add <name> [--from-source [--rev REV --sha256 SUM]] [--registry R] [--project P]... [--replace] [--yes]
+vett package add ./<dir> --sha256 SUM [--binary PATH] [--project P]... [--replace] [--yes]
+vett package update [<name>]... [--check | --yes]
 vett package list
-vett package trust <name> [--yes | --revoke]
+vett package trust <name> [--sha256 SUM] [--yes | --revoke]
 vett package remove <name> [--purge]
 vett package reload
 ```
@@ -420,21 +424,39 @@ vett package reload
 The daemon also notices changes to `vett.ron`, approvals, manifests, package configs and
 binaries by itself.
 
-## vett's own packages
+## Registries
 
-What vett ships (`dashboard`, `github`, `tasks`, `git`, `rust`, `settings`) are packages like
-any other, built as `vett-pkg-<name>` beside
-`vett`. The daemon installs them into `packages/` when it starts, lists them in `vett.ron`
-and approves them, only while the binary and `package.ron` are exactly what it shipped.
-`vett update` carries them along.
+vett comes with no packages. Its own (`dashboard`, `github`, `tasks`, `git`, `rust`,
+`settings`) are in a repository of their own,
+[vett-packages](https://github.com/dhruv8sh/vett-packages), and `vett setup` offers them when
+none are installed. `registry` in `vett.ron` names another registry: `owner/name` on GitHub, or
+a directory (`"~/src/vett-packages"`).
 
-What you change stays yours: a package you removed or disabled is not brought back, a
-revoked approval stays revoked, a binary or manifest you replaced is left alone (and needs
-your approval), a package of yours with the same name is never overwritten, and `config.ron`
-is never written. When a package takes over others, as `github` did `prs`, `reviews` and
-`milestones`, it is enabled, limited to projects and approved as they were; if they differ in
-that, or you changed one, it waits for your approval. The ones you did not change are removed.
-Set `VETT_NO_FIRST_PARTY=1` to have none of this.
+**Nothing is installed or approved until the SHA-256 of every program in it is confirmed.** No
+option skips this, `--yes` included.
+
+| Installing | What is checked |
+|---|---|
+| `vett package add NAME` | the archive's checksum in the registry's index |
+| `vett package add NAME --from-source` | the checksum in the index of the source it builds; `Cargo.lock` pins what that depends on |
+| `… --from-source --rev REV --sha256 SUM` | the checksum you give of the source at that commit (`cargo xtask source-sum` prints it) |
+| `vett package add ./DIR --sha256 SUM` | the checksum you give of the program; one `--sha256` for each program it ships |
+| `vett package trust NAME` | that the program is one confirmed above; after changing it by hand, `--sha256 SUM` |
+| `vett package update` | as when it was installed, against the index of now |
+
+For a registry on GitHub, `gh` must also confirm, by their attestations, that the index and the
+archive were published by the registry's own `publish.yml`, from its `main` branch. Without `gh`
+or a sign-in nothing is installed. A registry in a directory has no attestations: its index is
+as trustworthy as the directory.
+
+A checksum says that a program is the one its publisher meant, not that it is harmless.
+`--from-source` runs the build scripts of the package and of its dependencies before you are
+asked for approval.
+
+A registry publishes one GitHub release for each SDK protocol, `protocol-<N>`, with `index.json`
+and the archives. vett reads only the one of the protocol it speaks. `vett package update`
+installs newer versions only, asks before it replaces each, and leaves a program you replaced
+alone. What was confirmed is recorded in `packages.json` in the data directory.
 
 ## Writing a package
 

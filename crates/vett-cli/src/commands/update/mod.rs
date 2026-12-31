@@ -51,6 +51,8 @@ How vett updates depends on how it was installed:
 The replaced binary is kept: `vett update --rollback` restores it. The daemon restarts on the
 new binary once no builds, reviews or agent calls are running.
 
+Packages are updated on their own: `vett package update`.
+
 Settings: updates.check, updates.auto (off | notify | install), updates.check_hours,
 updates.prereleases, notifications.update.";
 
@@ -245,10 +247,6 @@ async fn rollback(ctx: &Ctx, install: &Install, dir: &Path, yes: bool) -> CmdRes
     let _lock = lock(dir)?;
     let restored = swap::rollback(&exe, VERSION, &kept)
         .map_err(|e| ErrorBody::internal(format!("rolling back failed, nothing changed: {e}")))?;
-    let packages = swap::kept_packages(&kept);
-    if packages.is_dir() {
-        install_packages(&packages, &exe, &kept);
-    }
     say(
         ctx,
         &format!("vett {restored} is restored at {}", exe.display()),
@@ -398,7 +396,7 @@ fn missing(what: &str, e: &std::io::Error) -> ErrorBody {
 }
 
 /// The release archive target of this machine (as cargo-dist names them).
-fn release_target() -> Option<&'static str> {
+pub(crate) fn release_target() -> Option<&'static str> {
     match (std::env::consts::ARCH, std::env::consts::OS) {
         ("x86_64", "linux") => Some("x86_64-unknown-linux-musl"),
         ("aarch64", "linux") => Some("aarch64-unknown-linux-musl"),
@@ -408,7 +406,7 @@ fn release_target() -> Option<&'static str> {
     }
 }
 
-async fn download(url: &str, to: &Path) -> Result<(), ErrorBody> {
+pub(crate) async fn download(url: &str, to: &Path) -> Result<(), ErrorBody> {
     let mut cmd = Command::new("curl");
     cmd.args([
         "--proto",
@@ -524,19 +522,10 @@ async fn release_update(tag: &str, exe: &Path, dir: &Path) -> Result<(), ErrorBo
             exe.display()
         ))
     })?;
-    install_packages(new.parent().unwrap_or(&unpacked), exe, &kept);
     Ok(())
 }
 
-/// The package binaries that came with the new vett. vett itself is replaced already, so a
-/// failure only warns.
-fn install_packages(from: &Path, exe: &Path, kept: &Kept) {
-    if let Err(e) = swap::install_packages(from, exe, kept) {
-        eprintln!("vett: could not install the first-party packages beside it: {e}");
-    }
-}
-
-fn git(repo: &Path) -> Command {
+pub(crate) fn git(repo: &Path) -> Command {
     let mut cmd = Command::new("git");
     for var in GIT_REPO_ENV {
         cmd.env_remove(var);
@@ -612,10 +601,6 @@ async fn source_update(
         let staged =
             swap::stage(exe, VERSION, &kept).map_err(|e| io_error("cannot keep", exe, &e))?;
         let mut cargo = Command::new("cargo");
-        // cargo replaces the package binaries with vett's own.
-        if let Err(e) = swap::keep_packages(exe, &kept) {
-            eprintln!("vett: could not keep the replaced packages for --rollback: {e}");
-        }
         cargo
             .args(["install", "--locked", "--force", "--path"])
             .arg(worktree.path.join("crates/vett-cli"))
@@ -645,7 +630,6 @@ async fn source_update(
             exe.display()
         ))
     })?;
-    install_packages(new.parent().unwrap_or(dir), exe, &kept);
     Ok(exe.to_path_buf())
 }
 

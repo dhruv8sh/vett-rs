@@ -26,13 +26,5 @@ vett-sdk.workspace = true
 vett-tui.workspace = true
 vett-view.workspace = true
 
-[dev-dependencies]
-vett-pkg-dashboard.workspace = true
-vett-pkg-git.workspace = true
-vett-pkg-github.workspace = true
-vett-pkg-rust.workspace = true
-vett-pkg-settings.workspace = true
-vett-pkg-tasks.workspace = true
-
 [lints]
 workspace = true

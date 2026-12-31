@@ -17,6 +17,7 @@ use vett_daemon::config::Config;
 use vett_daemon::executables::ExecutableHost;
 use vett_daemon::packages::PackageRuntime;
 use vett_daemon::state::{AppState, Ports};
+use vett_host::install::Checksums;
 use vett_paths::Paths;
 use vett_protocol::{
     ActionOutcome, ActionRequest, Catalogue, ClientInfo, Confirm, RequestId, ServerMsg, Surface,
@@ -109,6 +110,11 @@ fn harness() -> H {
     }
 }
 
+fn sums(files: &[std::path::PathBuf]) -> Checksums {
+    let of = |f: &std::path::PathBuf| vett_host::trust::hash_file(f).unwrap();
+    Checksums::parse(files.iter().map(of)).unwrap()
+}
+
 impl H {
     fn paths(&self) -> Paths {
         Paths::from_home(self.home.path())
@@ -132,10 +138,15 @@ impl H {
             ),
         )
         .unwrap();
-        vett_host::install::add(&self.paths(), &source, None, Vec::new(), false).unwrap();
+        let sums = sums(&[source.join("run.sh")]);
+        vett_host::install::add(&self.paths(), &source, None, Vec::new(), false, &sums, None)
+            .unwrap();
     }
 
+    /// Confirms the program that is there now and approves it.
     fn approve(&self, name: &str) {
+        let program = self.paths().packages_dir().join(name).join("run.sh");
+        vett_host::install::confirm(&self.paths(), name, &sums(&[program])).unwrap();
         let (_, grant, hash) = vett_host::install::pending_approval(&self.paths(), name).unwrap();
         vett_host::install::approve(&self.paths(), name, &hash, &grant).unwrap();
     }
@@ -410,8 +421,16 @@ async fn plugins_programs_and_a_changed_binary() {
             exec: ["echo"], plugins: [(name: "echo", command: ["./plug.sh"])])"#,
     )
     .unwrap();
-    vett_host::install::add(&h.paths(), &source, None, Vec::new(), false).unwrap();
+    // Every program it ships needs its sum.
+    let add = |sums: &Checksums| {
+        vett_host::install::add(&h.paths(), &source, None, Vec::new(), false, sums, None)
+    };
+    let refused = add(&sums(&[source.join("run.sh")])).unwrap_err();
+    assert!(refused.to_string().contains("./plug.sh"), "{refused}");
+    add(&sums(&[source.join("run.sh"), source.join("plug.sh")])).unwrap();
     let approve = || {
+        let programs = ["run.sh", "plug.sh"].map(|f| h.paths().packages_dir().join("sh").join(f));
+        vett_host::install::confirm(&h.paths(), "sh", &sums(&programs)).unwrap();
         let (_, grant, hash) = vett_host::install::pending_approval(&h.paths(), "sh").unwrap();
         vett_host::install::approve(&h.paths(), "sh", &hash, &grant).unwrap();
     };

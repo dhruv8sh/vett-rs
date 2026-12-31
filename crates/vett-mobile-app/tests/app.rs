@@ -102,7 +102,12 @@ fn install(home: &std::path::Path, paths: &Paths, title: &str) {
     let manifest =
         r#"(name: "birds", version: "1", binary: "run.sh", permissions: ["store_read"])"#;
     std::fs::write(source.join("package.ron"), manifest).unwrap();
-    vett_host::install::add(paths, &source, None, Vec::new(), true).unwrap();
+    let sums =
+        vett_host::install::Checksums::parse([
+            vett_host::trust::hash_file(&source.join("run.sh")).unwrap()
+        ])
+        .unwrap();
+    vett_host::install::add(paths, &source, None, Vec::new(), true, &sums, None).unwrap();
     let (_, grant, hash) = vett_host::install::pending_approval(paths, "birds").unwrap();
     vett_host::install::approve(paths, "birds", &hash, &grant).unwrap();
 }

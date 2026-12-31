@@ -53,11 +53,6 @@ check() {
 package() {
   cd "$_name"
   install -Dm755 target/dist/vett "$pkgdir/usr/bin/vett"
-  # The first-party packages, which vett installs from beside itself.
-  local p
-  for p in dashboard git github rust settings tasks; do
-    install -Dm755 "target/dist/vett-pkg-$p" "$pkgdir/usr/bin/vett-pkg-$p"
-  done
   install -Dm644 completions.bash "$pkgdir/usr/share/bash-completion/completions/vett"
   install -Dm644 completions.zsh "$pkgdir/usr/share/zsh/site-functions/_vett"
   install -Dm644 completions.fish "$pkgdir/usr/share/fish/vendor_completions.d/vett.fish"

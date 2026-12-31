@@ -8,7 +8,6 @@ mod build_info;
 mod cli;
 mod commands;
 mod ctx;
-mod first_party;
 mod output;
 mod review_fmt;
 mod style;

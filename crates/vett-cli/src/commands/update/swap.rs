@@ -129,67 +129,6 @@ impl Drop for Staged {
     }
 }
 
-/// The first-party package binaries shipped beside `vett` start with this.
-const PACKAGE_PREFIX: &str = "vett-pkg-";
-
-fn package_binaries(dir: &Path) -> Vec<std::ffi::OsString> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .map(|e| e.file_name())
-        // Not cargo's `.d` files or a staged copy.
-        .filter(|n| {
-            n.to_str()
-                .is_some_and(|n| n.starts_with(PACKAGE_PREFIX) && !n.contains('.'))
-        })
-        .collect()
-}
-
-/// Where the package binaries of the kept version are.
-pub fn kept_packages(kept: &Kept) -> PathBuf {
-    kept.binary.with_file_name("previous-packages")
-}
-
-/// Copies the package binaries in `from` beside `exe`, keeping the ones they replace.
-pub fn install_packages(from: &Path, exe: &Path, kept: &Kept) -> io::Result<()> {
-    let Some(to) = exe.parent() else {
-        return Ok(());
-    };
-    let names = package_binaries(from);
-    // `from` may be the kept directory itself (a rollback): read it before writing there.
-    let staging = kept.binary.with_file_name("packages.staged");
-    let _ = fs::remove_dir_all(&staging);
-    fs::create_dir_all(&staging)?;
-    for name in &names {
-        if to.join(name).is_file() {
-            fs::copy(to.join(name), staging.join(name))?;
-        }
-    }
-    for name in &names {
-        replace_atomically(&from.join(name), &to.join(name))?;
-    }
-    let previous = kept_packages(kept);
-    let _ = fs::remove_dir_all(&previous);
-    fs::rename(&staging, &previous)
-}
-
-/// Keeps the package binaries beside `exe` before something else replaces them.
-pub fn keep_packages(exe: &Path, kept: &Kept) -> io::Result<()> {
-    let Some(dir) = exe.parent() else {
-        return Ok(());
-    };
-    let previous = kept_packages(kept);
-    let _ = fs::remove_dir_all(&previous);
-    fs::create_dir_all(&previous)?;
-    for name in package_binaries(dir) {
-        fs::copy(dir.join(&name), previous.join(&name))?;
-    }
-    Ok(())
-}
-
 /// Puts the kept binary back at `exe` (running `current`) and keeps the replaced one in its
 /// place, so a second rollback undoes the first. Returns the version restored. On failure
 /// `exe` and the kept binary are left as they were.
@@ -211,28 +150,6 @@ pub fn rollback(exe: &Path, current: &str, kept: &Kept) -> io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn package_binaries_follow_vett_and_back() {
-        let d = tempfile::tempdir().unwrap();
-        let (new, bin, data) = (
-            d.path().join("new"),
-            d.path().join("bin"),
-            d.path().join("data"),
-        );
-        for dir in [&new, &bin, &data] {
-            fs::create_dir_all(dir).unwrap();
-        }
-        fs::write(new.join("vett-pkg-a"), "new").unwrap();
-        fs::write(new.join("vett-pkg-a.d"), "dep info").unwrap();
-        fs::write(bin.join("vett-pkg-a"), "old").unwrap();
-        let (exe, kept) = (bin.join("vett"), Kept::in_dir(&data));
-        install_packages(&new, &exe, &kept).unwrap();
-        assert_eq!(fs::read_to_string(bin.join("vett-pkg-a")).unwrap(), "new");
-        assert!(!bin.join("vett-pkg-a.d").exists());
-        install_packages(&kept_packages(&kept), &exe, &kept).unwrap();
-        assert_eq!(fs::read_to_string(bin.join("vett-pkg-a")).unwrap(), "old");
-    }
 
     fn write(path: &Path, text: &str) {
         fs::write(path, text).unwrap();

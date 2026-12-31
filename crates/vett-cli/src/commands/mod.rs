@@ -22,6 +22,7 @@ mod notify;
 mod package;
 mod profile;
 mod project;
+mod registry;
 mod review;
 mod review_guide;
 mod run;

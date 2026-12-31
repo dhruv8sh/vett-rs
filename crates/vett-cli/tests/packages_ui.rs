@@ -1,6 +1,6 @@
-//! The package executables end to end: a daemon with the first-party package binaries vett
-//! installs itself (a temporary config, a fake forge and review agent), and the terminal
-//! UI's own state machine driving them over the daemon's sockets.
+//! Package executables end to end: a daemon with packages of this test's own, and the terminal
+//! UI's own state machine driving them over the daemon's sockets. vett's packages are tested
+//! the same way in their repository, `vett-packages`.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -9,23 +9,18 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use vett_core::review::{DraftComment, ReviewDraft, ReviewOutcome, Severity, Side, Verdict};
 use vett_daemon::agent::FixedAgent;
 use vett_daemon::config::Config;
 use vett_daemon::executables::ExecutableHost;
 use vett_daemon::packages::PackageRuntime;
 use vett_daemon::state::{AppState, Ports};
-use vett_host::first_party::FirstParty;
 use vett_paths::Paths;
 use vett_protocol::{ClientInfo, ClientMsg, Surface, TabId};
-use vett_testkit::builders::{repo_info, review_request};
 use vett_testkit::fakes::{
     FakeForge, FakeLoad, FakeReviewAgent, FakeRunner, FakeVcs, FixedClock, MemStore, SeqIds,
 };
 use vett_tui::scripted::{Out, ScriptedApp, host_factory};
 use vett_view::{Remote, ViewEvent};
-
-const PR7: &str = "https://github.com/acme/widget/pull/7";
 
 /// The daemon's HTTP and tab-model sockets over `ports`.
 async fn serve(ports: Ports, paths: &Paths, host: ExecutableHost) -> Arc<PackageRuntime> {
@@ -50,13 +45,12 @@ struct Ui {
     remote: Remote,
     events: tokio::sync::mpsc::UnboundedReceiver<ViewEvent>,
     session: vett_client::models::ModelSession,
-    client: vett_client::Client,
 }
 
 impl Ui {
     /// The terminal UI connected to the daemon at `paths`, as `vett tui` sets it up.
     async fn open(paths: &Paths, client: vett_client::Client) -> Self {
-        let (remote, events) = Remote::new(client.clone(), Surface::Tui);
+        let (remote, events) = Remote::new(client, Surface::Tui);
         tokio::spawn(remote.clone().follow());
         let app = ScriptedApp::new(host_factory(remote.clone())).await;
         let session = vett_client::models::connect(
@@ -73,7 +67,6 @@ impl Ui {
             remote,
             events,
             session,
-            client,
         };
         let out = ui
             .app
@@ -194,280 +187,76 @@ impl Ui {
     }
 }
 
-fn draft() -> ReviewDraft {
-    ReviewDraft {
-        verdict: Verdict::RequestChanges,
-        summary: "Two problems found.".into(),
-        comments: vec![DraftComment {
-            path: "src/lib.rs".into(),
-            line: 3,
-            side: Side::Right,
-            body: "This panics on empty input.".into(),
-            severity: Severity::Major,
-            included: true,
-        }],
-    }
-}
-
-/// The package binaries cargo built beside `vett`.
-fn shipped() -> FirstParty {
-    let github = Path::new(env!("CARGO_BIN_EXE_vett-pkg-github"));
-    FirstParty {
-        bin_dir: github.parent().unwrap().to_path_buf(),
-        manifests: vec![
-            vett_pkg_dashboard::MANIFEST,
-            vett_pkg_git::MANIFEST,
-            vett_pkg_github::MANIFEST,
-            vett_pkg_rust::MANIFEST,
-            vett_pkg_settings::MANIFEST,
-            vett_pkg_tasks::MANIFEST,
-        ],
-    }
-}
-
-struct Fakes {
-    ports: Ports,
-    agent: Arc<FakeReviewAgent>,
-    forge: Arc<FakeForge>,
-}
-
-/// One repository at `repo` with pull request #7 waiting for a review.
-fn fakes(repo: &str) -> Fakes {
-    let agent = Arc::new(FakeReviewAgent::default());
-    let forge = Arc::new(FakeForge::with_user("octocat"));
-    let vcs = Arc::new(FakeVcs::default());
+/// Ports on fakes, with nothing in them.
+fn ports() -> Ports {
     let store = Arc::new(MemStore::default());
-    vcs.add_repo(repo, repo_info(repo, Some("acme/widget")));
-    vcs.set_pr_head(repo, 7, "head-7");
-    forge.add_review_request(review_request("acme/widget", 7, "2026-11-20T00:00:00Z"));
-    // A clock ahead of real time: a run queued by the test is never "before the request".
-    let later = (jiff::Timestamp::now() + Duration::from_secs(3600)).to_string();
-    let ports = Ports {
+    Ports {
         store: store.clone(),
         tasks: store.clone(),
         workflows: store.clone(),
         steps: None,
         builds: store.clone(),
         reviews: store.clone(),
-        agent: Arc::new(FixedAgent(agent.clone())),
+        agent: Arc::new(FixedAgent(Arc::new(FakeReviewAgent::default()))),
         runner: Arc::new(FakeRunner::default()),
         load: Arc::new(FakeLoad::idle()),
-        forge: forge.clone(),
-        vcs: vcs.clone(),
-        clock: Arc::new(FixedClock::at(&later)),
+        forge: Arc::new(FakeForge::with_user("octocat")),
+        vcs: Arc::new(FakeVcs::default()),
+        clock: Arc::new(FixedClock::at("2026-11-20T00:00:00Z")),
         ids: Arc::new(SeqIds::default()),
         inhibitor: Arc::new(vett_testkit::fakes::FakeInhibitor::default()),
         processes: Arc::new(vett_testkit::fakes::FakeProcesses::default()),
         notifier: Arc::new(vett_testkit::fakes::FakeNotifier::default()),
         state: store.clone(),
-        costs: store.clone(),
+        costs: store,
         remotes: Arc::new(|_, _| unreachable!("no remotes configured")),
         releases: Arc::new(vett_testkit::fakes::FakeReleases::default()),
-    };
-    Fakes {
-        ports,
-        agent,
-        forge,
     }
 }
 
-const EVERY_PAGE: [&str; 11] = [
-    "dashboard:projects",
-    "tasks:tasks",
-    "github:prs",
-    "git:worktrees",
-    "rust:builds",
-    "rust:crates",
-    "github:milestones",
-    "github:items",
-    "github:requests",
-    "github:runs",
-    "settings:settings",
-];
+/// Two pages, each a table of the same two rows.
+const BIRDS: &str = r#"#!/bin/sh
+respond() { printf '{"type":"response","id":%s,%s}\n' "$1" "$2"; }
+while IFS= read -r line; do
+  case $line in
+    '{"type":"request"'*) ;;
+    *) continue ;;
+  esac
+  id=${line#*\"id\":}; id=${id%%,*}
+  case $line in
+    *'"method":"init"'*)
+      respond "$id" '"ok":{"protocol":2,"tabs":{"robins":{"title":"Robins","fields":[{"key":"id","kind":"text","text":true}],"columns":[{"key":"id"}]},"wrens":{"title":"Wrens","fields":[{"key":"id","kind":"text","text":true}],"columns":[{"key":"id"}]}}}' ;;
+    *'"method":"source"'*) respond "$id" '"ok":[{"id":"brown.one"},{"id":"grey.one"}]' ;;
+    *'"method":"summary"'*) respond "$id" '"ok":{}' ;;
+    *'"method":"render"'*) respond "$id" '"ok":{"type":"table"}' ;;
+    *'"method":"shutdown"'*) respond "$id" '"ok":null'; exit 0 ;;
+    *) respond "$id" '"ok":null' ;;
+  esac
+done
+"#;
 
-#[tokio::test(flavor = "multi_thread")]
-#[allow(clippy::too_many_lines, reason = "one session, start to finish")]
-async fn first_party_packages_work_from_rows_to_a_posted_review() {
-    // Built by cargo for this test, so `shipped` finds all of them.
-    let _ = [
-        env!("CARGO_BIN_EXE_vett-pkg-rust"),
-        env!("CARGO_BIN_EXE_vett-pkg-git"),
-        env!("CARGO_BIN_EXE_vett-pkg-dashboard"),
-        env!("CARGO_BIN_EXE_vett-pkg-settings"),
-        env!("CARGO_BIN_EXE_vett-pkg-tasks"),
-    ];
-    let home = tempfile::Builder::new()
-        .prefix("vett")
-        .tempdir_in("/tmp")
-        .unwrap();
-    let root = std::fs::canonicalize(home.path()).unwrap();
-    let repo = root.join("widget");
-    std::fs::create_dir(&repo).unwrap();
-    let repo = repo.display().to_string();
-    let paths = Paths::from_home(&root);
-
-    // The person's own bindings: a key of the reviews tab running another package's action,
-    // and one that cannot work.
-    std::fs::create_dir_all(&paths.config_dir).unwrap();
+/// Installs and approves a package whose program is `script`.
+fn install(paths: &Paths, name: &str, script: &str, rest: &str) {
+    let source = tempfile::tempdir().unwrap();
+    std::fs::write(source.path().join("run.sh"), script).unwrap();
     std::fs::write(
-        paths.config_dir.join("keymaps.ron"),
-        r#"{
-            "reviews:row": {
-                "T": (action: "tasks:row:new_from_pr", params: {"title": "Follow up {row.pr}"}),
-                "B": (action: "tasks:row:new_from_pr", params: {"title": "{row.nothing}"}),
-                "N": "tasks:row:no_such_thing",
-            },
-        }"#,
+        source.path().join("package.ron"),
+        format!(r#"(name: "{name}", version: "1", binary: "run.sh", {rest})"#),
     )
     .unwrap();
-
-    let fakes = fakes(&repo);
-    let (agent, forge) = (fakes.agent, fakes.forge);
-    let ports = fakes.ports;
-    let host = ExecutableHost::new(paths.clone()).with_first_party(shipped());
-    let runtime = serve(ports, &paths, host).await;
-
-    let client = vett_client::Client::new(paths.socket());
-    let _: vett_api::ProjectDto = client
-        .post(
-            vett_api::routes::PROJECTS,
-            &vett_api::RegisterProjectReq { path: repo.clone() },
-        )
-        .await
-        .unwrap();
-
-    // Installed, approved and running, with no `vett package` command.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let packages = loop {
-        let packages = client.packages().await.unwrap();
-        let state = |name: &str| {
-            let p = packages.packages.iter().find(|p| p.name == name);
-            p.unwrap_or_else(|| panic!("no {name}")).state
-        };
-        let names = ["github", "tasks", "dashboard", "settings"];
-        // A busy machine may still be starting them.
-        if names.map(state) == [vett_api::PackageState::Running; 4] {
-            break packages;
-        }
-        assert!(Instant::now() < deadline, "{:?}", packages.packages);
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    // The mistake, and that the file is in the earlier spelling.
-    assert_eq!(packages.diagnostics.len(), 2, "{:?}", packages.diagnostics);
-    assert!(
-        packages.diagnostics[0].contains("no action `row:no_such_thing`"),
-        "{:?}",
-        packages.diagnostics
-    );
-    // Recorded as each package comes up.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let keymaps = loop {
-        let text = std::fs::read_to_string(paths.config_dir.join("keymaps.ron")).unwrap();
-        if text.contains("\"page:git:worktrees\"") {
-            break text;
-        }
-        assert!(Instant::now() < deadline, "no defaults added: {text}");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    };
-    assert!(keymaps.contains("Follow up {row.pr}"), "theirs kept");
-
-    let mut ui = Ui::open(&paths, client).await;
-    // Every page loads without being visited.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    for page in EVERY_PAGE {
-        let page = TabId::from(page);
-        while ui.app.tab(&page.0).is_none_or(|t| t.view.loading()) {
-            assert!(Instant::now() < deadline, "`{page}` did not load");
-            ui.pump().await;
-        }
-        assert_ne!(ui.app.active(), Some(&TabId::from("github:requests")));
-    }
-    let out = ui.app.switch(&TabId::from("github:requests")).await;
-    ui.send(out).await;
-
-    // Rows from the package, drawn by the package.
-    ui.until(&["acme/widget#7", "J runs", "Needs review 1"])
-        .await;
-
-    // Start a review, and let the agent draft it.
-    ui.type_key('s').await;
-    ui.until(&["Start 1 review", "[ Start review ]"]).await;
-    // Closed and opened again, the form has the keys again; its button is one back.
-    ui.press(KeyCode::Esc).await;
-    ui.press(KeyCode::Esc).await;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while ui.screen().await.contains("Start 1 review") {
-        assert!(Instant::now() < deadline, "the wizard did not close");
-        ui.pump().await;
-    }
-    ui.type_key('s').await;
-    ui.until(&["Start 1 review", "[ Start review ]"]).await;
-    ui.press(KeyCode::BackTab).await;
-    ui.press(KeyCode::Enter).await;
-    ui.until(&["Start reviews?", "review.start"]).await;
-    ui.type_key('y').await;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while agent.running().is_empty() {
-        let screen = ui.screen().await;
-        assert!(Instant::now() < deadline, "no review started\n{screen}");
-        ui.pump().await;
-    }
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while ui.screen().await.contains("Start 1 review") {
-        assert!(Instant::now() < deadline, "the wizard did not close");
-        ui.pump().await;
-    }
-    agent.finish(PR7, ReviewOutcome::Drafted(draft()));
-    ui.until(&["drafted"]).await;
-
-    // Another package's action from this row, with a parameter from it.
-    ui.type_key('B').await;
-    ui.until(&["no `nothing`"]).await;
-    ui.type_key('T').await;
-    ui.until(&["Follow up", "#7"]).await;
-    assert_eq!(ui.app.active(), Some(&TabId::from("tasks:tasks")));
-    ui.press(KeyCode::Esc).await;
-    let out = ui.app.switch(&TabId::from("github:requests")).await;
-    ui.send(out).await;
-    ui.until(&["drafted"]).await;
-
-    // enter shows the run, P posts it after asking.
-    ui.press(KeyCode::Enter).await;
-    ui.until(&["Two problems found."]).await;
-    assert_eq!(forge.posted().len(), 0);
-    ui.type_key('P').await;
-    ui.until(&["Post review?"]).await;
-    assert!(forge.posted().is_empty(), "nothing posts before the answer");
-    ui.type_key('y').await;
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while forge.posted().is_empty() {
-        let screen = ui.screen().await;
-        assert!(Instant::now() < deadline, "nothing posted\n{screen}");
-        ui.pump().await;
-    }
-    assert_eq!(forge.posted().len(), 1);
-    ui.until(&["posted"]).await;
-
-    // Every tab draws without an error.
-    for tab in EVERY_PAGE {
-        let out = ui.app.switch(&TabId::from(tab)).await;
-        ui.send(out).await;
-        let deadline = Instant::now() + Duration::from_secs(30);
-        let screen = loop {
-            ui.pump().await;
-            let screen = ui.screen().await;
-            if !screen.contains("loading") || Instant::now() > deadline {
-                break screen;
-            }
-        };
-        println!("==== {tab}\n{screen}");
-        assert!(!screen.contains("loading"), "{tab}\n{screen}");
-        let shown = ui.app.active_tab().unwrap().shown();
-        assert!(shown.is_ok(), "{tab}: {shown:?}");
-    }
-    drop(ui.client);
-    runtime.stop().await;
+    vett_host::files::scaffold(paths).unwrap();
+    let sums = vett_host::install::Checksums::parse([vett_host::trust::hash_file(
+        &source.path().join("run.sh"),
+    )
+    .unwrap()])
+    .unwrap();
+    vett_host::install::add(paths, source.path(), None, Vec::new(), false, &sums, None).unwrap();
+    let (_, grant, hash) = vett_host::install::pending_approval(paths, name).unwrap();
+    vett_host::install::approve(paths, name, &hash, &grant).unwrap();
 }
+
+const BIRDS_PAGES: &str =
+    r#"pages: [(id: "robins", title: "Robins"), (id: "wrens", title: "Wrens", tab: "own")]"#;
 
 /// Declares one tab with rows and never answers `render`.
 const WEDGED: &str = r#"#!/bin/sh
@@ -498,22 +287,10 @@ async fn a_wedged_package_never_blocks_the_ui() {
         .tempdir_in("/tmp")
         .unwrap();
     let paths = Paths::from_home(&std::fs::canonicalize(home.path()).unwrap());
-    let source = home.path().join("src");
-    std::fs::create_dir(&source).unwrap();
-    std::fs::write(source.join("run.sh"), WEDGED).unwrap();
-    std::fs::write(
-        source.join("package.ron"),
-        r#"(name: "slow", version: "1", binary: "run.sh", timeout_secs: 8)"#,
-    )
-    .unwrap();
-    vett_host::files::scaffold(&paths).unwrap();
-    vett_host::install::add(&paths, &source, None, Vec::new(), false).unwrap();
-    let (_, grant, hash) = vett_host::install::pending_approval(&paths, "slow").unwrap();
-    vett_host::install::approve(&paths, "slow", &hash, &grant).unwrap();
+    install(&paths, "slow", WEDGED, "timeout_secs: 8");
 
-    let ports = fakes("/nowhere").ports;
     let host = ExecutableHost::new(paths.clone());
-    let runtime = serve(ports, &paths, host).await;
+    let runtime = serve(ports(), &paths, host).await;
     let mut ui = Ui::open(&paths, vett_client::Client::new(paths.socket())).await;
     let out = ui.app.switch(&TabId::from("slow:slow")).await;
     ui.send(out).await;
@@ -546,32 +323,29 @@ async fn an_open_ui_follows_vett_ron() {
         .tempdir_in("/tmp")
         .unwrap();
     let paths = Paths::from_home(&std::fs::canonicalize(home.path()).unwrap());
-    vett_host::files::scaffold(&paths).unwrap();
-    let ports = fakes("/nowhere").ports;
-    let host = ExecutableHost::new(paths.clone()).with_first_party(shipped());
-    let runtime = serve(ports, &paths, host).await;
+    install(&paths, "birds", BIRDS, BIRDS_PAGES);
+    let host = ExecutableHost::new(paths.clone());
+    let runtime = serve(ports(), &paths, host).await;
     let mut ui = Ui::open(&paths, vett_client::Client::new(paths.socket())).await;
-    ui.until(&["Settings", "Builds", "Worktrees"]).await;
-    let out = ui.app.switch(&TabId::from("settings:settings")).await;
+    ui.until(&["Robins", "Wrens"]).await;
+    let out = ui.app.switch(&TabId::from("birds:wrens")).await;
     ui.send(out).await;
-    ui.until(&["apps.editor"]).await;
+    ui.until(&["grey.one"]).await;
 
     let plain = std::fs::read_to_string(paths.config_dir.join("vett.ron")).unwrap();
     let together =
-        r#"[(title: "Mine", key: "u", pages: ["page:builds:builds", "page:settings:settings"])]"#;
+        r#"[(title: "Mine", key: "u", pages: ["page:birds:robins", "page:birds:wrens"])]"#;
     write_tabs(&paths, &plain, together);
     // A row near the top: the query and the second line of tabs take from the table.
-    let screen = ui
-        .until(&["Mine ▾", "Builds", "Settings", "agent.review.agent"])
-        .await;
+    let screen = ui.until(&["Mine ▾", "Robins", "Wrens", "grey.one"]).await;
     assert!(screen.contains("switch page"), "{screen}");
     assert_eq!(
         ui.app.active(),
-        Some(&TabId::from("settings:settings")),
+        Some(&TabId::from("birds:wrens")),
         "stays on its page"
     );
     ui.type_key('[').await;
-    assert_eq!(ui.app.active(), Some(&TabId::from("rust:builds")));
+    assert_eq!(ui.app.active(), Some(&TabId::from("birds:robins")));
 
     // Half an edit saved: the tabs go on as they were.
     std::fs::write(paths.config_dir.join("vett.ron"), "(tabs: [").unwrap();
@@ -580,17 +354,17 @@ async fn an_open_ui_follows_vett_ron() {
     loop {
         let now = client.packages().await.unwrap();
         if now.diagnostics.iter().any(|d| d.contains("vett.ron")) {
-            let settings = now.packages.iter().find(|p| p.name == "settings").unwrap();
-            assert_eq!(settings.tabs["settings:settings"]["parent"], "rust:builds");
+            let birds = now.packages.iter().find(|p| p.name == "birds").unwrap();
+            assert_eq!(birds.tabs["birds:wrens"]["parent"], "birds:robins");
             break;
         }
         assert!(Instant::now() < deadline, "{:?}", now.diagnostics);
         ui.pump().await;
     }
-    ui.until(&["Mine ▾", "Builds", "Settings"]).await;
+    ui.until(&["Mine ▾", "Robins", "Wrens"]).await;
 
-    write_tabs(&paths, &plain, r#"["page:settings:settings"]"#);
-    ui.until(&["1 Settings"]).await;
+    write_tabs(&paths, &plain, r#"["page:birds:wrens"]"#);
+    ui.until(&["1 Wrens"]).await;
     let screen = ui.screen().await;
     assert!(!screen.contains("Mine"), "{screen}");
     runtime.stop().await;
@@ -629,40 +403,38 @@ async fn an_open_ui_survives_a_daemon_restart() {
         .unwrap();
     let root = std::fs::canonicalize(home.path()).unwrap();
     let paths = Paths::from_home(&root);
+    install(&paths, "birds", BIRDS, BIRDS_PAGES);
     let _stop = StopDaemon(&root);
     vett(&root, &["daemon", "--detach"]);
     let mut ui = Ui::open(&paths, vett_client::Client::new(paths.socket())).await;
-    ui.until(&["Settings", "Builds"]).await;
-    let out = ui.app.switch(&TabId::from("settings:settings")).await;
+    ui.until(&["Robins", "Wrens"]).await;
+    let out = ui.app.switch(&TabId::from("birds:wrens")).await;
     ui.send(out).await;
-    ui.until(&["apps.editor", "apps.browser"]).await;
-    for c in "/editor".chars() {
+    ui.until(&["grey.one", "brown.one"]).await;
+    for c in "/grey".chars() {
         ui.type_key(c).await;
     }
     ui.press(KeyCode::Enter).await;
-    assert!(!ui.screen().await.contains("apps.browser"));
+    assert!(!ui.screen().await.contains("brown.one"));
 
     vett(&root, &["daemon", "stop", "--force"]);
     while ui.session.messages.recv().await.is_some() {}
     ui.app.disconnect();
     let screen = ui.until(&["offline"]).await;
-    assert!(
-        screen.contains("apps.editor"),
-        "what it had stays: {screen}"
-    );
+    assert!(screen.contains("grey.one"), "what it had stays: {screen}");
 
     vett(&root, &["daemon", "--detach"]);
     ui.reconnect(&paths).await;
     let deadline = Instant::now() + Duration::from_secs(20);
     // The packages start again; the page comes back with its search.
     loop {
-        let screen = ui.until(&["Settings"]).await;
-        if screen.contains("apps.editor") && !screen.contains("offline") {
-            assert!(!screen.contains("apps.browser"), "{screen}");
+        let screen = ui.until(&["Wrens"]).await;
+        if screen.contains("grey.one") && !screen.contains("offline") {
+            assert!(!screen.contains("brown.one"), "{screen}");
             break;
         }
         assert!(Instant::now() < deadline, "{screen}");
         ui.pump().await;
     }
-    assert_eq!(ui.app.active(), Some(&TabId::from("settings:settings")));
+    assert_eq!(ui.app.active(), Some(&TabId::from("birds:wrens")));
 }

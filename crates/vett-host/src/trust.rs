@@ -45,7 +45,17 @@ pub struct Grant {
     pub adds: BTreeSet<String>,
 }
 
+/// Before the hash of a plugin the package ships, at the end of how the plugin is written.
+const PLUGIN_SUM: &str = " [sha256 ";
+
 impl Grant {
+    /// The hashes of the method plugins the package ships.
+    pub(crate) fn plugin_sums(&self) -> impl Iterator<Item = &str> {
+        self.plugins
+            .iter()
+            .filter_map(|p| p.rsplit_once(PLUGIN_SUM)?.1.strip_suffix(']'))
+    }
+
     /// What `manifest` (in `dir`) asks for.
     pub fn of(dir: &Path, manifest: &Manifest) -> Result<Self, String> {
         let plugins = manifest
@@ -56,7 +66,7 @@ impl Grant {
                 if let Some(program) = p.local_program(dir) {
                     let hash =
                         hash_file(&program).map_err(|e| format!("{}: {e}", program.display()))?;
-                    let _ = write!(wanted, " [sha256 {hash}]");
+                    let _ = write!(wanted, "{PLUGIN_SUM}{hash}]");
                 }
                 Ok(wanted)
             })

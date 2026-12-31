@@ -67,10 +67,7 @@ async fn foreground(ctx: &Ctx) -> CmdResult {
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .try_init();
-    let mut packages = vett_daemon::executables::ExecutableHost::new(ctx.paths.clone());
-    if let Some(shipped) = crate::first_party::shipped() {
-        packages = packages.with_first_party(shipped);
-    }
+    let packages = vett_daemon::executables::ExecutableHost::new(ctx.paths.clone());
     vett_daemon::run(RunOptions {
         paths: ctx.paths.clone(),
         packages: std::sync::Arc::new(packages),

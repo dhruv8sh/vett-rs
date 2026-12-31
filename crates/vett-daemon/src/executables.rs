@@ -118,9 +118,6 @@ pub struct ExecutableHost {
     options: Options,
     daemon: Arc<Daemon>,
     host: OnceCell<Host>,
-    /// vett's own packages, installed before the first package starts.
-    first_party: Option<vett_host::first_party::FirstParty>,
-    installed: OnceCell<()>,
     /// What the newest generation was built from (see [`shape`]).
     loaded: Arc<Mutex<String>>,
 }
@@ -139,40 +136,8 @@ impl ExecutableHost {
                 notices,
             }),
             host: OnceCell::new(),
-            first_party: None,
-            installed: OnceCell::new(),
             loaded: Arc::new(Mutex::new(String::new())),
         }
-    }
-
-    /// Installs and updates `shipped` before the packages start.
-    #[must_use]
-    pub fn with_first_party(mut self, shipped: vett_host::first_party::FirstParty) -> Self {
-        self.first_party = Some(shipped);
-        self
-    }
-
-    async fn install_first_party(&self) {
-        self.installed
-            .get_or_init(|| async {
-                let Some(shipped) = self.first_party.clone() else {
-                    return;
-                };
-                let paths = self.options.paths.clone();
-                let done = tokio::task::spawn_blocking(move || {
-                    vett_host::first_party::sync(&paths, &shipped)
-                })
-                .await;
-                match done {
-                    Ok(problems) => {
-                        for p in problems {
-                            tracing::warn!(problem = %p, "installing a first-party package");
-                        }
-                    }
-                    Err(e) => tracing::error!(%e, "installing the first-party packages failed"),
-                }
-            })
-            .await;
     }
 
     /// The running packages, once the first generation loaded.
@@ -213,7 +178,6 @@ fn shape(status: &PackagesDto) -> String {
 #[async_trait]
 impl PackageHost for ExecutableHost {
     async fn plugins(&self) -> Vec<PluginSpec> {
-        self.install_first_party().await;
         let paths = self.options.paths.clone();
         let approved =
             tokio::task::spawn_blocking(move || vett_host::install::method_plugins(&paths));
@@ -248,7 +212,6 @@ impl PackageHost for ExecutableHost {
     }
 
     async fn load(&self, context: HostContext) -> Arc<dyn Packages> {
-        self.install_first_party().await;
         let context = Arc::new(context);
         *self
             .daemon

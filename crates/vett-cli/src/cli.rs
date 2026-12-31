@@ -1944,8 +1944,21 @@ A package is NOT sandboxed: it runs as you and can do anything you can. Its perm
 limit what it may ask vett to do. A changed binary, or new permissions, must be approved
 again with `vett package trust`.
 
+Nothing is installed or approved until the SHA-256 of its program is confirmed. A package
+added by name comes from a registry (`registry` in vett.ron), whose index has the checksums;
+on GitHub, `gh` must also confirm that the registry's own workflow published the index and the
+build. For a directory you give the checksum, with --sha256.
+
+--from-source builds the package here, from the commit in the index and once the checksum of
+that source matches. It needs Rust, and runs the build scripts of the package and of what it
+depends on.
+
 Examples:
-  vett package add ./reviews --binary target/release/vett-reviews
+  vett package search
+  vett package add github
+  vett package add github --from-source
+  vett package add ./reviews --binary target/release/vett-reviews --sha256 SUM
+  vett package update
   vett package list
   vett package trust reviews
   vett package remove reviews --purge";
@@ -1954,19 +1967,22 @@ Examples:
 pub enum PackageCommand {
     /// Installed packages and their state
     List,
-    /// Install the package in a directory holding package.ron, then ask to approve it
-    Add {
-        dir: PathBuf,
-        /// The built executable, when it is not beside package.ron
-        #[arg(long, value_name = "PATH")]
-        binary: Option<PathBuf>,
-        /// Limit it to this project: name, root path or owner/name (repeatable)
-        #[arg(long, value_name = "PROJECT")]
-        project: Vec<String>,
-        /// Install over an already installed package (its config.ron is kept)
+    /// What the registry has
+    Search {
+        /// Another registry: owner/name on GitHub, or a directory as ./path
+        #[arg(long, value_name = "REGISTRY")]
+        registry: Option<String>,
+    },
+    /// Install a package, then ask to approve it
+    Add(PackageAddArgs),
+    /// Update packages that came from a registry, asking before each
+    Update {
+        /// Only these (default: all)
+        names: Vec<String>,
+        /// Only say what is newer
         #[arg(long)]
-        replace: bool,
-        /// Approve without asking (the summary is still printed)
+        check: bool,
+        /// Update and approve without asking (the summary is still printed)
         #[arg(long, short = 'y')]
         yes: bool,
     },
@@ -1980,6 +1996,10 @@ pub enum PackageCommand {
     /// Approve the package's current binary and permissions
     Trust {
         name: String,
+        /// The SHA-256 its program must have; needed when vett did not install that program
+        /// (repeatable: one for each program it ships)
+        #[arg(long, value_name = "SUM", conflicts_with = "revoke")]
+        sha256: Vec<String>,
         /// Approve without asking (the summary is still printed)
         #[arg(long, short = 'y')]
         yes: bool,
@@ -1989,6 +2009,38 @@ pub enum PackageCommand {
     },
     /// Make the daemon read vett.ron, manifests and approvals again
     Reload,
+}
+
+#[derive(Debug, Args)]
+pub struct PackageAddArgs {
+    /// Its name in the registry, or a directory holding package.ron, written as a path
+    /// (`./reviews`)
+    pub package: String,
+    /// Build it on this machine instead of downloading its build
+    #[arg(long)]
+    pub from_source: bool,
+    /// With --from-source: another commit, tag or branch to build; needs --sha256 of its source
+    #[arg(long, value_name = "REV", requires = "from_source")]
+    pub rev: Option<String>,
+    /// The SHA-256 a directory's program must have, from whoever built it (repeatable: one for
+    /// each program it ships)
+    #[arg(long, value_name = "SUM")]
+    pub sha256: Vec<String>,
+    /// Another registry: owner/name on GitHub, or a directory as ./path
+    #[arg(long, value_name = "REGISTRY")]
+    pub registry: Option<String>,
+    /// The built executable, when it is not beside a directory's package.ron
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["from_source", "registry"])]
+    pub binary: Option<PathBuf>,
+    /// Limit it to this project: name, root path or owner/name (repeatable)
+    #[arg(long, value_name = "PROJECT")]
+    pub project: Vec<String>,
+    /// Install over an already installed package (its config.ron is kept)
+    #[arg(long)]
+    pub replace: bool,
+    /// Approve without asking (the summary is still printed)
+    #[arg(long, short = 'y')]
+    pub yes: bool,
 }
 
 pub const RUN_HELP: &str = "\

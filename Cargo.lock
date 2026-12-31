@@ -4723,6 +4723,10 @@ name = "semver"
 version = "1.0.28"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
+dependencies = [
+ "serde",
+ "serde_core",
+]
 
 [[package]]
 name = "send_wrapper"
@@ -6150,6 +6154,7 @@ dependencies = [
  "async-trait",
  "ron",
  "rustix 1.1.6",
+ "semver",
  "serde",
  "serde_json",
  "sha2",
@@ -6231,72 +6236,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "vett-pkg-dashboard"
-version = "0.4.1"
-dependencies = [
- "jiff",
- "serde_json",
- "vett-pkg-testkit",
- "vett-sdk",
- "vett-ui",
-]
-
-[[package]]
-name = "vett-pkg-git"
-version = "0.4.1"
-dependencies = [
- "serde_json",
- "vett-pkg-testkit",
- "vett-sdk",
- "vett-ui",
-]
-
-[[package]]
-name = "vett-pkg-github"
-version = "0.4.1"
-dependencies = [
- "jiff",
- "serde_json",
- "tempfile",
- "vett-pkg-testkit",
- "vett-sdk",
- "vett-ui",
-]
-
-[[package]]
-name = "vett-pkg-rust"
-version = "0.4.1"
-dependencies = [
- "jiff",
- "quick-xml",
- "serde_json",
- "toml 0.9.12+spec-1.1.0",
- "vett-pkg-testkit",
- "vett-sdk",
- "vett-ui",
-]
-
-[[package]]
-name = "vett-pkg-settings"
-version = "0.4.1"
-dependencies = [
- "serde_json",
- "vett-pkg-testkit",
- "vett-sdk",
- "vett-ui",
-]
-
-[[package]]
-name = "vett-pkg-tasks"
-version = "0.4.1"
-dependencies = [
- "serde_json",
- "vett-pkg-testkit",
- "vett-sdk",
- "vett-ui",
-]
-
-[[package]]
 name = "vett-pkg-testkit"
 version = "0.4.1"
 dependencies = [
@@ -6309,12 +6248,6 @@ dependencies = [
  "vett-gui",
  "vett-host",
  "vett-model",
- "vett-pkg-dashboard",
- "vett-pkg-git",
- "vett-pkg-github",
- "vett-pkg-rust",
- "vett-pkg-settings",
- "vett-pkg-tasks",
  "vett-protocol",
  "vett-query",
  "vett-sdk",
@@ -6414,12 +6347,6 @@ dependencies = [
  "vett-host",
  "vett-launch",
  "vett-paths",
- "vett-pkg-dashboard",
- "vett-pkg-git",
- "vett-pkg-github",
- "vett-pkg-rust",
- "vett-pkg-settings",
- "vett-pkg-tasks",
  "vett-protocol",
  "vett-sdk",
  "vett-session",

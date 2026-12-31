@@ -108,6 +108,8 @@ pub struct RootConfig {
     pub config: String,
     pub theme: String,
     pub mobile: String,
+    /// Where `vett package` gets packages by name: `owner/name` on GitHub, or a directory.
+    pub registry: String,
     pub packages: Vec<PackageEntry>,
     /// Which tab each page shows in, in the bar's order; without it, one tab per package.
     pub tabs: Option<Vec<TabEntry>>,
@@ -203,6 +205,7 @@ impl Default for RootConfig {
             config: "config.ron".into(),
             theme: "theme.ron".into(),
             mobile: "mobile.ron".into(),
+            registry: crate::registry::DEFAULT_REGISTRY.into(),
             packages: Vec::new(),
             tabs: None,
         }

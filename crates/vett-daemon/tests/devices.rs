@@ -118,7 +118,12 @@ async fn harness() -> H {
             permissions: ["store_read", "store_write", "forge_write", "ui", "exec"], exec: ["true"])"#,
     )
     .unwrap();
-    vett_host::install::add(&paths, &source, None, Vec::new(), false).unwrap();
+    let sums =
+        vett_host::install::Checksums::parse([
+            vett_host::trust::hash_file(&source.join("run.sh")).unwrap()
+        ])
+        .unwrap();
+    vett_host::install::add(&paths, &source, None, Vec::new(), false, &sums, None).unwrap();
     let (_, grant, hash) = vett_host::install::pending_approval(&paths, "sh").unwrap();
     vett_host::install::approve(&paths, "sh", &hash, &grant).unwrap();
     let host = Arc::new(ExecutableHost::new(paths.clone()));

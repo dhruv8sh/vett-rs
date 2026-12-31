@@ -143,6 +143,16 @@ vett setup                  # check tools, record your GitHub login, register th
 vett                        # open the terminal UI
 ```
 
+vett's tabs come from packages, which `vett setup` offers to install. By hand:
+
+```sh
+vett package search                   # what the registry has
+vett package add github               # its build, once the checksum and publisher are confirmed
+vett package add github --from-source # or built here, from source with a confirmed checksum
+vett package update
+```
+
+
 Or from the CLI:
 
 ```sh
@@ -494,7 +504,7 @@ failed `gh` call as "unknown", never as "nothing open" or "done".
 
 An older `config.toml` is converted to `config.ron` when the daemon starts, and kept as
 `config.toml.bak`. Packages are programs that add tabs and functions; they are **not
-sandboxed**. See [docs/packages.md](docs/packages.md).
+sandboxed**, and none is installed without a confirmed SHA-256. See [docs/packages.md](docs/packages.md).
 
 Set `VETT_HOME` to keep everything under one directory, or `VETT_RUNTIME_DIR` to move the
 socket.

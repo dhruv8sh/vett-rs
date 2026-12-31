@@ -184,9 +184,8 @@ impl UiConfig {
 
 /// What a frontend with no tab at all says: where the tabs come from and how to get them.
 pub const NO_PACKAGES: &str = "no tabs: no packages are installed\n\n\
-vett installs its tabs from the vett-pkg-* programs beside `vett`.\n\
-In a source checkout: cargo build --bins\n\
-Then: vett daemon restart\n\
+vett's tabs come from packages. `vett package search` lists them.\n\
+To install one: vett package add github\n\
 `vett package list` shows what is installed.";
 
 #[cfg(test)]

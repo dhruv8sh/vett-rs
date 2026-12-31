@@ -11,12 +11,12 @@
 pub mod bindings;
 mod context;
 pub mod files;
-pub mod first_party;
 mod host;
 pub mod install;
 mod layout;
 mod process;
 mod reference;
+pub mod registry;
 mod ron_edit;
 mod supervisor;
 pub mod trust;

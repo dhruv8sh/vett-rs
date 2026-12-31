@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use vett_api::{PackageDto, PackageNotice, PackageState};
 use vett_engine::Initiator;
+use vett_host::install::Checksums;
+use vett_host::trust::hash_file;
 use vett_host::{Backend, Caller, Context, Error, Host, Options, ProjectRef, Timings, install};
 use vett_paths::Paths;
 use vett_sdk::protocol::{Surface, ViewContext};
@@ -100,11 +102,16 @@ impl H {
         fs::write(source.join("package.ron"), manifest).unwrap();
         fs::copy(FIXTURE, source.join("bin")).unwrap();
         let projects = projects.iter().map(|p| (*p).to_owned()).collect();
-        install::add(&self.paths, &source, None, projects, false).unwrap();
+        let sums = Checksums::parse([hash_file(&source.join("bin")).unwrap()]).unwrap();
+        install::add(&self.paths, &source, None, projects, false, &sums, None).unwrap();
         self.paths.packages_dir().join(name)
     }
 
+    /// Confirms the program that is there now and approves it.
     fn approve(&self, name: &str) {
+        let bin = self.paths.packages_dir().join(name).join("bin");
+        let sums = Checksums::parse([hash_file(&bin).unwrap()]).unwrap();
+        install::confirm(&self.paths, name, &sums).unwrap();
         let (_, grant, hash) = install::pending_approval(&self.paths, name).unwrap();
         install::approve(&self.paths, name, &hash, &grant).unwrap();
     }
@@ -600,6 +607,11 @@ fn programs_and_method_plugins_are_part_of_the_approval() {
     fs::write(dir.join("jira"), "one").unwrap();
     with("exec: [\"git\"], plugins: [(name: \"jira\", command: [\"./jira\", \"serve\"])]");
     assert!(ready().is_empty(), "not approved yet");
+    let (_, grant, hash) = install::pending_approval(&h.paths, "a").unwrap();
+    let refused = install::approve(&h.paths, "a", &hash, &grant).unwrap_err();
+    assert!(refused.to_string().contains("not confirmed"), "{refused}");
+    let on_disk = ["bin", "jira"].map(|f| hash_file(&dir.join(f)).unwrap());
+    install::confirm(&h.paths, "a", &Checksums::parse(on_disk).unwrap()).unwrap();
     let (_, grant, hash) = install::pending_approval(&h.paths, "a").unwrap();
     assert!(grant.exec.contains("git"));
     assert!(
