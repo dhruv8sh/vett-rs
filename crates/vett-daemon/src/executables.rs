@@ -200,9 +200,7 @@ impl PackageHost for ExecutableHost {
                 continue;
             }
             let mut argv = a.plugin.command.clone();
-            if let Some(program) = a.plugin.local_program(&a.dir) {
-                argv[0] = program.to_string_lossy().into_owned();
-            }
+            argv[0] = a.program.to_string_lossy().into_owned();
             let mut spec = PluginSpec::new(name, argv, a.dir);
             spec.env_allow = a.plugin.env;
             spec.max_caps = a.caps;

@@ -276,7 +276,7 @@ async fn stop(stopped: &mut watch::Receiver<bool>) {
 
 /// A private copy of the binary whose hash is `hash`, so what runs is exactly what was
 /// approved even if the original is rewritten meanwhile.
-fn pin(binary: &Path, cache: &Path, hash: &str) -> Result<PathBuf, String> {
+pub(crate) fn pin(binary: &Path, cache: &Path, hash: &str) -> Result<PathBuf, String> {
     let pinned = cache.join(hash);
     if hash_file(&pinned).is_ok_and(|h| h == hash) {
         return Ok(pinned);

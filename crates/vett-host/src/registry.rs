@@ -17,7 +17,7 @@ use sha2::{Digest, Sha256};
 use vett_paths::Paths;
 use vett_sdk::protocol::PROTOCOL_VERSION;
 
-use crate::files::{self, FileError, Manifest};
+use crate::files::{self, FileError};
 use crate::trust::{hash_file, hex};
 
 /// vett's own packages.
@@ -201,9 +201,10 @@ pub struct Origin {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FromRegistry {
     pub name: String,
-    /// The commit it was built from; unknown for what an earlier vett shipped.
-    #[serde(default)]
-    pub commit: Option<String>,
+    /// The commit it was built from.
+    pub commit: String,
+    /// The SDK protocol it speaks.
+    pub protocol: u32,
     /// Built on this machine.
     pub from_source: bool,
 }
@@ -237,12 +238,6 @@ pub struct Origins {
     pub packages: BTreeMap<String, Origin>,
 }
 
-/// What a vett that shipped its packages recorded of them.
-#[derive(Deserialize)]
-struct Shipped {
-    binary: String,
-}
-
 fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Result<T, FileError> {
     match fs::read(path) {
         Ok(b) => serde_json::from_slice(&b).map_err(|e| FileError::new(path, e)),
@@ -252,34 +247,13 @@ fn read_json<T: for<'de> Deserialize<'de> + Default>(path: &Path) -> Result<T, F
 }
 
 impl Origins {
-    /// Packages an earlier vett shipped and installed count as installed from the default
-    /// registry, as long as nobody replaced them.
+    pub fn file(paths: &Paths) -> PathBuf {
+        paths.data_dir.join("packages.json")
+    }
+
     pub fn load(paths: &Paths) -> Result<Self, FileError> {
-        let path = paths.data_dir.join("packages.json");
-        let mut packages: BTreeMap<String, Origin> = read_json(&path)?;
-        let shipped: BTreeMap<String, Shipped> =
-            read_json(&paths.data_dir.join("first-party.json"))?;
-        for (name, Shipped { binary }) in shipped {
-            if packages.contains_key(&name) || files::check_name(&name).is_err() {
-                continue;
-            }
-            let dir = paths.packages_dir().join(&name);
-            let Ok(manifest) = Manifest::load(&dir, Some(&name)) else {
-                continue;
-            };
-            if hash_file(&dir.join(&manifest.binary)).is_ok_and(|h| h == binary) {
-                let origin = Origin {
-                    registry: Some(FromRegistry {
-                        name: DEFAULT_REGISTRY.to_owned(),
-                        commit: None,
-                        from_source: false,
-                    }),
-                    version: manifest.version,
-                    programs: BTreeMap::from([(manifest.binary, binary)]),
-                };
-                packages.insert(name, origin);
-            }
-        }
+        let path = Self::file(paths);
+        let packages = read_json(&path)?;
         Ok(Self { path, packages })
     }
 
@@ -376,31 +350,5 @@ mod tests {
         let v = Version::new(1, 2, 0);
         assert!(is_newer(&v, "1.1.9") && is_newer(&v, "not a version"));
         assert!(!is_newer(&v, "1.2.0") && !is_newer(&v, "2.0.0"));
-    }
-
-    #[test]
-    fn packages_an_earlier_vett_shipped_are_known_unless_replaced() {
-        let home = tempfile::tempdir().unwrap();
-        let paths = Paths::from_home(home.path());
-        let dir = paths.packages_dir().join("git");
-        fs::create_dir_all(&dir).unwrap();
-        fs::create_dir_all(&paths.data_dir).unwrap();
-        fs::write(dir.join("bin"), "shipped").unwrap();
-        fs::write(
-            dir.join("package.ron"),
-            r#"(name: "git", version: "1.0.0", binary: "bin")"#,
-        )
-        .unwrap();
-        let hash = hash_file(&dir.join("bin")).unwrap();
-        let record = format!(r#"{{"git":{{"binary":"{hash}","manifest":"m"}}}}"#);
-        fs::write(paths.data_dir.join("first-party.json"), record).unwrap();
-        let known = Origins::load(&paths).unwrap();
-        assert_eq!(known.packages["git"].version, "1.0.0");
-        known.save().unwrap();
-        assert_eq!(Origins::load(&paths).unwrap().packages, known.packages);
-
-        fs::remove_file(paths.data_dir.join("packages.json")).unwrap();
-        fs::write(dir.join("bin"), "mine").unwrap();
-        assert!(Origins::load(&paths).unwrap().packages.is_empty());
     }
 }

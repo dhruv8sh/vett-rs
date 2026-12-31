@@ -14,8 +14,10 @@ yourself.
 Approval records the binary's SHA-256 and the permissions. vett runs a private copy of the
 binary with that hash. If the binary changes, or `package.ron` asks for more (a permission,
 a program in `exec`, a method plugin), the package stops until you approve it again. A method
-plugin's program is hashed too when it ships in the package directory; one found on `PATH` or
-by absolute path is not. Approval does not cover the package's `config.ron`, or anything else
+plugin must be a program in the package; it is checked and copied the same way. An approval
+counts only while the checksums of all its programs are on record as confirmed, so packages
+installed by a vett that did not confirm them stop until you install them again
+(`vett package add NAME --replace`). Approval does not cover the package's `config.ron`, or anything else
 its binary reads or runs.
 
 Dry runs and read-only loading hold only for what goes through vett: a package's own side
@@ -303,7 +305,8 @@ TUI uses your terminal's palette.
 - `ui` is needed to show a tab (`Open`).
 - `exec` allows `exec.run` only for the programs listed in `exec`: a bare name matches by
   name, a path must be written exactly. With none listed, nothing runs.
-- `plugins` (needs `plugin`) are method plugins the daemon starts; their methods become
+- `plugins` (needs `plugin`) are method plugins the daemon starts: programs in the package,
+  written as `./path` (not `sh` or another program of the system). Their methods become
   `plugin.<name>.<method>` primitives. Plugin names are shared by all packages.
 
 `config.ron` beside it is passed to the package at start, as JSON.

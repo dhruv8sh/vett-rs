@@ -11,6 +11,7 @@ use vett_host::files::{self, Manifest, RootConfig};
 use vett_host::install::{self, Checksums, InstallError};
 use vett_host::registry::{Index, Origin, Origins, Registry, is_newer};
 use vett_host::trust::{Grant, hash_file};
+use vett_sdk::protocol::PROTOCOL_VERSION;
 
 use super::CmdResult;
 use super::registry::{self, Fetched, Source};
@@ -457,7 +458,9 @@ async fn update_one(
     let Some(listed) = index.packages.get(name) else {
         return Ok(Updated::Current);
     };
-    if !is_newer(&listed.version, &origin.version) {
+    // Built for another vett, it cannot run in this one, whatever its version.
+    let speaks = source.protocol == PROTOCOL_VERSION;
+    if speaks && !is_newer(&listed.version, &origin.version) {
         return Ok(Updated::Current);
     }
     if check {

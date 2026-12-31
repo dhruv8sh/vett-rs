@@ -435,15 +435,14 @@ impl MethodPlugin {
             .first()
             .filter(|p| !p.is_empty())
             .ok_or_else(|| format!("plugin `{name}` has an empty command"))?;
-        let path = Path::new(program);
-        if program.contains('/')
-            && path.is_relative()
-            && !path
-                .components()
-                .all(|c| matches!(c, Component::Normal(_) | Component::CurDir))
-        {
+        // Only a program the package ships has a checksum to confirm. `sh -c …` would run
+        // code nobody checked.
+        let inside = Path::new(program)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
+        if !program.contains('/') || !inside {
             return Err(format!(
-                "plugin `{name}`: `{program}` must be a path inside the package directory"
+                "plugin `{name}`: `{program}` must be a program in the package, as ./path"
             ));
         }
         Ok(())

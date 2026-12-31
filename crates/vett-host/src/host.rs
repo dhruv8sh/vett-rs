@@ -22,6 +22,7 @@ use crate::install::{self, Inspected};
 use crate::layout::{Offered, Placed, arrange, arrange_phone};
 use crate::process::{Conn, Inbound, lock};
 use crate::reference;
+use crate::registry::Origins;
 use crate::supervisor::{Spec, Supervisor, Timings};
 use crate::trust::TrustStore;
 
@@ -1096,6 +1097,7 @@ impl Inner {
         let mut files: Vec<PathBuf> = vec![
             self.paths.root_config_file(),
             self.paths.package_trust_file(),
+            Origins::file(&self.paths),
         ];
         // An invalid vett.ron still changes its own stamp when fixed.
         let root = RootConfig::load(&self.paths).unwrap_or_default();
@@ -1105,7 +1107,7 @@ impl Inner {
             files.push(dir.join(files::MANIFEST_FILE));
             files.push(dir.join(files::PACKAGE_CONFIG_FILE));
             if let Ok(m) = files::Manifest::load(&dir, None) {
-                files.push(dir.join(m.binary));
+                files.extend(install::programs(&m).iter().map(|p| dir.join(p)));
             }
         }
         files.iter().map(|f| stat(f)).collect()

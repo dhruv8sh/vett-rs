@@ -10,7 +10,7 @@ use vett_api::{
     ResolvedSelectionDto, SelectionCatalogDto, SelectionRequestDto, SetDefaultReq, SetSettingReq,
     SettingDto, SettingsDto, SettingsParams, StatusDto, UpdateCheckDto,
 };
-use vett_engine::{Caps, Cx, ErrKind, PrimError, PrimitiveDef, Source, primitive};
+use vett_engine::{Caps, Cx, ErrKind, PrimError, PrimitiveDef, Reach, Source, primitive};
 
 use super::{Coverage, describe, state};
 use crate::extract::{ApiJson, ApiQuery};
@@ -303,7 +303,7 @@ pub struct UnsetSettingArgs {
 
 /// Settings naming a program to run (`apps.browser`, ...) are a way to run code: only a
 /// caller that may run any program (first-party or the person's own packages, holding `exec`)
-/// may change them.
+/// may change them. What agents may do is changed only at the computer, never from a phone.
 fn check_setting_key(cx: &Cx, key: &str) -> Result<(), PrimError> {
     let is_command =
         vett_core::settings::def(key).is_some_and(|d| d.kind == vett_core::settings::Kind::Command);
@@ -315,6 +315,13 @@ fn check_setting_key(cx: &Cx, key: &str) -> Result<(), PrimError> {
                 "setting `{key}` names a program to run; only your own packages holding \
                  `exec` may change it"
             ),
+        ));
+    }
+    // It outlives the request: agents started later at the computer would run with it.
+    if key == "agent.launch.permission_mode" && cx.reach() != Reach::Everything {
+        return Err(PrimError::new(
+            ErrKind::Denied,
+            format!("setting `{key}` says what agents may do; change it on the computer"),
         ));
     }
     Ok(())
@@ -478,6 +485,7 @@ mod tests {
         let user = cx(Source::UserGlobal, Caps::STORE_WRITE | Caps::EXEC);
         assert!(check_setting_key(&user, "apps.editor").is_ok());
         assert!(check_setting_key(&user, "no.such.key").is_ok());
+        assert!(check_setting_key(&user, "agent.launch.permission_mode").is_ok());
     }
 
     #[test]

@@ -632,6 +632,47 @@ fn programs_and_method_plugins_are_part_of_the_approval() {
     let state = install::list(&h.paths).unwrap().packages[0].state;
     assert_eq!(state, PackageState::NeedsApproval);
 
+    // It runs from a private copy, which no later change of the original reaches.
+    with("exec: [\"git\"], plugins: [(name: \"jira\", command: [\"./jira\", \"serve\"])]");
+    let program = ready()[0].program.clone();
+    fs::write(dir.join("jira"), "two").unwrap();
+    assert_eq!(fs::read_to_string(program).unwrap(), "one");
+    fs::write(dir.join("jira"), "one").unwrap();
+
+    // An approval without confirmed checksums, as an earlier vett made them, starts nothing.
+    let records = vett_host::registry::Origins::file(&h.paths);
+    let kept = fs::read(&records).unwrap();
+    fs::remove_file(&records).unwrap();
+    assert!(ready().is_empty());
+    let found = &install::list(&h.paths).unwrap().packages[0];
+    assert_eq!(found.state, PackageState::NeedsApproval);
+    assert!(found.error.as_ref().unwrap().contains("nobody confirmed"));
+    fs::write(&records, kept).unwrap();
+    assert_eq!(ready().len(), 1);
+
+    // Only a program in the package can be confirmed, so nothing else is a plugin.
+    for command in [
+        "\"sh\", \"-c\", \"id\"",
+        "\"/bin/sh\"",
+        "\"./../x\"",
+        "\"jira\"",
+    ] {
+        with(&format!(
+            "plugins: [(name: \"jira\", command: [{command}])]"
+        ));
+        let found = &install::list(&h.paths).unwrap().packages[0];
+        assert_eq!(found.state, PackageState::Broken, "{command}");
+    }
+
+    // The package's own binary can be a plugin too; it is installed once.
+    fs::remove_dir_all(&dir).unwrap();
+    let source = h.paths.data_dir.join("src/a");
+    let text = manifest.strip_suffix(')').unwrap();
+    let text = format!("{text}, plugins: [(name: \"own\", command: [\"./bin\", \"serve\"])])");
+    fs::write(source.join("package.ron"), text).unwrap();
+    let sums = Checksums::parse([hash_file(&source.join("bin")).unwrap()]).unwrap();
+    install::add(&h.paths, &source, None, Vec::new(), true, &sums, None).unwrap();
+
     // Listing programs or plugins needs the matching permission.
     fs::write(
         dir.join("package.ron"),

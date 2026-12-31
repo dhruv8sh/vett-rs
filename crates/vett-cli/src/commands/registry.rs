@@ -8,11 +8,12 @@ use tempfile::TempDir;
 use tokio::process::Command;
 use vett_api::{ErrorBody, ErrorCode};
 use vett_host::files::{Manifest, RootConfig};
-use vett_host::install::Checksums;
+use vett_host::install::{Checksums, programs};
 use vett_host::registry::{
     FromRegistry, INDEX_FILE, Index, Listed, PUBLISH_WORKFLOW, Registry, source_sha256,
 };
 use vett_host::trust::hash_file;
+use vett_sdk::protocol::PROTOCOL_VERSION;
 
 use super::update::{download, git, release_target, run_cmd};
 use crate::ctx::Ctx;
@@ -39,15 +40,18 @@ pub fn invalid(message: impl Into<String>) -> ErrorBody {
 
 /// The registry named on the command line, else the one in `vett.ron`.
 pub fn chosen(ctx: &Ctx, named: Option<&str>) -> Result<Registry, ErrorBody> {
-    let text = match named {
-        Some(text) => text.to_owned(),
-        None => {
-            RootConfig::load(&ctx.paths)
-                .map_err(|e| invalid(e.to_string()))?
-                .registry
-        }
-    };
-    Registry::parse(&text).map_err(|e| ErrorBody::new(ErrorCode::Usage, e))
+    let usage = |e| ErrorBody::new(ErrorCode::Usage, e);
+    if let Some(text) = named {
+        return Registry::parse(text).map_err(usage);
+    }
+    let mut text = RootConfig::load(&ctx.paths)
+        .map_err(|e| invalid(e.to_string()))?
+        .registry;
+    if text.starts_with('.') {
+        // Beside vett.ron, never whatever is in the directory vett runs in.
+        text = ctx.paths.config_dir.join(text).display().to_string();
+    }
+    Registry::parse(&text).map_err(usage)
 }
 
 fn work_dir(ctx: &Ctx) -> Result<TempDir, ErrorBody> {
@@ -132,7 +136,14 @@ pub async fn built(
                 .map_err(unchanged)?;
             to
         }
-        Registry::Local(dir) => dir.join("dist").join(&build.file),
+        // Copied first, so what is unpacked is what was checked.
+        Registry::Local(dir) => {
+            let from = dir.join("dist").join(&build.file);
+            let to = work.path().join(&build.file);
+            std::fs::copy(&from, &to)
+                .map_err(|e| unchanged(invalid(format!("{}: {e}", from.display()))))?;
+            to
+        }
     };
     let got = hash_file(&archive).map_err(|e| invalid(format!("{}: {e}", archive.display())))?;
     if !got.eq_ignore_ascii_case(&build.sha256) {
@@ -184,7 +195,8 @@ async fn attested(repo: &str, file: &Path) -> Result<(), ErrorBody> {
     let mut gh = Command::new("gh");
     gh.args(["attestation", "verify"])
         .arg(file)
-        .args(["--repo", repo, "--source-ref", "refs/heads/main"])
+        .args(["--hostname", "github.com", "--repo", repo])
+        .args(["--source-ref", "refs/heads/main"])
         .args(["--deny-self-hosted-runners", "--signer-workflow"])
         .arg(format!("{repo}/{PUBLISH_WORKFLOW}"));
     run_cmd(gh, &format!("verifying that {repo} published this"))
@@ -236,7 +248,10 @@ pub async fn from_source(
             "core.autocrlf=false",
             "-c",
             "core.hooksPath=/dev/null",
+            "-c",
+            "core.attributesFile=/dev/null",
         ])
+        .env("GIT_ATTR_NOSYSTEM", "1")
         .args(args);
         run_cmd(cmd, &format!("fetching {} of {registry}", source.rev))
             .await
@@ -268,14 +283,30 @@ pub async fn from_source(
         .arg(format!("vett-pkg-{name}"))
         .current_dir(&checkout)
         .env_remove("CARGO_BUILD_TARGET")
+        .env("CARGO_BUILD_BUILD_DIR", &target)
         .env("CARGO_TARGET_DIR", &target);
     run_cmd(cargo, &format!("building {name}"))
         .await
         .map_err(|e| {
             e.with_hint("nothing was installed. Building needs Rust: https://rustup.rs")
         })?;
-    let binary = target.join("release").join(&manifest.binary);
+    let binary = built_binary(&target, &manifest.binary);
     finish(work, dir, binary, manifest, registry, commit, true)
+}
+
+/// Where cargo put `name`: one directory deeper when the person's cargo config sets a target.
+fn built_binary(target: &Path, name: &str) -> PathBuf {
+    let usual = target.join("release").join(name);
+    if usual.is_file() {
+        return usual;
+    }
+    std::fs::read_dir(target)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|dir| dir.path().join("release").join(name))
+        .find(|p| p.is_file())
+        .unwrap_or(usual)
 }
 
 fn finish(
@@ -295,10 +326,8 @@ fn finish(
     };
     let hash = sum(&binary)?;
     let mut sums = vec![hash.clone()];
-    for plugin in &manifest.plugins {
-        if let Some(program) = plugin.local_program(&source) {
-            sums.push(sum(&program)?);
-        }
+    for program in programs(&manifest).iter().skip(1) {
+        sums.push(sum(&source.join(program))?);
     }
     Ok(Fetched {
         _work: work,
@@ -309,7 +338,8 @@ fn finish(
         hash,
         from: FromRegistry {
             name: registry.to_string(),
-            commit: Some(commit),
+            commit,
+            protocol: PROTOCOL_VERSION,
             from_source,
         },
     })

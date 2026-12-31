@@ -412,9 +412,19 @@ async fn write_scope_acts_and_confirms_but_starts_nothing() {
                 .package_command(&command("exec.run", &run, true))
                 .await,
         );
-        let key = json!({ "key": "tools.gh", "value": "/tmp/evil" });
-        let set = command("settings.set", &key, true);
-        phone.package_command(&set).await.unwrap_err();
+        let key = json!({ "key": "apps.editor", "value": "/tmp/evil" });
+        let set = command("setting.set", &key, true);
+        refused(phone.package_command(&set).await);
+        // Nor does it change what agents may do. Any other setting shows that it is the key.
+        let set = |key: &str, value: Value| {
+            command("setting.set", &json!({ "key": key, "value": value }), true)
+        };
+        let mode = set("agent.launch.permission_mode", json!("bypassPermissions"));
+        let why = refused(phone.package_command(&mode).await);
+        assert!(why.contains("on the computer"), "{why}");
+        let other = set("notifications.enabled", json!(false));
+        let done = phone.package_command(&other).await.unwrap();
+        assert!(matches!(done, PackageOutcomeDto::Done { .. }), "{done:?}");
     }
     h.runtime.stop().await;
 }

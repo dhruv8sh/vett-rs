@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use vett_api::{PackageDto, PackageState, PackagesDto};
 use vett_engine::Caps;
@@ -14,6 +14,7 @@ use crate::files::{
     self, FileError, MANIFEST_FILE, Manifest, PACKAGE_CONFIG_FILE, PackageEntry, RootConfig,
 };
 use crate::registry::{FromRegistry, Origin, Origins};
+use crate::supervisor::pin;
 use crate::trust::{Grant, TrustStore, hash_file};
 
 #[derive(Debug, thiserror::Error)]
@@ -47,6 +48,8 @@ pub struct Inspected {
     pub manifest: Result<Manifest, String>,
     /// The binary's hash, or why it cannot be read.
     pub hash: Result<String, String>,
+    /// The SHA-256 sums somebody confirmed for its programs.
+    pub confirmed: BTreeSet<String>,
 }
 
 pub fn inspect(paths: &Paths, entry: &PackageEntry) -> Inspected {
@@ -59,11 +62,18 @@ pub fn inspect(paths: &Paths, entry: &PackageEntry) -> Inspected {
         }
         Err(e) => Err(e.clone()),
     };
+    // Records that cannot be read confirm nothing.
+    let confirmed = Origins::load(paths)
+        .ok()
+        .and_then(|mut o| o.packages.remove(&entry.name))
+        .map(|o| o.programs.into_values().collect())
+        .unwrap_or_default();
     Inspected {
         entry: entry.clone(),
         dir,
         manifest,
         hash,
+        confirmed,
     }
 }
 
@@ -72,6 +82,18 @@ impl Inspected {
     pub fn grant(&self) -> Result<Grant, String> {
         let manifest = self.manifest.as_ref().map_err(Clone::clone)?;
         Grant::of(&self.dir, manifest)
+    }
+
+    /// Whether the checksum of every program in it was confirmed.
+    fn is_confirmed(&self, hash: &str, grant: &Grant) -> bool {
+        self.confirmed.contains(hash) && grant.plugin_sums().all(|s| self.confirmed.contains(s))
+    }
+
+    /// Whether the person approved exactly this, and its checksums were confirmed.
+    fn approved(&self, trust: &TrustStore, grant: &Grant) -> bool {
+        self.hash.as_ref().is_ok_and(|hash| {
+            self.is_confirmed(hash, grant) && trust.allows(&self.entry.name, hash, grant)
+        })
     }
 
     /// The state without running anything.
@@ -86,13 +108,12 @@ impl Inspected {
             (PackageState::Broken, Some(e.clone()))
         } else if let Err(e) = &grant {
             (PackageState::Broken, Some(e.clone()))
-        } else if hash
-            .zip(grant.as_ref().ok())
-            .is_some_and(|(h, g)| trust.allows(&self.entry.name, h, g))
-        {
+        } else if grant.as_ref().is_ok_and(|g| self.approved(trust, g)) {
             (PackageState::Ready, None)
         } else {
-            let why = if trust.get(&self.entry.name).is_some() {
+            let why = if self.confirmed.is_empty() {
+                "nobody confirmed the checksum of its program"
+            } else if trust.get(&self.entry.name).is_some() {
                 "its binary or what it asks for changed since you approved it"
             } else {
                 "not approved yet"
@@ -187,16 +208,22 @@ impl Checksums {
     }
 }
 
-/// The programs a package ships, relative to its directory: its binary, then the method
-/// plugins in it.
-fn programs(manifest: &Manifest) -> Vec<String> {
-    let plugins = manifest
-        .plugins
-        .iter()
-        .filter(|p| p.local_program(Path::new("")).is_some())
-        .filter_map(|p| p.command.first().cloned());
-    std::iter::once(manifest.binary.clone())
+/// The programs a package ships, relative to its directory, each once: its binary, then the
+/// method plugins in it.
+pub fn programs(manifest: &Manifest) -> Vec<String> {
+    let mut seen = BTreeSet::new();
+    let plugins = manifest.plugins.iter().filter_map(|p| p.command.first());
+    std::iter::once(&manifest.binary)
         .chain(plugins)
+        .filter(|p| {
+            let parts = Path::new(p).components();
+            seen.insert(
+                parts
+                    .filter(|c| *c != Component::CurDir)
+                    .collect::<PathBuf>(),
+            )
+        })
+        .cloned()
         .collect()
 }
 
@@ -371,16 +398,8 @@ pub fn pending_approval(
 /// Approves exactly what [`pending_approval`] returned, so what the person saw is what runs.
 /// Refused unless the checksum of every program in it was confirmed.
 pub fn approve(paths: &Paths, name: &str, hash: &str, grant: &Grant) -> Result<(), InstallError> {
-    let origins = Origins::load(paths)?;
-    let confirmed = origins.packages.get(name).map(|o| &o.programs);
-    let known = |sum: &str| confirmed.is_some_and(|c| c.values().any(|v| v == sum));
-    if !known(hash) {
+    if !inspect(paths, &entry(paths, name)?).is_confirmed(hash, grant) {
         return Err(InstallError::Unconfirmed(name.to_owned()));
-    }
-    for sum in grant.plugin_sums() {
-        if !known(sum) {
-            return Err(InstallError::Unconfirmed(name.to_owned()));
-        }
     }
     Ok(TrustStore::load(paths.package_trust_file())?.approve(name, hash, grant)?)
 }
@@ -392,6 +411,9 @@ pub struct ApprovedPlugin {
     pub dir: PathBuf,
     pub caps: Caps,
     pub plugin: files::MethodPlugin,
+    /// A private copy of its program, exactly the approved one: a restart runs this again,
+    /// whatever happened to the original.
+    pub program: PathBuf,
 }
 
 /// The method plugins vett may start now, in `vett.ron` order.
@@ -401,19 +423,38 @@ pub fn method_plugins(paths: &Paths) -> Result<Vec<ApprovedPlugin>, FileError> {
     let mut out = Vec::new();
     for entry in &root.packages {
         let found = inspect(paths, entry);
-        if found.dto(&trust).state != PackageState::Ready {
-            continue;
-        }
-        let Ok(manifest) = &found.manifest else {
+        let (Ok(manifest), Ok(grant)) = (&found.manifest, found.grant()) else {
             continue;
         };
+        if !entry.enabled || !found.approved(&trust, &grant) {
+            continue;
+        }
         let caps = manifest.caps().unwrap_or_default();
-        out.extend(manifest.plugins.iter().map(|p| ApprovedPlugin {
-            package: entry.name.clone(),
-            dir: found.dir.clone(),
-            caps,
-            plugin: p.clone(),
-        }));
+        for plugin in &manifest.plugins {
+            let cache = paths.data_dir.join("package-plugins").join(&entry.name);
+            let pinned = plugin
+                .local_program(&found.dir)
+                .ok_or_else(|| "it is not in the package".to_owned())
+                .and_then(|program| {
+                    let hash = hash_file(&program).map_err(|e| e.to_string())?;
+                    if !grant.plugin_sums().any(|s| s == hash) {
+                        return Err("its program changed since it was approved".to_owned());
+                    }
+                    pin(&program, &cache.join(&plugin.name), &hash)
+                });
+            match pinned {
+                Ok(program) => out.push(ApprovedPlugin {
+                    package: entry.name.clone(),
+                    dir: found.dir.clone(),
+                    caps,
+                    plugin: plugin.clone(),
+                    program,
+                }),
+                Err(e) => {
+                    tracing::warn!(package = %entry.name, plugin = %plugin.name, "not started: {e}");
+                }
+            }
+        }
     }
     Ok(out)
 }
