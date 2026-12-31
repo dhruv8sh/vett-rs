@@ -49,6 +49,10 @@ pub struct TabSpec {
     pub tab_title: Option<String>,
     #[serde(default)]
     pub page_title: Option<String>,
+    /// Its place on a phone; without one a phone does not have it. vett sets it, from
+    /// `mobile.ron`.
+    #[serde(default)]
+    pub mobile: Option<MobilePlace>,
     #[serde(default = "default_surfaces")]
     pub surfaces: Vec<String>,
     #[serde(default = "default_key")]
@@ -73,6 +77,24 @@ pub struct TabSpec {
     pub refresh_every: Option<String>,
 }
 
+/// Where a phone shows a tab; see the fields of `TabInfo` with these names.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MobilePlace {
+    #[serde(default)]
+    pub position: i32,
+    #[serde(default)]
+    pub parent: Option<String>,
+    #[serde(default)]
+    pub tab_title: Option<String>,
+    /// In place of the tab's own.
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// No other surface has the tab.
+    #[serde(default)]
+    pub only: bool,
+}
+
 fn default_surfaces() -> Vec<String> {
     vec!["tui".into(), "gui".into()]
 }
@@ -89,6 +111,9 @@ pub struct ColumnSpec {
     pub title: Option<String>,
     #[serde(default)]
     pub width: Option<u16>,
+    /// See [`Column::cut_middle`].
+    #[serde(default)]
+    pub cut_middle: bool,
     /// The column's cell styles: the first whose `when` matches the row applies.
     #[serde(default)]
     pub styles: Vec<CellStyleSpec>,
@@ -268,6 +293,7 @@ fn columns(spec: &TabSpec, schema: &Schema, errs: &mut Vec<String>) -> Vec<Colum
                 kind: value_kind(&f.kind),
                 sortable: f.sortable,
                 width: c.width,
+                cut_middle: c.cut_middle,
             }),
             None => errs.push(format!(
                 "column `{}` is not a field{}",
@@ -429,7 +455,7 @@ impl Tab {
         })
     }
 
-    /// The tab's catalogue entry.
+    /// The tab's catalogue entry in the terminal and on the desktop.
     pub fn info(&self) -> TabInfo {
         TabInfo {
             id: self.id.clone(),
@@ -456,6 +482,24 @@ impl Tab {
                 .filter_map(|(name, a)| Some((name.clone(), a.label.clone()?)))
                 .collect(),
         }
+    }
+
+    /// Its entry in the catalogue of `surface`; `None` when it is not there.
+    pub fn info_for(&self, surface: &Surface) -> Option<TabInfo> {
+        let mobile = self.spec.mobile.as_ref();
+        if *surface != Surface::Mobile {
+            return (!mobile.is_some_and(|m| m.only)).then(|| self.info());
+        }
+        let place = mobile?;
+        let own = self.info();
+        Some(TabInfo {
+            position: place.position,
+            parent: place.parent.as_deref().map(TabId::from),
+            tab_title: place.tab_title.clone(),
+            icon: place.icon.clone().or(own.icon),
+            shortcut: None,
+            ..own
+        })
     }
 
     /// Whether an event of `kind` should refresh this tab.

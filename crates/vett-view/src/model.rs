@@ -7,6 +7,8 @@ use serde_json::{Map, Value as Json, json};
 use vett_protocol::{Column, ModelError, Row, RowId, TabId};
 use vett_query::Problem;
 
+use crate::groups::Groups;
+
 /// A visible range of the filtered rows, 0-based.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Window {
@@ -26,6 +28,8 @@ pub struct ViewModel<'a> {
     pub rows: Vec<&'a Row>,
     /// The window, when the frontend set a height; `rows` then starts at `window.first`.
     pub window: Option<Window>,
+    /// The headings over [`ViewModel::rows`], when they are grouped.
+    pub groups: Option<Groups>,
     /// Rows in the model (as the daemon counts them).
     pub total: u64,
     /// Rows passing the query and focus.

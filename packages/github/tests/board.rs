@@ -60,6 +60,9 @@ fn one(name: &str, args: &Value) -> Result<Value, Error> {
                 item("o/demo", 11, "Faster start", TODO),
             ] })
         }
+        "issue.get" => json!({ "body": "It crashes.", "comments": [
+            { "author": "bob", "body": "Since v2." },
+        ] }),
         "board.view_items" => json!({ "items": [item("o/demo", 12, "Crash on start", DOING)] }),
         _ => json!({ "ran": name }),
     })
@@ -116,7 +119,7 @@ fn rows_are_in_the_order_of_the_columns() {
         rows[3],
         json!({
             "id": T12, "project": "demo", "repo": "o/demo", "board": "Roadmap", "number": 12,
-            "title": "Crash on start", "status": "In Progress", "state": "open",
+            "ref": "#12", "title": "Crash on start", "status": "In Progress", "state": "open",
             "priority": "P1", "who": "ann", "labels": ["bug"], "prs": ["#20"], "parent": 3,
             "blocked_by": ["#11"], "url": "https://github.com/o/demo/issues/12",
         })
@@ -129,6 +132,7 @@ fn rows_are_in_the_order_of_the_columns() {
             ("project.list".into(), Value::Null),
             ("board.views".into(), json!({})),
             ("board.get".into(), json!({ "project": "p1" })),
+            ("task.list".into(), json!({})),
             (
                 "board.view_items".into(),
                 json!({ "repo": "o/demo", "board": 7, "view": 1, "refresh": true })
@@ -306,7 +310,7 @@ fn long_columns_scroll_to_the_highlighted_item() {
         let mut s = Screen::open(&mut host, PAGE, surface);
         let shows = |s: &Screen, host: &mut FakeHost| match surface {
             Surface::Tui => s.text(host),
-            Surface::Gui => {
+            Surface::Gui | Surface::Mobile => {
                 let texts = s.texts(host, COLUMNS).into_iter();
                 texts.map(|t| t.0).collect::<Vec<_>>().join("\n")
             }
@@ -555,7 +559,7 @@ fn frame(
 ) -> (Value, Vec<(String, f32, f32)>) {
     let (width, height) = match s.surface {
         Surface::Tui => (160.0, 40.0),
-        Surface::Gui => (900.0, 400.0),
+        Surface::Gui | Surface::Mobile => (900.0, 400.0),
     };
     let reply = host
         .request(Call::Frame(Box::new(FrameRequest {
@@ -599,18 +603,39 @@ fn button(x: f32, y: f32, down: bool) -> FrameEvent {
 }
 
 #[test]
-fn a_click_highlights_in_both_apps() {
+fn a_click_opens_the_card_and_closes_it_again_in_both_apps() {
     let mut host = host();
-    let s = Screen::open(&mut host, PAGE, Surface::Gui);
+    let opens = |id| json!({ "highlight": id, "action": "details", "rows": [id] });
+    // Long enough after the last click not to be a double click.
+    let click_later = |s: &Screen, host: &mut FakeHost| {
+        for _ in 0..5 {
+            s.texts(host, COLUMNS);
+        }
+        s.click(host, COLUMNS, "Crash on start")
+    };
+    let mut s = Screen::open(&mut host, PAGE, Surface::Gui);
+    assert_eq!(click_later(&s, &mut host), opens(T12));
+    s.focus(T12);
+    s.press(&mut host, "enter");
+    assert_eq!(s.state["detail"], true);
+    // The second click of a double click does nothing more.
     let e = s.click(&mut host, COLUMNS, "Crash on start");
-    assert_eq!(e, json!({ "highlight": T12 }));
+    assert_eq!(e["state"], Value::Null);
+    let e = click_later(&s, &mut host);
+    assert_eq!(
+        (&e["state"]["detail"], &e["action"]),
+        (&json!(false), &Value::Null)
+    );
+    // With it open, another card's opens in its place.
+    s.focus(T11);
+    assert_eq!(click_later(&s, &mut host), opens(T12));
 
     let s = Screen::open(&mut host, PAGE, Surface::Tui);
     frame(&mut host, &s, 0.0, vec![]);
     // Four columns of 40 cells: the second card of the second, then the border.
     let press = |x, y| vec![button(x, y, true), button(x, y, false)];
     let (e, _) = frame(&mut host, &s, 0.1, press(45.0, 5.0));
-    assert_eq!(e, json!({ "highlight": T11 }));
+    assert_eq!(e, opens(T11));
     let (e, _) = frame(&mut host, &s, 0.2, press(45.0, 0.0));
     assert_eq!(e, Value::Null);
 }
@@ -667,4 +692,169 @@ fn a_card_is_dragged_to_another_column() {
 fn every_state_draws_on_both_surfaces() {
     check_every_state(&mut host(), PAGE);
     check_every_state(&mut FakeHost::start(Board::default(), many), PAGE);
+}
+
+#[test]
+fn enter_opens_the_item_with_its_text() {
+    let mut host = host();
+    for surface in SURFACES {
+        let mut s = Screen::open(&mut host, PAGE, surface);
+        s.focus(T12);
+        host.take_calls();
+        s.press(&mut host, "enter");
+        assert_eq!(
+            host.take_calls(),
+            [(
+                "issue.get".to_owned(),
+                json!({ "repo": "o/demo", "number": 12 })
+            )]
+        );
+        let tree = s.render(&mut host).to_string();
+        assert!(
+            tree.contains("It crashes.") && tree.contains("Since v2."),
+            "{surface:?}: {tree}"
+        );
+    }
+    // The desktop's button does the same.
+    let mut s = Screen::open(&mut host, PAGE, Surface::Gui);
+    s.focus(T12);
+    let rows = s.action_input(&[T12.to_owned()]);
+    let value = host.action(PAGE, "details", rows, Value::Null).unwrap();
+    let result = json!({ "action": "details", "ok": true, "value": value });
+    let effects = host.action_result(s.view(), result);
+    s.apply(&effects);
+    let tree = s.render(&mut host).to_string();
+    assert!(tree.contains("It crashes.") && tree.contains("Hide details"));
+}
+
+/// The titles of the columns a phone shows, and the cards of the one that is open.
+fn columns(s: &Screen, host: &mut FakeHost) -> (Vec<String>, Value) {
+    fn tabs(v: &Value) -> Option<&Value> {
+        if v["type"] == "tabs" {
+            return Some(v);
+        }
+        v["children"].as_array()?.iter().find_map(tabs)
+    }
+    let tree = s.render(host);
+    let tabs = tabs(&tree).unwrap_or_else(|| panic!("no columns: {tree}"));
+    let pages = tabs["pages"].as_array().unwrap();
+    let on = usize::try_from(tabs["selected"].as_u64().unwrap()).unwrap() - 1;
+    let titles = pages
+        .iter()
+        .map(|p| p["title"].as_str().unwrap().to_owned());
+    (titles.collect(), pages[on]["child"].clone())
+}
+
+#[test]
+fn a_phone_has_a_tab_for_each_column() {
+    let mut host = host();
+    let mut s = Screen::open(&mut host, PAGE, Surface::Mobile);
+    // It opens that of the highlighted card.
+    let (titles, cards) = columns(&s, &mut host);
+    let all = ["No status (1)", "Todo (2)", "In Progress (1)", "Done (0)"];
+    assert_eq!(titles, all);
+    assert_eq!(
+        (&cards["type"], &cards["only"]),
+        (&json!("cards"), &json!([T13]))
+    );
+
+    s.state["column"] = json!(3);
+    assert_eq!(columns(&s, &mut host).1["only"], json!([T12]));
+    s.state["column"] = json!(4);
+    let (_, cards) = columns(&s, &mut host);
+    assert_eq!(
+        (&cards["empty"], &cards["only"]),
+        (&json!("nothing in Done"), &json!([]))
+    );
+
+    s.tap(&mut host, "List");
+    let tree = s.render(&mut host).to_string();
+    assert!(
+        tree.contains(r#""type":"cards""#) && !tree.contains(r#""only""#),
+        "{tree}"
+    );
+    s.tap(&mut host, "Columns");
+}
+
+#[test]
+fn a_phone_opens_a_card_and_moves_it_on_and_back() {
+    let mut host = host();
+    let mut s = Screen::open(&mut host, PAGE, Surface::Mobile);
+    s.state["column"] = json!(3);
+    s.focus(T12);
+    let opens = s.press(&mut host, "enter");
+    assert_eq!(
+        (&opens["action"], &opens["rows"]),
+        (&json!("details"), &json!([T12]))
+    );
+    s.apply(&opens);
+    let tree = s.render(&mut host).to_string();
+    for wanted in ["o/demo#12", "not loaded yet", "Show description"] {
+        assert!(tree.contains(wanted), "`{wanted}`: {tree}");
+    }
+    let rows = s.action_input(&[T12.to_owned()]);
+    let value = host.action(PAGE, "details", rows, Value::Null).unwrap();
+    let done = json!({ "action": "details", "ok": true, "value": value });
+    let effects = host.action_result(s.view(), done);
+    s.apply(&effects);
+    assert!(s.render(&mut host).to_string().contains("It crashes."));
+
+    let on_it = s.state.clone();
+    for (label, status) in [("Move to Done", "Done"), ("Move back to Todo", "Todo")] {
+        s.state = on_it.clone();
+        let e = s.tap(&mut host, label);
+        assert_eq!(
+            (&e["action"], &e["rows"], &e["args"]),
+            (&json!("move"), &json!([T12]), &json!({ "status": status }))
+        );
+    }
+    s.tap(&mut host, "Back");
+    let (titles, _) = columns(&s, &mut host);
+    assert_eq!(titles[1..3], ["Todo (3)", "In Progress (0)"]);
+    let tree = s.render(&mut host).to_string();
+    assert!(tree.contains("moving #12 to Todo…"), "{tree}");
+
+    // A failure is said until it is put away.
+    let failed = json!({ "action": "move", "ok": false, "error": "no such status" });
+    let effects = host.action_result(s.view(), failed);
+    s.apply(&effects);
+    assert!(s.render(&mut host).to_string().contains("no such status"));
+    s.tap(&mut host, "Dismiss");
+    assert!(!s.render(&mut host).to_string().contains("no such status"));
+
+    // From the first status any but the next is one menu away.
+    s.focus(T10);
+    s.press(&mut host, "enter");
+    let e = s.tap(&mut host, "Done");
+    assert_eq!(
+        (&e["action"], &e["args"]["status"]),
+        (&json!("move"), &json!("Done"))
+    );
+}
+
+#[test]
+fn a_phone_chooses_the_view() {
+    let mut host = host();
+    let mut s = Screen::open(&mut host, PAGE, Surface::Mobile);
+    assert!(s.render(&mut host).to_string().contains("Roadmap · All"));
+    s.tap(&mut host, "Choose view…");
+    let sent = s.submit(&mut host, "show", json!({ "show": "Bugs" }));
+    assert_eq!(sent.action, "show");
+}
+
+#[test]
+fn an_issue_leads_to_its_task() {
+    let mut host = FakeHost::start(Board::default(), |name, args| match name {
+        "task.list" => Ok(json!([{ "slug": "crash", "repo": "o/demo", "issue": 12 }])),
+        _ => one(name, args),
+    });
+    let jump = json!({ "tab": "page:tasks:tasks", "query": "repo:o/demo issue:12" });
+    for surface in [Surface::Tui, Surface::Gui] {
+        let mut s = Screen::open(&mut host, "board", surface);
+        s.focus(T12);
+        assert_eq!(s.press(&mut host, "V")["open_tab"], jump);
+        if surface == Surface::Gui {
+            assert_eq!(s.tap(&mut host, "Go to task")["open_tab"], jump);
+        }
+    }
 }

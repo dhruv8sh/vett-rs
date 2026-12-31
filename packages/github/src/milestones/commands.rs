@@ -2,10 +2,16 @@
 
 use serde_json::{Value, json};
 use vett_sdk::protocol::{Command, ViewContext};
-use vett_ui::{Model, ViewState, command, dismiss, notify, on_row, open, open_tab, open_url, s};
+use vett_ui::{
+    Model, ViewState, command, dismiss, notify, on_one, on_phone, on_row, on_rows, open, open_tab,
+    open_url, s,
+};
 
 use super::view::{day, detail_shown, others};
 use super::{ITEMS, MILESTONES};
+use crate::issues::mobile::opened;
+use crate::releases::show_items;
+use crate::tasks;
 
 pub(crate) fn declared() -> Vec<Command> {
     let mut out = milestone_commands();
@@ -29,7 +35,8 @@ fn milestone_commands() -> Vec<Command> {
             "details",
             "show or hide the milestone's details",
             true,
-        ),
+        )
+        .clicked(),
         m(
             "esc",
             "esc",
@@ -136,10 +143,15 @@ fn item_commands() -> Vec<Command> {
             true,
         ),
         i("back", "M", "back", "go back to the milestones", false),
+        tasks::key(ITEMS).in_context("item"),
     ]
 }
 
+/// Shows or hides the detail; on a phone it hides with a button.
 fn toggle_detail(view: &ViewContext) -> Value {
+    if on_phone(view) {
+        return opened(view, json!({}));
+    }
     ViewState::of(view).set(json!({ "detail": !detail_shown(view) }))
 }
 
@@ -163,14 +175,10 @@ pub(crate) fn run(view: &ViewContext, name: &str) -> Option<Value> {
 
 fn milestone(view: &ViewContext, name: &str) -> Option<Value> {
     let row = |f: &dyn Fn(&Value) -> Value| on_row(view, "milestone", f);
+    // A form acts on the selected one.
+    let one = |f: &dyn Fn(&Value) -> Value| on_one(view, "milestone", f);
     Some(match name {
-        "items" => row(&|r| {
-            let title = s(&r["title"]);
-            vett_ui::merge(
-                open_tab("page:github:items"),
-                notify(format!("items of {title}: filter with milestone:{title}")),
-            )
-        }),
+        "items" => row(&show_items),
         "details" => toggle_detail(view),
         "esc" => dismiss(view, detail_shown(view)),
         "open" => row(&|r| open_url(&s(&r["url"]))),
@@ -182,10 +190,13 @@ fn milestone(view: &ViewContext, name: &str) -> Option<Value> {
                 ));
             }
             let repo = model.focused().map(|r| s(&r["repo"]));
-            open(view, "new", json!({ "repo": repo, "bump": "minor" }))
+            let values = json!({
+                "repo": repo, "bump": "minor", "title": "", "due_on": "", "description": "",
+            });
+            open(view, "new", values)
         }
-        "edit" => row(&|r| open(view, "edit", edit_values(r))),
-        "roll" => row(&|r| {
+        "edit" => one(&|r| open(view, "edit", edit_values(r))),
+        "roll" => one(&|r| {
             if s(&r["open"]) == "0" || r["open"].is_null() {
                 return notify(format!("{} has no open items to move", s(&r["title"])));
             }
@@ -194,7 +205,7 @@ fn milestone(view: &ViewContext, name: &str) -> Option<Value> {
                 None => notify(format!("no other open milestone in {}", s(&r["repo"]))),
             }
         }),
-        "close" => row(&|r| {
+        "close" => one(&|r| {
             if s(&r["state"]) == "closed" {
                 return notify(format!("{} is already closed", s(&r["title"])));
             }
@@ -206,36 +217,50 @@ fn milestone(view: &ViewContext, name: &str) -> Option<Value> {
             }
             json!({ "action": "reopen", "rows": [r["id"]] })
         }),
-        "issue" => row(&|_| open(view, "issue", json!({}))),
+        "issue" => one(&|_| {
+            let empty = json!({ "description": "", "title": "", "labels": "" });
+            open(view, "issue", empty)
+        }),
         _ => return None,
     })
 }
 
 fn item(view: &ViewContext, name: &str) -> Option<Value> {
     let row = |f: &dyn Fn(&Value) -> Value| on_row(view, "item", f);
+    // Every selected one, when several are.
+    let rows = |f: &dyn Fn(&Value) -> Value| on_rows(view, "item", f);
     // Pull requests have no parents or blockers.
+    let is_issue = |mode: &str, then: &dyn Fn(&Value) -> Value| {
+        let model = Model::of(view);
+        let ids = model.action_rows();
+        let mut shown = ids.iter().filter_map(|id| model.row(id));
+        if shown.any(|r| s(&r["kind"]) == "pr") {
+            return notify(format!("only issues have {mode}s"));
+        }
+        if mode == "blocker" {
+            on_one(view, "item", then)
+        } else {
+            on_rows(view, "item", then)
+        }
+    };
     let issue = |mode: &str, values: &dyn Fn(&Value) -> Value| {
-        row(&|r| {
-            if s(&r["kind"]) == "pr" {
-                return notify(format!("only issues have {mode}s"));
-            }
-            open(view, mode, values(r))
-        })
+        is_issue(mode, &|r| open(view, mode, values(r)))
     };
     Some(match name {
         "inspect" => toggle_detail(view),
         "esc" => dismiss(view, detail_shown(view)),
         "open" => row(&|r| open_url(&s(&r["url"]))),
-        "milestone" => row(&|r| {
+        "milestone" => rows(&|r| {
             open(
                 view,
                 "milestone",
                 json!({ "milestone": s(&r["milestone"]) }),
             )
         }),
-        "labels" => row(&|_| open(view, "labels", json!({}))),
+        "labels" => rows(&|_| open(view, "labels", json!({ "edit": "" }))),
         "parent" => issue("parent", &|r| json!({ "parent": s(&r["parent"]) })),
-        "blocker" => issue("blocker", &|_| json!({ "blocked": true })),
+        "blocker" => issue("blocker", &|_| json!({ "by": "", "blocked": true })),
+        "task" => row(&tasks::show),
         "back" => open_tab("page:github:milestones"),
         _ => return None,
     })

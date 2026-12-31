@@ -1,4 +1,4 @@
-//! Both surfaces' views and keys: cards over the project table and a paged side panel
+//! The terminal's and the desktop's views, and every surface's keys, details and forms: cards over the project table and a paged side panel
 //! (activity, queue, cost), with the project's details and the forms as modals.
 
 use serde_json::{Value, json};
@@ -104,14 +104,14 @@ pub(crate) fn commands() -> Vec<Command> {
         ),
         (
             "next_panel",
-            "]",
+            "}",
             "next panel",
             "show the next side panel (activity, queue, cost)",
             false,
         ),
         (
             "prev_panel",
-            "[",
+            "{",
             "prev panel",
             "show the previous side panel",
             false,
@@ -120,6 +120,7 @@ pub(crate) fn commands() -> Vec<Command> {
     .into_iter()
     .map(|(name, key, short, help, on_item)| {
         let mut command = command(TAB, name, key, short, help, on_item);
+        command.on_click = name == "details";
         // The editor's earlier key.
         if name == "editor" {
             command.keys.push("c".into());
@@ -131,7 +132,7 @@ pub(crate) fn commands() -> Vec<Command> {
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
-fn money(v: &Value) -> String {
+pub(crate) fn money(v: &Value) -> String {
     format!("${:.2}", ui::num(v).unwrap_or(0.0))
 }
 
@@ -209,7 +210,7 @@ pub(crate) fn cards(model: Model<'_>) -> Vec<Card> {
         format!("week {} · cap {}", money(&c["week"]), money(&c["cap"]))
     };
     let cost_tone = match c["level"].as_str() {
-        Some("over" | "danger") => Some("danger"),
+        Some("reached") => Some("danger"),
         Some("warn") => Some("warning"),
         _ => None,
     };
@@ -276,8 +277,9 @@ pub(crate) fn cards(model: Model<'_>) -> Vec<Card> {
 
 // ── side panel ──────────────────────────────────────────────────────────────
 
-fn activity(model: Model<'_>) -> Value {
-    let items: Vec<Value> = each(&model.extras()["events"])
+/// The last events, newest first, as the items of a list.
+pub(crate) fn activity(model: Model<'_>) -> Vec<Value> {
+    each(&model.extras()["events"])
         .iter()
         .map(|e| {
             let kind = s(&e["kind"]);
@@ -293,14 +295,11 @@ fn activity(model: Model<'_>) -> Value {
             };
             json!({ "text": format!("{:<8} {kind}{at}", age(&e["at"])), "tone": tone })
         })
-        .collect();
-    if items.is_empty() {
-        return nothing("no activity yet");
-    }
-    list(items, None)
+        .collect()
 }
 
-fn queue(model: Model<'_>) -> Value {
+/// The builds and reviews that are not finished, as the items of a list.
+pub(crate) fn queue(model: Model<'_>) -> Vec<Value> {
     let x = model.extras();
     let builds = each(&x["builds"]).iter().map(|b| {
         let tone = if b["state"] == "running" {
@@ -326,11 +325,33 @@ fn queue(model: Model<'_>) -> Value {
             "tone": tone,
         })
     });
-    let items: Vec<Value> = builds.chain(reviews).collect();
+    builds.chain(reviews).collect()
+}
+
+/// `draw(items)`, or `none` when there are no items.
+fn or_nothing(items: Vec<Value>, none: &str, draw: impl FnOnce(Vec<Value>) -> Value) -> Value {
     if items.is_empty() {
-        return nothing("nothing queued: builds and reviews show here");
+        return nothing(none);
     }
-    list(items, None)
+    draw(items)
+}
+
+/// Page `i` of [`side_pages`], its lists drawn with `draw`.
+pub(crate) fn side_page(
+    model: Model<'_>,
+    i: usize,
+    surface: Surface,
+    draw: impl FnOnce(Vec<Value>) -> Value,
+) -> Value {
+    match i {
+        0 => or_nothing(activity(model), "no activity yet", draw),
+        1 => or_nothing(
+            queue(model),
+            "nothing queued: builds and reviews show here",
+            draw,
+        ),
+        _ => cost(model, surface),
+    }
 }
 
 /// What agents cost on one day.
@@ -384,39 +405,41 @@ fn cost(model: Model<'_>, surface: Surface) -> Value {
         pair("this week", money(&c["week"]), None),
         pair("cap", cap, None),
     ])];
-    if surface == Surface::Gui {
-        let height = json!({ "height": crate::gui::COST });
-        lines.push(ui::merge(ui::component(COST, &[]), height));
-    } else {
+    if surface == Surface::Tui {
         let top = daily.iter().map(|d| d.cost).fold(0.0, f64::max);
         lines.extend(daily.iter().map(|d| bar(d, top)));
+    } else {
+        let height = json!({ "height": crate::gui::COST });
+        lines.push(ui::merge(ui::component(COST, &[]), height));
     }
     col(lines, Vec::new())
 }
 
-fn side(model: Model<'_>, state: &ViewState, surface: Surface) -> Value {
+/// The titles of the side panel's pages: activity, queue and cost.
+pub(crate) fn side_pages(model: Model<'_>) -> Vec<TabPage> {
     let x = model.extras();
     let queued = each(&x["builds"]).len() + each(&x["reviews"]).len();
     let mut queue_page = TabPage::new("Queue", Value::Null);
     queue_page.badge = Some(queued.to_string());
-    let pages = vec![
+    vec![
         TabPage::new("Activity", Value::Null),
         queue_page,
         TabPage::new("Cost", Value::Null),
-    ];
-    ui::paged(pages, state.int("page").unwrap_or(1), "page", |i| match i {
-        0 => activity(model),
-        1 => queue(model),
-        _ => cost(model, surface),
+    ]
+}
+
+fn side(model: Model<'_>, state: &ViewState, surface: Surface) -> Value {
+    let page = state.int("page").unwrap_or(1);
+    ui::paged(side_pages(model), page, "page", |i| {
+        side_page(model, i, surface, |items| list(items, None))
     })
 }
 
 // ── detail and forms ────────────────────────────────────────────────────────
 
-fn detail(model: Model<'_>, r: &Value) -> Value {
-    let mine: Vec<Value> = each(&model.extras()["events"])
+pub(crate) fn detail(model: Model<'_>, r: &Value) -> Value {
+    let mine: Vec<Value> = each(&model.extras()["recent"][s(&r["project"])])
         .iter()
-        .filter(|e| e["project"].as_str() == Some(&s(&r["project"])))
         .map(|e| json!({ "text": format!("{:<8} {}", age(&e["at"]), s(&e["kind"])) }))
         .collect();
     let health = s(&r["health"]);
@@ -469,8 +492,19 @@ fn detail(model: Model<'_>, r: &Value) -> Value {
     )
 }
 
-fn task_form() -> Value {
-    ui::form(
+/// Opens the form of a new task in the highlighted project, empty.
+fn new_task_form(view: &ViewContext) -> Value {
+    let empty = json!({ "name": "", "priority": "normal", "base": "", "issue": "" });
+    ui::open(view, "new_task", empty)
+}
+
+pub(crate) fn add_project_form(view: &ViewContext) -> Value {
+    ui::open(view, "add_project", json!({ "path": "" }))
+}
+
+/// `args` go along with what is typed.
+pub(crate) fn task_form(args: Value) -> Value {
+    ui::picks_base(ui::form(
         "new_task",
         vec![
             ui::field_spec("name", "name", "text", json!({ "required": true })),
@@ -490,11 +524,11 @@ fn task_form() -> Value {
         ],
         "Create task",
         "task",
-        None,
-    )
+        Some(args),
+    ))
 }
 
-fn add_form() -> Value {
+pub(crate) fn add_form() -> Value {
     ui::form(
         "add_project",
         vec![ui::field_spec(
@@ -509,15 +543,15 @@ fn add_form() -> Value {
     )
 }
 
-const WELCOME: &str = "## Welcome to vett\n\
+pub(crate) const WELCOME: &str = "## Welcome to vett\n\
 \n\
 No projects are registered yet. A project is a git repository vett watches:\n\
-its pull requests, tasks, builds, reviews and agent cost show here.\n\
-\n\
-Press **A** to add one, or run `vett project add <path>`.";
+its pull requests, tasks, builds, reviews and agent cost show here.\n\n";
 
 fn welcome(state: &ViewState) -> Value {
-    let text = ui::markdown(WELCOME);
+    let text = ui::markdown(format!(
+        "{WELCOME}Press **A** to add one, or run `vett project add <path>`."
+    ));
     if state.mode() == Some("add_project") {
         return col(
             vec![text, block(Some("Add a project"), add_form(), None)],
@@ -529,12 +563,17 @@ fn welcome(state: &ViewState) -> Value {
 
 // ── page ────────────────────────────────────────────────────────────────────
 
+/// Whether none are registered. Rows still loading, or that could not be loaded, are not no
+/// projects.
+pub(crate) fn no_projects(model: Model<'_>) -> bool {
+    let known = !model.loading() && !model.failed();
+    known && model.total() == 0 && model.query().is_empty()
+}
+
 fn body(view: &ViewContext, state: &ViewState) -> Value {
     let model = Model::of(view);
     let gui = view.surface == Surface::Gui;
-    // Rows still loading, or that could not be loaded, are not no projects.
-    let known = !model.loading() && !model.failed();
-    if known && model.total() == 0 && model.query().is_empty() {
+    if no_projects(model) {
         return block(Some("Dashboard"), welcome(state), None);
     }
     let stacked = !gui && view.size.width < STACK_UNDER;
@@ -572,7 +611,8 @@ fn body(view: &ViewContext, state: &ViewState) -> Value {
     match (state.mode(), highlighted) {
         (Some("new_task"), Some(r)) => popup(
             body,
-            task_form(),
+            // It names its project: the rows a form acts on may be a selection.
+            task_form(json!({ "project": s(&r["project"]) })),
             &format!("New task in {}", s(&r["project"])),
         ),
         (Some("add_project"), _) => popup(body, add_form(), "Add a project"),
@@ -613,22 +653,20 @@ pub(crate) fn render(view: &ViewContext) -> Value {
 /// The tab's own actions, above the page (desktop).
 fn toolbar(view: &ViewContext) -> Option<Value> {
     ui::toolbar(vec![
-        button("Add project", ui::open(view, "add_project", json!({}))),
+        button("Add project…", add_project_form(view)),
         button("Refresh", json!({ "refresh": true })),
     ])
 }
 
-/// What the highlighted project can do (desktop).
-fn actions(view: &ViewContext) -> Option<Value> {
+/// What the highlighted project can do (desktop and phone).
+pub(crate) fn actions(view: &ViewContext) -> Option<Value> {
     let r = Model::of(view).focused()?;
-    let mut new_task = button(
-        "New task",
-        ui::open(view, "new_task", json!({ "priority": "normal" })),
-    );
+    let mut new_task = button("New task…", new_task_form(view));
     new_task["variant"] = json!("primary");
     let mut items = vec![new_task];
     let root = s(&r["root"]);
-    if !root.is_empty() {
+    // They open on the computer.
+    if !root.is_empty() && !ui::on_phone(view) {
         for (label, kind) in [("Terminal", "terminal"), ("Editor", "editor")] {
             items.push(button(
                 label,
@@ -653,6 +691,9 @@ fn actions(view: &ViewContext) -> Option<Value> {
 // ── keys ────────────────────────────────────────────────────────────────────
 
 fn launch(view: &ViewContext, kind: &str) -> Value {
+    if ui::on_phone(view) {
+        return ui::notify("that opens a window on the computer");
+    }
     on_row(view, "project", |r| {
         let root = s(&r["root"]);
         if root.is_empty() {
@@ -679,10 +720,8 @@ pub(crate) fn run_command(name: &str, view: &ViewContext) -> Result<Value, Error
         "details" => state.set(json!({ "detail": !open })),
         "close" if state.mode().is_some() || open => ui::close(view),
         "close" => ui::pass(),
-        "new_task" => on_row(view, "project", |_| {
-            ui::open(view, "new_task", json!({ "priority": "normal" }))
-        }),
-        "add" => ui::open(view, "add_project", json!({})),
+        "new_task" => on_row(view, "project", |_| new_task_form(view)),
+        "add" => add_project_form(view),
         "remove" | "sync" => on_row(
             view,
             "project",
@@ -721,9 +760,13 @@ pub(crate) fn action_result(view: &ViewContext, result: &Value) -> Value {
     }
     let closed = ViewState::of(view).with(json!({}), &["mode"]);
     match action.as_str() {
-        "task" => json!({ "state": closed, "notify": "task created", "refresh": true }),
+        "task" => {
+            json!({ "state": closed, "notify": ui::task_created(&result["value"]), "refresh": true })
+        }
         "add" => json!({ "state": closed, "notify": "project added", "refresh": true }),
         "sync" => json!({ "notify": "tasks synced", "refresh": true }),
+        // The details would turn into those of the next project.
+        "remove" if ui::on_phone(view) => ui::close(view),
         _ => json!({}),
     }
 }

@@ -69,12 +69,53 @@ pub fn terminal_program(setting: Option<&str>) -> Option<String> {
     non_empty(setting).and_then(words).map(|mut w| w.remove(0))
 }
 
+/// The shell and its arguments: `setting` (`apps.shell`), else the session's `$SHELL`, else the
+/// login shell of the account, else `/bin/sh`.
+pub fn shell_argv(
+    setting: Option<&str>,
+    env: Option<OsString>,
+    login: impl FnOnce() -> Option<OsString>,
+) -> Result<Vec<OsString>, String> {
+    if let Some(command) = non_empty(setting) {
+        let words = words(command)
+            .ok_or_else(|| format!("the shell command `{command}` is empty or badly quoted"))?;
+        return Ok(words.into_iter().map(OsString::from).collect());
+    }
+    let shell = env
+        .filter(|s| !s.is_empty())
+        .or_else(login)
+        .filter(|s| !s.is_empty());
+    Ok(vec![shell.unwrap_or_else(|| "/bin/sh".into())])
+}
+
+/// [`shell_argv`] of this session.
+pub fn shell_here(setting: Option<&str>) -> Result<Vec<OsString>, String> {
+    shell_argv(setting, std::env::var_os("SHELL"), || {
+        let me = nix::unistd::User::from_uid(nix::unistd::Uid::current());
+        me.ok().flatten().map(|u| u.shell.into_os_string())
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn strs(v: &[OsString]) -> Vec<&str> {
         v.iter().map(|s| s.to_str().unwrap()).collect()
+    }
+
+    #[test]
+    fn the_shell_is_the_settings_then_the_sessions_then_the_accounts() {
+        let of = |setting, env: Option<&str>, login: Option<&str>| {
+            shell_argv(setting, env.map(Into::into), || login.map(Into::into))
+        };
+        let (env, login) = (Some("/bin/zsh"), Some("/bin/bash"));
+        assert_eq!(of(Some("fish -l"), env, login).unwrap(), ["fish", "-l"]);
+        assert_eq!(of(Some(" "), env, login).unwrap(), ["/bin/zsh"]);
+        assert_eq!(of(None, Some(""), login).unwrap(), ["/bin/bash"]);
+        assert_eq!(of(None, None, None).unwrap(), ["/bin/sh"]);
+        assert!(of(Some("'fish"), env, login).is_err());
+        assert!(!shell_here(None).unwrap()[0].is_empty());
     }
 
     #[test]

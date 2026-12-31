@@ -8,13 +8,16 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use vett_sdk::Host;
 use vett_sdk::protocol::Error;
-use vett_ui::{column, declared_action, field, prune, rule, s};
+use vett_ui::{column, declared_action, field, prune, rule, s, tilde};
+
+use super::view::bytes;
 
 pub(crate) fn tab() -> Value {
     let plain = |k: &str, kind: &str| field(k, kind, json!({}));
     let text = |k: &str| field(k, "text", json!({ "text": true }));
     json!({
         "title": "Worktrees",
+        "surfaces": vett_ui::EVERYWHERE,
         "icon": "tree",
         "shortcut": "w",
         "position": 70,
@@ -38,6 +41,8 @@ pub(crate) fn tab() -> Value {
             plain("pr_state", "text"),
             plain("unpushed", "number"),
             plain("size", "number"),
+            // `size` with its unit: that one is bytes, to sort and compare.
+            field("size_text", "text", json!({ "sortable": false })),
             plain("build_size", "number"),
             field("status", "text", json!({ "sortable": false })),
         ],
@@ -46,7 +51,7 @@ pub(crate) fn tab() -> Value {
             column("path", "path", None),
             column("branch", "branch", None),
             column("kind", "kind", Some(12)),
-            column("size", "size", Some(8)),
+            column("size_text", "size", Some(9)),
             column("agents", "agents", Some(6)),
             column("status", "status", None),
         ],
@@ -67,32 +72,71 @@ pub(crate) fn tab() -> Value {
     })
 }
 
-/// The status column: the removal suggestion, else local changes, unpushed commits, the
-/// task's status and its pull request, most important first.
-fn status_text(w: &Value) -> String {
+/// A card's line about a worktree's state, which is never empty.
+fn card_state(w: &Value) -> Vec<Value> {
+    let state = state(w);
+    if state.is_empty() {
+        return vec![badge("clean", "success")];
+    }
+    state
+}
+
+fn agents_text(n: usize) -> String {
+    match n {
+        0 => "no agent".to_owned(),
+        1 => "1 agent".to_owned(),
+        n => format!("{n} agents"),
+    }
+}
+
+fn badge(text: impl Into<String>, tone: &str) -> Value {
+    json!({ "text": text.into(), "tone": tone })
+}
+
+/// The status column, as badges: that the directory is gone, the removal suggestion, else
+/// local changes, unpushed commits, the task's status and its pull request, most important
+/// first.
+fn state(w: &Value) -> Vec<Value> {
+    let mut out = Vec::new();
+    if w["missing"] == true {
+        out.push(badge("gone", "danger"));
+    }
     if w["suggestion"] == "removable" {
         let why = w["suggestion_reason"].as_str().unwrap_or("removable");
-        return format!("✓ {why}");
+        out.push(badge(format!("✓ {why}"), "success"));
     }
-    if w["missing"] == true {
-        return String::new();
+    if !out.is_empty() {
+        return out;
     }
-    let mut parts = Vec::new();
     match w["dirty"].as_bool() {
-        Some(true) => parts.push("● dirty".to_owned()),
-        None => parts.push("? changes unknown".to_owned()),
+        Some(true) => out.push(badge("dirty", "warning")),
+        None => out.push(badge("changes unknown", "muted")),
         Some(false) => {}
     }
     if let Some(n) = w["unpushed"].as_u64().filter(|n| *n > 0) {
-        parts.push(format!("↑{n} unpushed"));
+        out.push(badge(format!("↑{n} unpushed"), "warning"));
     }
     if let Some(status) = w["task_status"].as_str() {
-        parts.push(status.to_owned());
+        let tone = match status {
+            "in_progress" | "claimed" => "info",
+            "in_review" => "warning",
+            "done" => "success",
+            "blocked" => "danger",
+            _ => "muted",
+        };
+        out.push(badge(status.replace('_', " "), tone));
     }
     if !w["pr_number"].is_null() {
-        parts.push(format!("PR #{} {}", s(&w["pr_number"]), s(&w["pr_state"])));
+        let state = s(&w["pr_state"]);
+        let tone = match state.as_str() {
+            "open" => "success",
+            "merged" => "info",
+            _ => "muted",
+        };
+        let text = format!("PR #{} {state}", s(&w["pr_number"]));
+        out.push(badge(text.trim_end(), tone));
     }
-    parts.join(" · ")
+    out
 }
 
 fn items(v: &Value) -> &[Value] {
@@ -185,7 +229,12 @@ pub(crate) fn source(host: &Host, sizes: &Sizes) -> Result<Vec<Value>, Error> {
                 "unpushed": w["unpushed"].as_u64().unwrap_or(0),
                 "size": size.map(|s| &s["total_bytes"]),
                 "build_size": size.map(|s| &s["build_bytes"]),
-                "status": status_text(w),
+                "status": state(w),
+                "size_text": size.map(|s| bytes(&s["total_bytes"])),
+                // For a phone's cards, which show cells as they are.
+                "card_state": card_state(w),
+                "card_agents": agents_text(agents),
+                "card_path": tilde(&s(&w["path"])),
             }))
         })
         .collect())

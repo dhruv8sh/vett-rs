@@ -17,7 +17,7 @@ fn setting(key: &str, section: &str, kind: &str, value: &Value, extra: Value) ->
 }
 
 fn host() -> FakeHost {
-    FakeHost::start(Settings, |name, args| {
+    FakeHost::start(Settings::default(), |name, args| {
         Ok(match name {
             "project.list" => json!([{ "name": "vett" }]),
             "setting.list" if args.get("project").is_some() => json!({ "settings": [
@@ -98,18 +98,18 @@ fn terminal_view_sections_scopes_and_keys() {
     }
     assert_eq!(
         s.press(&mut h, "l")["query"],
-        "section:context scope:global"
+        "section:context scope:global "
     );
     assert!(s.text(&mut h).contains("Context files ("));
-    assert_eq!(s.press(&mut h, "left")["query"], "scope:global");
-    assert_eq!(s.press(&mut h, "h")["query"], "section:ui scope:global");
-    assert_eq!(s.press(&mut h, "right")["query"], "scope:global");
+    assert_eq!(s.press(&mut h, "left")["query"], "scope:global ");
+    assert_eq!(s.press(&mut h, "h")["query"], "section:ui scope:global ");
+    assert_eq!(s.press(&mut h, "right")["query"], "scope:global ");
 
     let e = s.press(&mut h, "s");
-    assert_eq!(e["query"], "scope:vett");
+    assert_eq!(e["query"], "scope:vett ");
     assert_eq!(e["state"]["projects"], json!(["global", "vett"]));
     assert!(s.text(&mut h).contains("Project vett"));
-    assert_eq!(s.press(&mut h, "s")["query"], "scope:global");
+    assert_eq!(s.press(&mut h, "s")["query"], "scope:global ");
 
     assert_eq!(
         s.press(&mut h, "enter"),
@@ -223,4 +223,111 @@ fn desktop_view_has_toolbar_buttons_and_an_open_pane() {
 #[test]
 fn every_state_draws_on_both_surfaces() {
     check_every_state(&mut host(), "settings");
+}
+
+#[test]
+fn a_phone_picks_the_section_and_the_scope_from_menus() {
+    let mut h = host();
+    let mut s = Screen::open(&mut h, "settings", Surface::Mobile);
+    let e = s.tap(&mut h, "Reviews");
+    assert_eq!(e, json!({ "query": "section:reviews" }));
+    s.query = "section:reviews".into();
+    assert_eq!(
+        s.tap(&mut h, "Project vett"),
+        json!({ "query": "section:reviews scope:vett" }),
+        "every scope is there, whatever shows"
+    );
+    s.query = "section:reviews scope:global".into();
+    let tree = s.render(&mut h);
+    let menus = &tree["children"][0]["children"];
+    assert_eq!(
+        (&menus[0]["value"], &menus[1]["value"]),
+        (&json!("Reviews"), &json!("Global"))
+    );
+}
+
+#[test]
+fn a_phone_changes_and_resets_settings() {
+    let mut h = host();
+    let rows = h.source("settings");
+    assert_eq!(
+        (&rows[0]["card_value"], &rows[0]["card_from"]),
+        (&json!("on"), &json!("from global"))
+    );
+    let mut s = Screen::open(&mut h, "settings", Surface::Mobile);
+    let change = |id: &str, value: &str| json!({ "action": "set", "rows": [id], "args": { "value": value } });
+    // `i` is what a tap on a card runs.
+    s.focus("global:milestones.semver");
+    s.press(&mut h, "i");
+    assert_eq!(
+        s.tap(&mut h, "Turn off"),
+        change("global:milestones.semver", "false")
+    );
+    assert_eq!(
+        s.tap(&mut h, "Reset to default"),
+        json!({ "action": "reset", "rows": ["global:milestones.semver"] })
+    );
+    s.tap(&mut h, "Back");
+
+    s.focus("global:review.effort");
+    s.press(&mut h, "i");
+    assert_eq!(
+        s.tap(&mut h, "medium"),
+        change("global:review.effort", "medium")
+    );
+    s.tap(&mut h, "Back");
+
+    s.focus("vett:context.files");
+    s.press(&mut h, "i");
+    assert!(s.render(&mut h).to_string().contains("Reset to inherited"));
+    s.select(&["global:apps.editor"]);
+    let no = s.tap(&mut h, "Edit…");
+    assert!(no["notify"].as_str().unwrap().contains("selected"));
+    s.select(&[]);
+    s.tap(&mut h, "Edit…");
+    let sent = s.submit(&mut h, "edit", json!({ "value": "README.md" }));
+    assert_eq!(
+        (sent.action.as_str(), &sent.rows[..]),
+        ("set", &["vett:context.files".to_owned()][..])
+    );
+    h.take_calls();
+    let input = s.action_input(&sent.rows);
+    h.action("settings", "set", input, sent.args).unwrap();
+    assert_eq!(
+        h.take_calls(),
+        [(
+            "setting.set".into(),
+            json!({ "key": "context.files", "project": "vett", "value": ["README.md"] })
+        )]
+    );
+}
+
+#[test]
+fn a_project_that_cannot_be_read_hides_no_other() {
+    let mut h = FakeHost::start(Settings::default(), |name, args| match name {
+        "project.list" => Ok(json!([{ "name": "gone" }])),
+        "setting.list" if args.get("project").is_some() => Err(vett_sdk::protocol::Error::failed(
+            "its directory is missing",
+        )),
+        "setting.list" => Ok(json!({ "settings": [
+            setting("apps.editor", "apps", "command", &json!("code"), json!({})),
+        ] })),
+        _ => Ok(json!({})),
+    });
+    let s = Screen::open(&mut h, "settings", Surface::Tui);
+    let text = s.text(&mut h);
+    assert!(text.contains("apps.editor"), "{text}");
+    assert!(
+        text.contains("no settings of gone: its directory is missing"),
+        "{text}"
+    );
+}
+
+#[test]
+fn the_page_starts_on_the_scope_it_names() {
+    let h = host();
+    assert_eq!(
+        h.declaration().tabs["settings"]["initial_query"],
+        "scope:global "
+    );
 }

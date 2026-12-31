@@ -12,13 +12,15 @@
 //! the last-message file. Tokens come from the `--json` event stream; Codex reports no
 //! price, so the run is not metered in money.
 
+mod steps;
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
 use serde_json::Value;
-use vett_core::agent_adapter::{AgentAdapter, AgentCapabilities};
+use vett_core::agent_adapter::AgentAdapter;
 use vett_core::authoring::{Draft, DraftRequest};
 use vett_core::cost::{AgentUsage, Metered};
 use vett_core::draft_prompt::{author_prompt, draft_text_schema, guidance_text};
@@ -63,16 +65,10 @@ impl AgentAdapter for CodexAgent {
     fn name(&self) -> &'static str {
         "codex"
     }
-    fn capabilities(&self) -> AgentCapabilities {
-        AgentCapabilities {
-            review: false,
-            draft: true,
-            advise: false,
-            cost: false,
-            interactive: true,
-        }
-    }
     fn writer(&self) -> Option<Arc<dyn DraftWriter>> {
+        Some(Arc::new(self.clone()))
+    }
+    fn steps(&self) -> Option<Arc<dyn vett_core::ports::StepAgent>> {
         Some(Arc::new(self.clone()))
     }
 }

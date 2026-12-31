@@ -1,5 +1,5 @@
 //! [`Effect::Launch`](vett_view::Effect::Launch): a terminal, the editor or an agent session,
-//! opened with `vett-launch` and spawned without a shell, detached from the window.
+//! opened with `vett-launch` ([`vett_view::open_agent`] for sessions) and spawned without a shell, detached from the window.
 //!
 //! The shell sees a [`Launcher`]; the real one ([`SystemLauncher`]) reads the `apps.*`
 //! settings from the daemon, resolves the rest from the environment ([`Resolved`]) and hands
@@ -12,17 +12,17 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use vett_client::Client;
+use vett_launch::Embedded;
 use vett_launch::terminal::Terminal;
-use vett_launch::{Mode, Request};
-use vett_view::Launch;
+use vett_view::{Embed, Embedding, Launch, NotLaunched, Programs};
 
-/// Opens what a view's `launch` effect asks for: `Ok` is a message for a toast, `Err` why it
-/// failed.
+/// Opens what a view's `launch` effect asks for: `Ok` is a message for a toast (empty: none), `Err` why it
+/// failed, or that the person must agree first.
 pub trait Launcher: Send + Sync {
     fn launch(
         &self,
         l: Launch,
-    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>>;
+    ) -> Pin<Box<dyn Future<Output = Result<String, NotLaunched>> + Send + '_>>;
 }
 
 /// One process to start: `program args...` in `cwd`.
@@ -60,7 +60,7 @@ impl Spawn for Detached {
 }
 
 /// What a launch needs from settings and the environment.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
     /// `apps.editor`.
     pub editor: Option<String>,
@@ -69,32 +69,64 @@ pub struct Resolved {
     pub env_editor: Option<String>,
     /// The terminal to open, or why there is none.
     pub terminal: Option<Result<Terminal, String>>,
-    /// `$SHELL`, else `/bin/sh`.
-    pub shell: PathBuf,
-    /// The Claude Code program.
-    pub claude: PathBuf,
+    /// The shell and its arguments, or why there is none.
+    pub shell: Result<Vec<OsString>, String>,
+}
+
+impl Default for Resolved {
+    fn default() -> Self {
+        Self {
+            editor: None,
+            visual: None,
+            env_editor: None,
+            terminal: None,
+            shell: Ok(vec!["/bin/sh".into()]),
+        }
+    }
 }
 
 pub struct SystemLauncher {
     client: Option<Client>,
     spawner: Arc<dyn Spawn>,
+    /// Where a prompt goes that cannot be handed over in any other way.
+    scratch: PathBuf,
+    /// The window's own terminal: shells and agents run there.
+    embed: Option<Box<Embed>>,
 }
 
 impl SystemLauncher {
-    pub fn new(client: Option<Client>) -> Self {
+    pub fn new(client: Option<Client>, scratch: PathBuf) -> Self {
         SystemLauncher {
             client,
+            scratch,
             spawner: Arc::new(Detached),
+            embed: None,
         }
     }
 
+    /// Shows shells and agents with `embed`, not in windows of another terminal.
+    #[must_use]
+    pub fn embedding(mut self, embed: Box<Embed>) -> Self {
+        self.embed = Some(embed);
+        self
+    }
+
     pub fn with_spawner(client: Option<Client>, spawner: Arc<dyn Spawn>) -> Self {
-        SystemLauncher { client, spawner }
+        SystemLauncher {
+            client,
+            spawner,
+            scratch: std::env::temp_dir(),
+            embed: None,
+        }
     }
 
     async fn setting(&self, key: &str) -> Option<String> {
         let settings = self.client.as_ref()?.settings(None).await.ok()?;
         settings.get(key)?.as_text().map(str::to_owned)
+    }
+
+    async fn shell(&self) -> Result<Vec<OsString>, String> {
+        vett_launch::apps::shell_here(self.setting("apps.shell").await.as_deref())
     }
 
     async fn resolve(&self, l: &Launch) -> Resolved {
@@ -121,10 +153,7 @@ impl SystemLauncher {
             visual: std::env::var("VISUAL").ok(),
             env_editor: std::env::var("EDITOR").ok(),
             terminal,
-            shell: std::env::var_os("SHELL")
-                .filter(|s| !s.is_empty())
-                .map_or_else(|| PathBuf::from("/bin/sh"), PathBuf::from),
-            claude: PathBuf::from("claude"),
+            shell: self.shell().await,
         }
     }
 
@@ -143,10 +172,24 @@ impl Launcher for SystemLauncher {
     fn launch(
         &self,
         l: Launch,
-    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<String, NotLaunched>> + Send + '_>> {
         Box::pin(async move {
+            if let Launch::Agent(l) = l {
+                let client = self
+                    .client
+                    .as_ref()
+                    .ok_or("not connected to the daemon".to_owned())?;
+                let (programs, embed) = (Programs::default(), self.embed.as_deref());
+                return vett_view::open_agent_in(client, l, &programs, &self.scratch, embed).await;
+            }
+            if let (Launch::Terminal { path }, Some(embed)) = (&l, &self.embed) {
+                let shell = Embedded::shell(PathBuf::from(path), self.shell().await?);
+                embed(Embedding::Shell(shell));
+                // It is there to be seen.
+                return Ok(String::new());
+            }
             let r = self.resolve(&l).await;
-            self.run(l, r)
+            Ok(self.run(l, r)?)
         })
     }
 }
@@ -156,18 +199,6 @@ fn dir_name(path: &Path) -> String {
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     )
-}
-
-/// The launch modes a view names: the launcher's `plan`, `edit` and `auto`, or any Claude
-/// Code mode by its own name. Absent: plan first.
-fn mode(m: Option<&str>) -> Result<Mode, String> {
-    match m {
-        None | Some("plan") => Ok(Mode::Plan),
-        Some("edit") => Ok(Mode::AcceptEdits),
-        Some("auto") => Ok(Mode::Auto),
-        Some(other) => Mode::parse(other)
-            .ok_or_else(|| format!("unknown launch mode `{other}`; use plan, edit or auto")),
-    }
 }
 
 fn terminal(r: Option<Result<Terminal, String>>) -> Result<Terminal, String> {
@@ -188,7 +219,7 @@ pub fn plan(l: Launch, r: Resolved) -> Result<(Spawned, String), String> {
         Launch::Terminal { path } => {
             let dir = PathBuf::from(&path);
             let term = terminal(r.terminal)?;
-            let shell = vett_launch::shell_plan(&dir, &dir_name(&dir), &r.shell, &term);
+            let shell = vett_launch::shell_plan(&dir, &dir_name(&dir), &r.shell?, &term);
             Ok((
                 from_plan(&shell),
                 format!("opened {} in {path}", term.kind.name()),
@@ -220,49 +251,6 @@ pub fn plan(l: Launch, r: Resolved) -> Result<(Spawned, String), String> {
                 format!("opened {path} in the editor"),
             ))
         }
-        Launch::Agent {
-            path,
-            task,
-            prompt,
-            mode: m,
-            effort,
-            model,
-        } => {
-            let worktree = PathBuf::from(&path);
-            if !worktree.is_dir() {
-                return Err(format!("the worktree is missing: {path}"));
-            }
-            let effort = match effort.as_deref() {
-                None => None,
-                Some(level) => Some(
-                    vett_launch::parse_effort(level)
-                        .ok_or_else(|| {
-                            format!(
-                                "unknown effort `{level}`; use one of {}",
-                                vett_launch::EFFORTS.join(", ")
-                            )
-                        })?
-                        .to_owned(),
-                ),
-            };
-            let task = task.unwrap_or_else(|| dir_name(&worktree));
-            let req = Request {
-                task: task.clone(),
-                worktree,
-                prompt: prompt.unwrap_or_default(),
-                attached: Vec::new(),
-                mode: mode(m.as_deref())?,
-                effort,
-                model,
-                persona: None,
-                claude: r.claude.clone(),
-            };
-            let term = terminal(r.terminal)?;
-            let session = vett_launch::plan(&req, &term).map_err(|e| e.to_string())?;
-            Ok((
-                from_plan(&session),
-                format!("launched {task} in {}", term.kind.name()),
-            ))
-        }
+        Launch::Agent(_) => Err("an agent session is not one process".into()),
     }
 }

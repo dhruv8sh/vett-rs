@@ -1,5 +1,6 @@
 //! The `builds` package: the build queue (queued and running) and recent finished builds.
 
+mod mobile;
 mod model;
 pub(crate) mod view;
 
@@ -27,6 +28,10 @@ impl Package for Builds {
             return Err(Error::new("unknown_method", format!("no tab `{tab}`")));
         }
         model::source(host)
+    }
+
+    fn summary(&self, _host: &Host, _tab: &str, rows: Vec<Value>) -> Result<Value, Error> {
+        Ok(model::summary(&rows))
     }
 
     fn action(

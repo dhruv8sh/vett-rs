@@ -101,6 +101,11 @@ pub fn bold() -> FontFamily {
     FontFamily::Name("bold".into())
 }
 
+/// The bold face of terminals: the regular one where there is no other.
+pub fn mono_bold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("mono-bold".into()))
+}
+
 /// The interface face (sans), as opposed to `Monospace` for content.
 pub fn ui_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Proportional)
@@ -215,6 +220,7 @@ fn find(files: &[&str]) -> Option<Vec<u8>> {
         format!("{home}/Library/Fonts"),
         "/Library/Fonts".to_string(),
         "/System/Library/Fonts/Supplemental".to_string(),
+        "/system/fonts".to_string(),
     ];
     files.iter().find_map(|f| {
         dirs.iter()
@@ -230,6 +236,14 @@ pub fn fonts() -> FontDefinitions {
 
 fn load_fonts() -> FontDefinitions {
     let mut defs = FontDefinitions::default();
+    // The marks (→ ✓ ✗ ⋯) of a system whose text faces have none, such as Android.
+    if let Some(b) = find(&["NotoSansSymbols-Regular-Subsetted.ttf"]) {
+        defs.font_data
+            .insert("symbols".into(), Arc::new(FontData::from_owned(b)));
+        for fam in [FontFamily::Proportional, FontFamily::Monospace] {
+            defs.families.entry(fam).or_default().push("symbols".into());
+        }
+    }
     let add = |defs: &mut FontDefinitions, name: &str, bytes: Vec<u8>, fam: FontFamily| {
         defs.font_data
             .insert(name.into(), Arc::new(FontData::from_owned(bytes)));
@@ -259,5 +273,12 @@ fn load_fonts() -> FontDefinitions {
         bold_family.insert(0, "sans-bold".into());
     }
     defs.families.insert(bold(), bold_family);
+    let mut mono_family = defs.families[&FontFamily::Monospace].clone();
+    if let Some(b) = find(&["JetBrainsMono-Bold.ttf"]) {
+        defs.font_data
+            .insert("mono-bold".into(), Arc::new(FontData::from_owned(b)));
+        mono_family.insert(0, "mono-bold".into());
+    }
+    defs.families.insert(mono_bold(0.0).family, mono_family);
     defs
 }

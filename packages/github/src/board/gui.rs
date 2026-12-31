@@ -8,10 +8,10 @@ use vett_sdk::egui::{
 };
 use vett_sdk::gui::style::{self, DARK, tone};
 use vett_sdk::protocol::ViewContext;
-use vett_ui::{highlight, s};
+use vett_ui::s;
 
 use super::shown::{Card, Column, Shown};
-use super::view::move_to;
+use super::view::{clicked, move_to};
 
 const GAP: f32 = 10.0;
 /// The least width of a column; a board with more of them scrolls sideways.
@@ -96,8 +96,9 @@ pub(super) fn draw(ui: &mut Ui, view: &ViewContext, b: &Shown<'_>) -> Value {
                             let id = Id::unique(("board card", card.id));
                             let r = ui.interact(area, id, Sense::click_and_drag());
                             paint(ui, area, card, on == Some(i), r.hovered());
-                            if r.clicked() {
-                                effects = highlight(card.id);
+                            // The second click of a double click would undo the first.
+                            if r.clicked() && !r.double_clicked() && !r.triple_clicked() {
+                                effects = clicked(view, card.id);
                             }
                             if r.dragged() || r.drag_stopped() {
                                 dragged = Some((at, card, area, r.drag_stopped()));

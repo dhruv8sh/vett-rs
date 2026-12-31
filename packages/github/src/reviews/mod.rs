@@ -3,19 +3,33 @@
 
 mod actions;
 mod keys;
+mod mobile;
 mod rows;
 mod tabs;
 mod view;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use vett_sdk::protocol::{Declaration, Error, ViewContext};
 use vett_sdk::{Host, Package};
+
+use crate::notes::Notes;
 
 pub const REQUESTS: &str = "requests";
 pub const RUNS: &str = "runs";
 pub const DRAFTS: &str = "drafts";
 
-pub struct Reviews;
+#[derive(Default)]
+pub struct Reviews {
+    /// What the last load of each page could not get.
+    notes: [Notes; 3],
+}
+
+impl Reviews {
+    fn notes(&self, tab: &str) -> &Notes {
+        let at = [REQUESTS, RUNS, DRAFTS].iter().position(|t| *t == tab);
+        &self.notes[at.unwrap_or(0)]
+    }
+}
 
 impl Package for Reviews {
     fn declare(&self, _config: Value) -> Result<Declaration, Error> {
@@ -28,11 +42,15 @@ impl Package for Reviews {
 
     fn source(&self, host: &Host, tab: &str) -> Result<Vec<Value>, Error> {
         match tab {
-            REQUESTS => rows::requests(host),
-            RUNS => rows::runs(host),
-            DRAFTS => rows::drafts(host),
+            REQUESTS => rows::requests(host, self.notes(tab)),
+            RUNS => rows::runs(host, self.notes(tab)),
+            DRAFTS => rows::drafts(host, self.notes(tab)),
             other => Err(unknown(format!("no tab `{other}`"))),
         }
+    }
+
+    fn summary(&self, _host: &Host, tab: &str, _rows: Vec<Value>) -> Result<Value, Error> {
+        Ok(json!({ "notes": self.notes(tab).get() }))
     }
 
     fn action(

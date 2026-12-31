@@ -21,7 +21,7 @@ use crate::forge::{
     IssueRelations, ItemKind, Label, LabelEdit, LinkedPr, ListQuery, MergeMethod, Milestone,
     MilestoneEdit, NewIssue, NewLabel, NewMilestone, NewPr, PrMergeInfo, ProjectItem, PullRequest,
 };
-use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
+use crate::ids::{BuildJobId, ProjectId, ReviewId, TaskId, WorkflowId, WorkflowRunId};
 use crate::project::{Project, RepoSlug};
 use crate::project_view::{ProjectSnapshot, ProjectView};
 use crate::review::{
@@ -32,6 +32,10 @@ use crate::selection::{Origin, PersonaRef, Profile, ProfileName};
 use crate::settings::{AgentProfile, Scope};
 use crate::task::Task;
 use crate::vcs::{LocalBranch, RepoInfo, WorktreeEntry, WorktreeGitStatus};
+use crate::workflow::{
+    self,
+    step::{Check, Line, StartedCheck, StartedStep, Step, StepCommand, StepEnd},
+};
 
 pub trait Clock: Send + Sync {
     fn now(&self) -> Timestamp;
@@ -273,6 +277,17 @@ pub trait Forge: Send + Sync {
         repo: &RepoSlug,
         numbers: &[u64],
     ) -> Result<HashMap<u64, u32>, PortError>;
+    /// The reviews of pull request `number` and the threads nobody resolved, with their texts.
+    async fn pr_feedback(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<crate::forge::PrFeedback, PortError> {
+        Err(PortError::new(
+            PortErrorKind::NotFound,
+            format!("the reviews of {repo}#{number} cannot be read"),
+        ))
+    }
     /// Every label of `repo`.
     async fn list_labels(&self, repo: &RepoSlug) -> Result<Vec<Label>, PortError>;
     /// Puts item `number` in the existing milestone titled `milestone`, or takes it out of
@@ -449,6 +464,9 @@ pub trait Vcs: Send + Sync {
     async fn delete_branch(&self, root: &Path, branch: &str) -> Result<(), PortError>;
     /// Whether local branch `branch` is fully merged into `HEAD` (or does not exist).
     async fn is_branch_merged(&self, root: &Path, branch: &str) -> Result<bool, PortError>;
+    /// Whether local branch `branch` has commits that no other branch has, local or remote.
+    /// Its own remote copy does not count. `false` when it does not exist.
+    async fn has_own_commits(&self, root: &Path, branch: &str) -> Result<bool, PortError>;
     /// Deletes the local branch with `-d` unless `force` (`-D`). Returns `Conflict` when
     /// `!force` and the branch has unmerged commits. Succeeds when it does not exist.
     async fn delete_branch_checked(
@@ -556,6 +574,29 @@ pub trait Vcs: Send + Sync {
         default_branch: &str,
         since: Option<Timestamp>,
     ) -> Result<WorktreeGitStatus, PortError>;
+    /// What is in the worktree at `path` now, uncommitted and untracked files (but not ignored
+    /// ones) included: a revision for [`changes`](Self::changes). Changes neither the
+    /// worktree nor its index.
+    async fn snapshot(&self, path: &Path) -> Result<String, PortError> {
+        Err(PortError::internal(format!(
+            "cannot take a snapshot of {}",
+            path.display()
+        )))
+    }
+    /// What changed from one snapshot of the worktree at `path` to another, the diff cut to
+    /// `max_diff` bytes.
+    async fn changes(
+        &self,
+        path: &Path,
+        _from: &str,
+        _to: &str,
+        _max_diff: usize,
+    ) -> Result<workflow::prompt::Changes, PortError> {
+        Err(PortError::internal(format!(
+            "cannot compare snapshots of {}",
+            path.display()
+        )))
+    }
 }
 
 /// Disk usage and build-output cleanup of worktrees. The walks block; an adapter runs them
@@ -815,6 +856,61 @@ pub trait StateStore: Send + Sync {
     async fn get_state(&self, key: &str) -> Result<Option<Value>, PortError>;
     /// Stores `value` under `key`, replacing any earlier one; `None` removes it.
     async fn put_state(&self, key: &str, value: Option<&Value>) -> Result<(), PortError>;
+}
+
+/// An agent's CLI, called once for a step of a workflow. See [`workflow::step`].
+pub trait StepAgent: Send + Sync {
+    /// How to run it for `step`; `dir` holds the schema's file and is the call's own.
+    fn command(&self, step: &Step, dir: &Path) -> Result<StepCommand, PortError>;
+    /// What a line of its output is good for.
+    fn line(&self, line: &str) -> Line;
+    /// How it ended: whether it exited with 0, the lines kept, and its error output.
+    fn read(&self, ok: bool, kept: &str, stderr: &str) -> StepEnd;
+    /// The models known to work, for people and planners to choose from.
+    fn models(&self) -> Vec<String>;
+}
+
+/// Runs agents' steps as sessions of the daemon.
+#[async_trait]
+pub trait StepRunner: Send + Sync {
+    async fn start(&self, step: Step) -> Result<StartedStep, PortError>;
+    /// Ends the session; its `done` then resolves.
+    fn stop(&self, session: &str);
+    /// The last line the session shows.
+    fn latest(&self, session: &str) -> Option<String>;
+    fn options(&self) -> Vec<workflow::AgentOption>;
+}
+
+/// Runs the commands of check steps through the build queue.
+#[async_trait]
+pub trait CheckRunner: Send + Sync {
+    async fn start(&self, check: Check) -> Result<StartedCheck, PortError>;
+    /// Ends the check with this id; its `done` then resolves.
+    async fn stop(&self, id: &str);
+    /// The last line its command printed, or that it still waits for its turn.
+    async fn latest(&self, id: &str) -> Option<String>;
+}
+
+/// Saved workflows and the runs of tasks through them.
+#[async_trait]
+pub trait WorkflowStore: Send + Sync {
+    /// Adds the workflow, or replaces the one with its id. `Conflict` when another one has
+    /// its name.
+    async fn save_workflow(&self, workflow: &workflow::Workflow) -> Result<(), PortError>;
+    async fn get_workflow(&self, id: WorkflowId) -> Result<Option<workflow::Workflow>, PortError>;
+    /// By name.
+    async fn list_workflows(&self) -> Result<Vec<workflow::Workflow>, PortError>;
+    /// Whether there was one. Its runs stay: they have their own copy.
+    async fn delete_workflow(&self, id: WorkflowId) -> Result<bool, PortError>;
+    /// Adds the run, or replaces the one with its id.
+    async fn save_run(&self, run: &workflow::WorkflowRun) -> Result<(), PortError>;
+    async fn get_run(&self, id: WorkflowRunId) -> Result<Option<workflow::WorkflowRun>, PortError>;
+    /// Newest first, of `project` and `task` only when given.
+    async fn list_runs(
+        &self,
+        project: Option<ProjectId>,
+        task: Option<TaskId>,
+    ) -> Result<Vec<workflow::WorkflowRun>, PortError>;
 }
 
 /// What agent calls cost, one entry per call.

@@ -20,10 +20,17 @@ impl Package for Fixture {
             return Err(Error::failed("told to fail"));
         }
         eprintln!("fixture {} starting", self.name);
-        *self.config.lock().unwrap() = config;
+        *self.config.lock().unwrap() = config.clone();
         let tab = format!("{}-tab", self.name);
         let mut tabs = serde_json::Map::new();
-        tabs.insert(tab.clone(), json!({ "title": self.name }));
+        let mut spec = json!({ "title": self.name });
+        if config["phone"] == true {
+            spec["surfaces"] = json!(["tui", "gui", "mobile"]);
+        }
+        if let Some(more) = config["more"].as_str() {
+            tabs.insert(more.into(), spec.clone());
+        }
+        tabs.insert(tab.clone(), spec);
         Ok(Declaration {
             tabs,
             commands: vec![Command {

@@ -15,7 +15,7 @@ use super::widget::{
 use crate::components::{self as c, Button, Kbd};
 use crate::icons::Icon;
 use crate::theme;
-use vett_view::Scope;
+use vett_view::{GroupLine, Scope};
 
 /// The colour of a tone.
 pub fn tone_color(t: Tone) -> Color32 {
@@ -30,7 +30,7 @@ pub fn tone_color(t: Tone) -> Color32 {
 }
 
 /// A protocol tone's colour; neutral (a package's `muted`) is the muted text colour.
-fn wire_color(t: vett_protocol::Tone) -> Color32 {
+pub(super) fn wire_color(t: vett_protocol::Tone) -> Color32 {
     Tone::from_protocol(t).map_or(theme::text3(), tone_color)
 }
 
@@ -103,6 +103,35 @@ pub struct Cx<'a> {
     pub now: jiff::Timestamp,
 }
 
+fn scrolled_id() -> egui::Id {
+    egui::Id::unique("page-scrolled")
+}
+
+/// How far a finger pulled a part of the page past its top, and where that top is.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Pulled {
+    pub by: f32,
+    pub top: f32,
+}
+
+/// Notes how far a part of the page is pulled past its top, for [`take_pulled`].
+pub(super) fn note_pulled<R>(ui: &Ui, shown: &egui::scroll_area::ScrollAreaOutput<R>) {
+    let (state, top) = (&shown.state, shown.inner_rect.top());
+    let by = state.clamped_offset().y - state.unclamped_offset().y;
+    ui.data_mut(|d| {
+        let most = d.get_temp_mut_or_default::<Pulled>(scrolled_id());
+        if by > most.by {
+            *most = Pulled { by, top };
+        }
+    });
+}
+
+/// The part of the page drawn since the last call that is pulled down furthest.
+pub fn take_pulled(ctx: &egui::Context) -> Pulled {
+    ctx.data_mut(|d| d.remove_temp(scrolled_id()))
+        .unwrap_or_default()
+}
+
 /// Draws `w`.
 #[allow(clippy::too_many_lines, reason = "one arm per widget")]
 pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
@@ -114,8 +143,18 @@ pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
         } => stack(ui, false, children, sizes.as_deref(), *gap, false, cx),
         GuiWidget::Row {
             children,
+            gap,
+            item: true,
+            ..
+        } if is_toolbar(children) => {
+            let added = added_to_item(cx.frame);
+            toolbar(ui, children, gap.unwrap_or(10.0), &added, cx);
+        }
+        GuiWidget::Row {
+            children,
             sizes,
             gap,
+            ..
         } => stack(ui, true, children, sizes.as_deref(), *gap, false, cx),
         GuiWidget::Block {
             child,
@@ -150,6 +189,11 @@ pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
             empty.as_deref(),
             cx,
         ),
+        GuiWidget::Cards { .. } => {
+            if let Some(look) = super::cards::Look::of(w) {
+                super::cards::cards(ui, &look, cx);
+            }
+        }
         GuiWidget::List { items, cursor } => list(ui, items, *cursor, cx.out),
         GuiWidget::Text {
             text,
@@ -176,13 +220,14 @@ pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
             pairs.iter().map(|p| {
                 (
                     p.key.clone(),
-                    p.value.clone(),
+                    vett_view::tilde(&p.value).into_owned(),
                     p.tone.map(|t| ctone(Some(t))),
                 )
             }),
             cx.now,
         ),
         GuiWidget::Form { id, fields, submit } => form(ui, id, fields, submit, cx),
+        GuiWidget::Hints { .. } if cx.frame.touch => {}
         GuiWidget::Hints { scope } => hints(ui, cx.frame, *scope),
         GuiWidget::Empty { text } => {
             let loading = cx.frame.table.loading;
@@ -192,7 +237,18 @@ pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
         GuiWidget::Button {
             label,
             effect,
+            checked: Some(on),
+            ..
+        } => {
+            if filter_box(ui, label, *on).clicked() {
+                cx.out.push(Command::Button(effect.clone()));
+            }
+        }
+        GuiWidget::Button {
+            label,
+            effect,
             variant,
+            checked: None,
         } => {
             let b = Button::new(label)
                 .icon_opt(c::icon_for_label(label))
@@ -201,9 +257,16 @@ pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
                 cx.out.push(Command::Button(effect.clone()));
             }
         }
-        GuiWidget::Link { text, url } => {
-            ui.hyperlink_to(RichText::new(text).color(theme::link()), url);
+        GuiWidget::Menu {
+            label,
+            items,
+            value,
+            variant,
+        } => {
+            let label = menu_label(label, value.as_deref());
+            menu(ui, menu_button(&label, *variant), items, cx.out);
         }
+        GuiWidget::Link { text, url } => open_link(ui, link_button(text), url),
         GuiWidget::Tabs {
             pages,
             selected,
@@ -212,11 +275,12 @@ pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
         GuiWidget::Scroll {
             child, max_height, ..
         } => {
-            egui::ScrollArea::vertical()
+            let shown = egui::ScrollArea::vertical()
                 .id_salt(ui.next_auto_id())
                 .max_height(max_height.unwrap_or(f32::INFINITY))
                 .auto_shrink([false, true])
                 .show(ui, |ui| widget(ui, &child.0, cx));
+            note_pulled(ui, &shown);
         }
         GuiWidget::Overlay {
             child,
@@ -236,7 +300,7 @@ pub fn widget(ui: &mut Ui, w: &GuiWidget, cx: &mut Cx<'_>) {
         GuiWidget::Spacer { size } => ui.add_space(size.unwrap_or(SPACER)),
         GuiWidget::Component { id, height, .. } => {
             if let (Some(components), Some(tab)) = (&cx.frame.components, &cx.frame.active) {
-                super::component::component(ui, components, &tab.0, id, *height);
+                super::component::component(ui, components, (&tab.0, id), *height, cx.frame.touch);
             }
         }
     }
@@ -247,6 +311,9 @@ const SPACER: f32 = 8.0;
 
 /// The space between widgets inside a pane (a stack's gap is only between its children).
 const DEFAULT_SPACING: Vec2 = Vec2::new(8.0, 6.0);
+
+/// About what the titles of `tabs` take on a phone, with the space under them.
+const TABS_HEIGHT: f32 = 60.0;
 
 /// The least height of a column's `fill` child.
 const FILL_MIN_HEIGHT: f32 = 120.0;
@@ -270,7 +337,12 @@ fn tabs(ui: &mut Ui, pages: &[Page], selected: usize, select: Option<&TabSelect>
         .collect();
     let on = shown.and_then(|s| pages.iter().position(|p| std::ptr::eq(s, p)));
     let id = ui.next_auto_id();
-    if let Some(i) = c::segmented(ui, id, &items, on)
+    let (picked, bar) = if cx.frame.touch {
+        c::segmented_scrolling(ui, id, &items, on)
+    } else {
+        (c::segmented(ui, id, &items, on), None)
+    };
+    if let Some(i) = picked
         && let Some(sel) = select
     {
         cx.out.push(Command::SelectPage {
@@ -278,10 +350,76 @@ fn tabs(ui: &mut Ui, pages: &[Page], selected: usize, select: Option<&TabSelect>
             index: i + 1,
         });
     }
+    let bottom = ui.available_rect_before_wrap().top();
     ui.add_space(c::space::MD);
-    if let Some(p) = shown {
+    let Some(p) = shown else {
+        return;
+    };
+    if !cx.frame.touch {
         widget(ui, &p.child.0, cx);
+        return;
     }
+    let views = select.zip(on).map(|(sel, shown)| Views {
+        top: bottom,
+        bar,
+        state_key: sel.state_key.clone(),
+        shown,
+        count: pages.len(),
+    });
+    let slid = note_views(ui, views);
+    let area = ui.available_rect_before_wrap();
+    let moved = area.translate(Vec2::new(slid, 0.0));
+    // Each keeps the place it is scrolled to.
+    let place = egui::UiBuilder::new().max_rect(moved).id_salt(("view", on));
+    let mut inside = ui.new_child(place);
+    widget(&mut inside, &p.child.0, cx);
+    let took = inside.min_rect().translate(Vec2::new(-slid, 0.0));
+    ui.advance_cursor_after_rect(took);
+}
+
+/// The views inside a page (a `tabs` widget), for a finger to swipe between.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Views {
+    /// Below their titles.
+    pub top: f32,
+    /// Their titles, when there are more than fit: a finger there scrolls them.
+    pub bar: Option<egui::Rect>,
+    pub state_key: String,
+    pub shown: usize,
+    pub count: usize,
+}
+
+/// The outermost views of the page being drawn, and how far they are slid.
+#[derive(Debug, Clone, Default)]
+struct Slid {
+    by: f32,
+    views: Option<Views>,
+}
+
+fn slid_id() -> egui::Id {
+    egui::Id::unique("page-views")
+}
+
+/// Notes `views` when they are the outermost, which are those that slide: how far.
+fn note_views(ui: &Ui, views: Option<Views>) -> f32 {
+    ui.data_mut(|d| {
+        let slid = d.get_temp_mut_or_default::<Slid>(slid_id());
+        if views.is_none() || slid.views.is_some() {
+            return 0.0;
+        }
+        slid.views = views;
+        slid.by
+    })
+}
+
+/// The page drawn next has its views `by` to the right of their place.
+pub fn slide_views(ctx: &egui::Context, by: f32) {
+    ctx.data_mut(|d| d.insert_temp(slid_id(), Slid { by, views: None }));
+}
+
+/// The views of the page drawn last.
+pub fn take_views(ctx: &egui::Context) -> Option<Views> {
+    ctx.data_mut(|d| d.get_temp_mut_or_default::<Slid>(slid_id()).views.take())
 }
 
 /// The widest a dialog with a form gets, in points.
@@ -308,7 +446,13 @@ fn overlay(
 ) {
     let area = ui.available_rect_before_wrap();
     widget(ui, child, cx);
-    let mut r = centred(area, pct_w, pct_h);
+    let touch = cx.frame.touch;
+    let mut r = if touch {
+        // There is no room beside it on a phone.
+        ui.ctx().content_rect().shrink(10.0)
+    } else {
+        centred(area, pct_w, pct_h)
+    };
     if !top.forms().is_empty() {
         r = egui::Rect::from_center_size(
             r.center(),
@@ -341,7 +485,10 @@ fn overlay(
                 }
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     close = ui
-                        .add(c::IconButton::new(Icon::Close, "Close (esc)"))
+                        .add(c::IconButton::new(
+                            Icon::Close,
+                            if touch { "Close" } else { "Close (esc)" },
+                        ))
                         .clicked();
                 });
             });
@@ -368,11 +515,12 @@ fn block(
     cx: &mut Cx<'_>,
 ) {
     let t = tone.map(|t| ctone(Some(t)));
-    c::panel(ui, title, t, border, |ui| widget(ui, child, cx));
+    let title = title.map(vett_view::tilde);
+    c::panel(ui, title.as_deref(), t, border, |ui| widget(ui, child, cx));
 }
 
 fn rich(text: &str, tone: Option<Tone>, bold: Option<bool>, dim: Option<bool>) -> RichText {
-    let mut t = RichText::new(text).color(opt_color(tone));
+    let mut t = RichText::new(vett_view::tilde(text)).color(opt_color(tone));
     if bold.unwrap_or(false) {
         t = t.strong();
     }
@@ -447,8 +595,38 @@ fn list(
     }
 }
 
-fn badge(ui: &mut Ui, text: &str, tone: Option<Tone>) -> egui::Response {
+pub(super) fn badge(ui: &mut Ui, text: &str, tone: Option<Tone>) -> egui::Response {
     ui.add(c::Badge::new(text, ctone(tone)))
+}
+
+/// Badges side by side, as many as fit; the last says how many do not.
+pub(super) fn tags(ui: &mut Ui, tags: &[(String, Option<Tone>)]) -> egui::Response {
+    const GAP: f32 = 4.0;
+    let widths: Vec<f32> = tags.iter().map(|(t, _)| c::Badge::width(ui, t)).collect();
+    let room = ui.available_width();
+    let more = |n: usize| format!("+{n}");
+    let fit = (1..=tags.len())
+        .rev()
+        .find(|&n| {
+            #[allow(clippy::cast_precision_loss, reason = "tag counts are small")]
+            let shown = widths[..n].iter().sum::<f32>() + GAP * (n - 1) as f32;
+            let rest = match tags.len() - n {
+                0 => 0.0,
+                hidden => GAP + c::Badge::width(ui, &more(hidden)),
+            };
+            shown + rest <= room
+        })
+        .unwrap_or(1);
+    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = GAP;
+        for (text, tone) in &tags[..fit] {
+            badge(ui, text, *tone);
+        }
+        if fit < tags.len() {
+            badge(ui, &more(tags.len() - fit), None);
+        }
+    })
+    .response
 }
 
 /// Points for each child along an axis of `total` points.
@@ -496,7 +674,7 @@ fn stack(
     let gap = gap.unwrap_or(10.0);
     let avail = ui.available_size();
     if horizontal && sizes.is_none() && is_toolbar(children) {
-        toolbar(ui, children, gap, cx);
+        toolbar(ui, children, gap, &[], cx);
         return;
     }
     if sizes.is_none() {
@@ -557,17 +735,56 @@ fn stack(
     });
 }
 
+/// Whether `w` scrolls by itself in the `height` it gets.
+fn scrolls(w: &GuiWidget, height: f32) -> bool {
+    match w {
+        // Its list scrolls under the rest, where there is room for both. A scroll around it
+        // too would come and go with a fraction of a point.
+        GuiWidget::Col {
+            children,
+            sizes: Some(sizes),
+            gap,
+        } => {
+            #[allow(clippy::cast_precision_loss, reason = "child counts are small")]
+            let mut needs = gap.unwrap_or(0.0) * children.len() as f32;
+            let mut list = false;
+            for (c, size) in children.iter().zip(sizes) {
+                if let Size::Len(l) = size {
+                    needs += l;
+                } else {
+                    needs += FILL_MIN_HEIGHT;
+                    list |= scrolls(&c.0, FILL_MIN_HEIGHT);
+                }
+            }
+            list && needs <= height
+        }
+        GuiWidget::Cards { .. } => true,
+        GuiWidget::Scroll { max_height, .. } => max_height.is_none(),
+        GuiWidget::Tabs {
+            pages, selected, ..
+        } => selected_page(pages, *selected)
+            .is_some_and(|p| scrolls(&p.child.0, height - TABS_HEIGHT)),
+        _ => false,
+    }
+}
+
 /// A child in exactly `size`, scrolling when it is taller.
 fn pane(ui: &mut Ui, size: Vec2, w: &GuiWidget, cx: &mut Cx<'_>) {
     ui.allocate_ui_with_layout(size, Layout::top_down(Align::Min), |ui| {
         ui.spacing_mut().item_spacing = DEFAULT_SPACING;
         ui.set_min_size(size);
         ui.set_max_size(size);
-        egui::ScrollArea::vertical()
+        // One inside another would take the finger from it, or not, by a point of height.
+        if scrolls(w, size.y) {
+            widget(ui, w, cx);
+            return;
+        }
+        let shown = egui::ScrollArea::vertical()
             .id_salt(ui.next_auto_id())
             .min_scrolled_height(0.0)
             .auto_shrink([false, false])
             .show(ui, |ui| widget(ui, w, cx));
+        note_pulled(ui, &shown);
     });
 }
 
@@ -663,6 +880,12 @@ fn check_box(ui: &mut Ui, on: &mut bool, label: &str) -> egui::Response {
     ui.add(c::Checkbox::new(on, label))
 }
 
+/// A filter's check box. It shows what the page says: a click only asks for the change.
+fn filter_box(ui: &mut Ui, label: &str, on: bool) -> egui::Response {
+    let mut shown = on;
+    check_box(ui, &mut shown, label).on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
 fn markdown(ui: &mut Ui, text: &str) {
     type Cache = std::sync::Arc<std::sync::Mutex<egui_commonmark::CommonMarkCache>>;
     let id = egui::Id::unique("scripted-markdown-cache");
@@ -707,9 +930,19 @@ fn scope_name(frame: &Frame, s: Scope) -> &str {
 }
 
 /// One item of a row that collapses: a toolbar's button or link, or a key hint.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum Action<'a> {
     Button(&'a str, &'a Json, Option<super::widget::ButtonVariant>),
+    /// A filter: its label, effect and whether it is on.
+    Filter(&'a str, &'a Json, bool),
+    /// A menu: its label, with what it is set to, and its items.
+    Menu(
+        String,
+        &'a [super::widget::MenuItem],
+        Option<super::widget::ButtonVariant>,
+    ),
+    /// What another package adds for the highlighted item, by its label.
+    Added(&'a vett_view::KeyHelp, &'a str),
     Link(&'a str, &'a str),
     Hint(&'a vett_view::KeyHelp),
     /// The name of the hints after it.
@@ -724,26 +957,60 @@ pub const MORE: &str = "⋯";
 const HELP_WIDTH: f32 = 280.0;
 const HELP_ROWS: usize = 2;
 
-/// Whether every child of a `row` is a button or a link (a toolbar).
+/// Whether every child of a `row` is a button, a menu or a link (a toolbar).
 fn is_toolbar(children: &[Node]) -> bool {
-    !children.is_empty()
-        && children
-            .iter()
-            .all(|c| matches!(&*c.0, GuiWidget::Button { .. } | GuiWidget::Link { .. }))
+    let tool = |c: &Node| {
+        matches!(
+            &*c.0,
+            GuiWidget::Button { .. } | GuiWidget::Menu { .. } | GuiWidget::Link { .. }
+        )
+    };
+    !children.is_empty() && children.iter().all(tool)
 }
 
-fn toolbar(ui: &mut Ui, children: &[Node], gap: f32, cx: &mut Cx<'_>) {
-    let items: Vec<Action<'_>> = children
+/// `added` come first, as the only primary buttons.
+fn toolbar(
+    ui: &mut Ui,
+    children: &[Node],
+    gap: f32,
+    added: &[(&vett_view::KeyHelp, String)],
+    cx: &mut Cx<'_>,
+) {
+    use super::widget::ButtonVariant as B;
+    let variant = |v: &Option<B>| match v {
+        Some(B::Primary) if !added.is_empty() => Some(B::Secondary),
+        v => *v,
+    };
+    let own = children.iter().filter_map(|c| match &*c.0 {
+        GuiWidget::Button {
+            label,
+            effect,
+            checked: Some(on),
+            ..
+        } => Some(Action::Filter(label, effect, *on)),
+        GuiWidget::Button {
+            label,
+            effect,
+            variant: v,
+            checked: None,
+        } => Some(Action::Button(label, effect, variant(v))),
+        GuiWidget::Menu {
+            label,
+            items,
+            value,
+            variant: v,
+        } => Some(Action::Menu(
+            menu_label(label, value.as_deref()),
+            items,
+            variant(v),
+        )),
+        GuiWidget::Link { text, url } => Some(Action::Link(text, url)),
+        _ => None,
+    });
+    let items: Vec<Action<'_>> = added
         .iter()
-        .filter_map(|c| match &*c.0 {
-            GuiWidget::Button {
-                label,
-                effect,
-                variant,
-            } => Some(Action::Button(label, effect, *variant)),
-            GuiWidget::Link { text, url } => Some(Action::Link(text, url)),
-            _ => None,
-        })
+        .map(|(k, label)| Action::Added(k, label))
+        .chain(own)
         .collect();
     collapsing(ui, &items, gap, cx.out, None);
 }
@@ -756,10 +1023,13 @@ fn galley_width(ui: &Ui, t: RichText, style: egui::TextStyle) -> f32 {
 }
 
 /// The width `a` takes in a row.
-fn measure(ui: &Ui, a: Action<'_>) -> f32 {
+fn measure(ui: &Ui, a: &Action<'_>) -> f32 {
     match a {
-        Action::Button(l, _, v) => action_button(l, v).width(ui),
-        Action::Link(t, _) => galley_width(ui, RichText::new(t), egui::TextStyle::Body),
+        Action::Button(l, _, v) => action_button(l, *v).width(ui),
+        Action::Menu(l, _, v) => menu_button(l, *v).small().width(ui),
+        Action::Added(_, l) => added_button(l).width(ui),
+        Action::Filter(l, ..) => c::Checkbox::width(ui, l),
+        Action::Link(t, _) => link_button(t).small().width(ui),
         Action::Hint(k) => {
             (galley_width(
                 ui,
@@ -790,7 +1060,7 @@ fn collapsing(
     keys_of: Option<&Frame>,
 ) {
     let avail = ui.available_width();
-    let widths: Vec<f32> = items.iter().map(|a| measure(ui, *a) + gap).collect();
+    let widths: Vec<f32> = items.iter().map(|a| measure(ui, a) + gap).collect();
     let more_w = galley_width(ui, RichText::new(MORE), egui::TextStyle::Button)
         + 2.0 * ui.spacing().button_padding.x;
     let total: f32 = widths.iter().sum();
@@ -814,7 +1084,7 @@ fn collapsing(
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = gap;
         for a in &items[..drawn] {
-            draw_action(ui, *a, out, false);
+            draw_action(ui, a, out, false);
         }
         if shown < items.len() {
             ui.menu_button(MORE, |ui| {
@@ -822,7 +1092,7 @@ fn collapsing(
                     key_list(ui, f);
                 } else {
                     for a in &items[shown..] {
-                        draw_action(ui, *a, out, true);
+                        draw_action(ui, a, out, true);
                     }
                 }
             });
@@ -869,36 +1139,65 @@ pub fn page_switcher(ui: &mut Ui, frame: &Frame, out: &mut Vec<Command>) {
     }
 }
 
-/// What other packages add to the page, as buttons: the page's own are in its toolbar.
+/// What other packages add to the page that has no place in it, as buttons. What is about
+/// the highlighted item is in that item's toolbar, when the page draws one.
 pub fn added_actions(ui: &mut Ui, frame: &Frame, out: &mut Vec<Command>) {
-    let mut seen = Vec::new();
-    let mut keys = Vec::new();
-    for k in frame.keys.iter().filter(|k| k.from.is_some()) {
-        if !seen.contains(&(&k.from, k.short_name())) {
-            seen.push((&k.from, k.short_name()));
-            keys.push(k);
-        }
-    }
+    let placed = match &frame.body {
+        super::shell::Body::Tree(t) => t.has_item_toolbar(),
+        _ => false,
+    };
+    // One about the row has nothing to do without one.
+    // On a phone the highlighted row is the one last looked at: its detail has them.
+    let marked = !frame.touch || !frame.table.selected.is_empty();
+    let item = !placed && marked && frame.table.cursor.is_some();
+    let keys = added(frame, |s| s != Scope::Item || item);
     if keys.is_empty() {
         return;
     }
     ui.add_space(c::space::SM);
     ui.horizontal_wrapped(|ui| {
-        for k in keys {
-            // One about the row has nothing to do without one.
-            let usable = k.scope != Scope::Item || frame.table.cursor.is_some();
-            let mut label = k.short_name().to_owned();
-            if let Some(first) = label.get_mut(..1) {
-                first.make_ascii_uppercase();
-            }
-            let by = k.added_by().unwrap_or_default();
-            let help = format!("{} ({by}, key {})", k.help, k.key);
-            let button = ui.add_enabled(usable, action_button(&label, None));
-            if button.on_hover_text(help).clicked() {
-                out.push(Command::Key(k.key.clone()));
-            }
+        for (k, label) in &keys {
+            draw_action(ui, &Action::Added(k, label), out, false);
         }
     });
+}
+
+/// What other packages add for the highlighted item.
+fn added_to_item(frame: &Frame) -> Vec<(&vett_view::KeyHelp, String)> {
+    if frame.table.cursor.is_none() {
+        return Vec::new();
+    }
+    added(frame, |s| s == Scope::Item)
+}
+
+/// The keys other packages add in the scopes `of`, each action once, with its label.
+fn added(frame: &Frame, of: impl Fn(Scope) -> bool) -> Vec<(&vett_view::KeyHelp, String)> {
+    let mut out: Vec<(&vett_view::KeyHelp, String)> = Vec::new();
+    for k in frame
+        .keys
+        .iter()
+        .filter(|k| k.from.is_some() && of(k.scope))
+    {
+        let same = |o: &vett_view::KeyHelp| o.from == k.from && o.short_name() == k.short_name();
+        if out.iter().any(|(o, _)| same(o)) {
+            continue;
+        }
+        let mut label = k.short_name().to_owned();
+        if let Some(first) = label.get_mut(..1) {
+            first.make_ascii_uppercase();
+        }
+        out.push((k, label));
+    }
+    out
+}
+
+fn added_help(k: &vett_view::KeyHelp) -> String {
+    let by = k.added_by().unwrap_or_default();
+    format!("{} ({by}, key {})", k.help, k.key)
+}
+
+fn added_button(label: &str) -> Button<'_> {
+    action_button(label, Some(super::widget::ButtonVariant::Primary))
 }
 
 /// A toolbar button: small, with the icon and variant its label suggests.
@@ -921,24 +1220,128 @@ fn button_variant(label: &str, v: Option<super::widget::ButtonVariant>) -> c::Va
     }
 }
 
-fn draw_action(ui: &mut Ui, a: Action<'_>, out: &mut Vec<Command>, in_menu: bool) {
+/// A link as a button: its icon says that it leaves the app.
+fn link_button(text: &str) -> Button<'_> {
+    Button::new(text).icon(Icon::External)
+}
+
+fn open_link(ui: &mut Ui, button: Button<'_>, url: &str) {
+    if ui.add(button).on_hover_text(url).clicked() {
+        ui.ctx().open_url(egui::OpenUrl::new_tab(url));
+        // In a menu this closes it.
+        ui.close();
+    }
+}
+
+/// A menu's label, with what it is set to: `Status: Done`.
+fn menu_label(label: &str, value: Option<&str>) -> String {
+    match value {
+        Some(v) => format!("{label}: {v}"),
+        None => label.to_owned(),
+    }
+}
+
+fn menu_button(label: &str, v: Option<super::widget::ButtonVariant>) -> Button<'_> {
+    let v = v.unwrap_or(super::widget::ButtonVariant::Secondary);
+    Button::new(label)
+        .variant(button_variant(label, Some(v)))
+        .opens()
+}
+
+/// `button`, with `items` under it once it is clicked.
+fn menu(
+    ui: &mut Ui,
+    button: Button<'_>,
+    items: &[super::widget::MenuItem],
+    out: &mut Vec<Command>,
+) {
+    let resp = ui.add(button);
+    egui::Popup::menu(&resp).show(|ui| menu_items(ui, items, out));
+}
+
+/// The items of an open menu. Picking one runs its effect and closes the menu.
+fn menu_items<'a>(ui: &mut Ui, items: &'a [super::widget::MenuItem], out: &mut Vec<Command>) {
+    if items.is_empty() {
+        ui.label(RichText::new("nothing to choose").color(theme::text3()));
+        return;
+    }
+    // Where some can be checked, the labels of all line up.
+    let choice = items.iter().any(|i| i.checked.is_some());
+    let entry = |item: &'a super::widget::MenuItem| c::MenuEntry {
+        label: &item.label,
+        color: item.tone.map_or_else(theme::text, |t| ctone(Some(t)).fg()),
+        checked: choice.then_some(item.checked == Some(true)),
+    };
+    // As wide as its widest entry: an entry takes all the room there is.
+    let width = items
+        .iter()
+        .map(|i| entry(i).width(ui))
+        .fold(120.0, f32::max);
+    ui.set_width(width);
+    ui.spacing_mut().item_spacing.y = 2.0;
+    egui::ScrollArea::vertical()
+        .max_height(ui.ctx().content_rect().height() * 0.6)
+        .show(ui, |ui| {
+            for item in items {
+                if ui.add(entry(item)).clicked() {
+                    out.push(Command::Button(item.effect.clone()));
+                    ui.close();
+                }
+            }
+        });
+}
+
+fn draw_action(ui: &mut Ui, a: &Action<'_>, out: &mut Vec<Command>, in_menu: bool) {
     match a {
         Action::Button(label, effect, v) => {
-            let b = action_button(label, v);
+            let b = action_button(label, *v);
             let b = if in_menu {
                 b.variant(c::Variant::Ghost).full_width()
             } else {
                 b
             };
             if ui.add(b).clicked() {
-                out.push(Command::Button(effect.clone()));
+                out.push(Command::Button((*effect).clone()));
+                if in_menu {
+                    ui.close();
+                }
+            }
+        }
+        Action::Menu(label, items, v) => {
+            if in_menu {
+                ui.menu_button(label, |ui| menu_items(ui, items, out));
+            } else {
+                menu(ui, menu_button(label, *v).small(), items, out);
+            }
+        }
+        Action::Added(k, label) => {
+            let b = if in_menu {
+                added_button(label).full_width()
+            } else {
+                added_button(label)
+            };
+            if ui.add(b).on_hover_text(added_help(k)).clicked() {
+                out.push(Command::Key(k.key.clone()));
+                if in_menu {
+                    ui.close();
+                }
+            }
+        }
+        Action::Filter(label, effect, on) => {
+            if filter_box(ui, label, *on).clicked() {
+                out.push(Command::Button((*effect).clone()));
                 if in_menu {
                     ui.close();
                 }
             }
         }
         Action::Link(text, url) => {
-            ui.hyperlink_to(RichText::new(text).color(theme::link()), url);
+            let b = link_button(text).small();
+            if in_menu {
+                open_link(ui, b.variant(c::Variant::Ghost).full_width(), url);
+            } else {
+                open_link(ui, b, url);
+            }
         }
         Action::Name(t) => {
             ui.add_space(4.0);
@@ -1076,7 +1479,33 @@ impl TableLook {
     }
 }
 
-#[allow(clippy::too_many_lines, reason = "one table builder")]
+/// Says why there are no rows, and whether the last refresh failed. `true`: no rows.
+pub(super) fn nothing_yet(ui: &mut Ui, empty: Option<&str>, cx: &Cx<'_>) -> bool {
+    let data = &cx.frame.table;
+    if let Some(e) = &data.error {
+        c::alert(ui, c::Tone::Danger, &format!("refresh failed: {e}"));
+        ui.add_space(c::space::SM);
+    }
+    if !data.rows.is_empty() {
+        return false;
+    }
+    // After a failed refresh the rows are unknown, not none.
+    if data.error.is_none() {
+        let text = if data.loading {
+            "loading…"
+        } else {
+            empty.unwrap_or("nothing to show")
+        };
+        c::empty_state(ui, Icon::Folder, text, None, data.loading);
+    }
+    true
+}
+
+/// The height the selection bar takes from the table over it.
+const SELECTION_BAR: f32 = 36.0;
+
+/// The table, and under it how many rows are selected. The bar takes its room from the
+/// table's end, so the rows stay where they are when the first one is selected.
 fn table(
     ui: &mut Ui,
     keys: Option<&[String]>,
@@ -1084,24 +1513,84 @@ fn table(
     empty: Option<&str>,
     cx: &mut Cx<'_>,
 ) {
-    let data = &cx.frame.table;
-    if let Some(e) = &data.error {
-        c::alert(ui, c::Tone::Danger, &format!("refresh failed: {e}"));
-        ui.add_space(c::space::SM);
+    // A phone has its own bar, below the page.
+    let bar = !cx.frame.table.selected.is_empty() && !cx.frame.touch;
+    let mut at = ui.available_rect_before_wrap();
+    if bar {
+        at.max.y = (at.bottom() - SELECTION_BAR).max(at.top());
     }
-    if data.rows.is_empty() {
-        // After a failed refresh the rows are unknown, not none.
-        if data.error.is_some() {
-            return;
-        }
-        let text = if data.loading {
-            "loading…"
+    // The same `Ui` with and without the bar: it keeps the scroll offset and dragged widths.
+    let mut rows = ui.new_child(egui::UiBuilder::new().id_salt("table-rows").max_rect(at));
+    table_rows(&mut rows, keys, look, empty, cx);
+    ui.advance_cursor_after_rect(rows.min_rect());
+    if bar {
+        // Also when the query hides every row, then at the same place.
+        let top = if at.bottom().is_finite() {
+            at.bottom()
         } else {
-            empty.unwrap_or("nothing to show")
+            rows.min_rect().bottom()
         };
-        c::empty_state(ui, Icon::Folder, text, None, data.loading);
+        let size = Vec2::new(at.width(), SELECTION_BAR);
+        let at = egui::Rect::from_min_size(egui::pos2(at.left(), top), size);
+        let mut ui_bar = ui.new_child(
+            egui::UiBuilder::new()
+                .id_salt("selection-bar")
+                .max_rect(at)
+                .layout(Layout::left_to_right(Align::Center)),
+        );
+        selection_bar(&mut ui_bar, cx);
+        ui.advance_cursor_after_rect(at);
+    }
+}
+
+/// How many rows are selected, and the way out of it.
+fn selection_bar(ui: &mut Ui, cx: &mut Cx<'_>) {
+    let data = &cx.frame.table;
+    let n = data.selected.len();
+    let shown = data.rows.iter().filter(|r| data.selected.contains(&r.id));
+    let hidden = n.saturating_sub(shown.count());
+    ui.label(RichText::new(format!("{n} selected")).color(theme::accent()));
+    if hidden > 0 {
+        let text = RichText::new(format!("{hidden} not shown")).color(theme::text3());
+        ui.label(text)
+            .on_hover_text("The query or the focus hides them; actions apply to them too.");
+    }
+    if ui.add(Button::ghost("Clear").small()).clicked() {
+        cx.out.push(Command::ClearSelection);
+    }
+}
+
+/// What the check box over the rows shows.
+fn all_checked(data: &super::shell::TableData) -> c::Check {
+    let on = |r: &vett_protocol::Row| data.selected.contains(&r.id);
+    if data.rows.iter().all(on) {
+        c::Check::On
+    } else if data.rows.iter().any(on) {
+        c::Check::Partly
+    } else {
+        c::Check::Off
+    }
+}
+
+/// Tints the cell `ui` is as part of a selected row. Cells touch and each clips to itself,
+/// margin included, so filling the clip leaves neither a gap nor an overlap.
+fn tint_selected(ui: &Ui) {
+    let fill = theme::accent().gamma_multiply(0.12);
+    ui.painter().rect_filled(ui.clip_rect(), 0.0, fill);
+}
+
+#[allow(clippy::too_many_lines, reason = "one table builder")]
+fn table_rows(
+    ui: &mut Ui,
+    keys: Option<&[String]>,
+    look: TableLook,
+    empty: Option<&str>,
+    cx: &mut Cx<'_>,
+) {
+    if nothing_yet(ui, empty, cx) {
         return;
     }
+    let data = &cx.frame.table;
     if let Some(rows) = wheel(ui, cx.frame.active.as_ref()) {
         cx.out.push(Command::Wheel(rows));
     }
@@ -1109,8 +1598,10 @@ fn table(
     let show_tags = look.tags && data.rows.iter().any(|r| r.tag.is_some());
     let mods = ui.input(|i| i.modifiers);
     let mut clicked = None;
+    let mut highlighted = None;
     let mut picked = None;
     let mut open = None;
+    let mut check_all = None;
     let keys_of = &cx.frame.keys;
     let has_menu = keys_of.iter().any(|k| k.scope == Scope::Item);
     // Rows touch, so column lines are unbroken; `rule` draws them, not the resize handles.
@@ -1129,7 +1620,12 @@ fn table(
             c.width.map(|w| f32::from(w) * CHAR_WIDTH + 10.0)
         })
         .collect();
-    let widths = column_widths(&wanted, room - tag_w - gaps);
+    let widths = column_widths(&wanted, room - tag_w - gaps - c::CHECK_SIDE - sp);
+    let lines = match &data.groups {
+        Some(g) => g.lines(data.rows.len()),
+        None => (0..data.rows.len()).map(GroupLine::Row).collect(),
+    };
+    let full = ui.available_rect_before_wrap().x_range();
     let mut builder = TableBuilder::new(ui)
         .id_salt(("scripted-table", &cx.frame.active, &cols, room.to_bits()))
         .striped(false)
@@ -1138,7 +1634,8 @@ fn table(
         .cell_layout(look.layout())
         .auto_shrink([false, false])
         // The cursor leads; a view that glides after it feels late.
-        .animate_scrolling(false);
+        .animate_scrolling(false)
+        .column(TableColumn::exact(c::CHECK_SIDE).clip(true));
     if show_tags {
         builder = builder.column(TableColumn::initial(TAG_WIDTH).at_least(60.0).clip(true));
     }
@@ -1152,10 +1649,26 @@ fn table(
         builder = builder.column(col.at_least(32.0).clip(true));
     }
     if let Some(c) = data.cursor {
-        builder = builder.scroll_to_row(c, None);
+        // The first row brings the heading over it along.
+        let at = lines.iter().position(|l| *l == GroupLine::Row(c));
+        builder = builder.scroll_to_row(at.filter(|_| c > 0).unwrap_or(0), None);
     }
     builder
         .header(30.0, |mut h| {
+            h.col(|ui| {
+                let state = all_checked(data);
+                let id = egui::Id::unique(("check-rows", &cx.frame.active));
+                let what = match state {
+                    c::Check::On => "Clear the selection",
+                    _ => "Select all rows shown",
+                };
+                if c::check_cell(ui, id, state).on_hover_text(what).clicked() {
+                    check_all = Some(match state {
+                        c::Check::On => Command::ClearSelection,
+                        _ => Command::SelectAll,
+                    });
+                }
+            });
             if show_tags {
                 h.col(|ui| {
                     ui.label(
@@ -1179,40 +1692,80 @@ fn table(
             }
         })
         .body(|body| {
-            body.rows(ROW_HEIGHT, data.rows.len(), |mut row| {
-                let i = row.index();
+            body.rows(ROW_HEIGHT, lines.len(), |mut row| {
+                let i = match lines[row.index()] {
+                    GroupLine::Row(i) => i,
+                    GroupLine::Heading(g) => {
+                        row.set_hovered(false);
+                        row.col(|ui| {
+                            if let Some(g) = data.groups.as_ref().and_then(|a| a.list.get(g)) {
+                                group_heading(ui, g, full);
+                            }
+                        });
+                        for _ in 0..cols.len() + usize::from(show_tags) {
+                            row.col(|_| {});
+                        }
+                        return;
+                    }
+                };
                 let r = &data.rows[i];
-                let on = data.cursor == Some(i) || data.selected.contains(&r.id);
-                row.set_selected(on);
+                let selected = data.selected.contains(&r.id);
+                row.set_selected(data.cursor == Some(i));
+                let mut check = None;
+                row.col(|ui| {
+                    if selected {
+                        tint_selected(ui);
+                    }
+                    let id = egui::Id::unique(("check-row", &cx.frame.active, &r.id));
+                    check = Some(c::check_cell(ui, id, selected.into()));
+                });
                 if show_tags {
                     row.col(|ui| {
+                        if selected {
+                            tint_selected(ui);
+                        }
                         if let Some(tag) = &r.tag {
                             badge(ui, &tag.label, Tone::from_protocol(tag.tone));
                         }
                     });
                 }
                 for (c, (key, _)) in cols.iter().enumerate() {
+                    let middle = data.columns.iter().any(|c| &c.key == key && c.cut_middle);
                     row.col(|ui| {
+                        if selected {
+                            tint_selected(ui);
+                        }
                         look.rule(ui, c + usize::from(show_tags));
                         if look.tint
                             && let Some(t) = &r.tag
                         {
                             ui.visuals_mut().override_text_color = Some(wire_color(t.tone));
                         }
-                        let url = table_cell(ui, r, key, data.selected.contains(&r.id), cx.now);
+                        let url = table_cell(ui, r, key, selected, middle, cx.now);
                         if url.is_some() {
                             open = url;
                         }
                     });
                 }
-                let resp = row.response();
-                if resp.clicked() {
+                let mut resp = row.response();
+                if let Some(check) = check {
+                    if check.clicked() {
+                        // As a click with ctrl; with shift it is a range.
+                        let mods = mods | egui::Modifiers::CTRL;
+                        clicked = Some((i, mods));
+                    } else {
+                        // Its right click is one on the row.
+                        resp = resp.union(check);
+                    }
+                }
+                // The second click of a double click would undo the first.
+                if resp.clicked() && !resp.double_clicked() && !resp.triple_clicked() {
                     clicked = Some((i, mods));
                 }
                 if has_menu {
                     // The menu acts on this row, or on the selection it is part of.
-                    if resp.secondary_clicked() && !data.selected.contains(&r.id) {
-                        clicked = Some((i, egui::Modifiers::NONE));
+                    if resp.secondary_clicked() && !selected {
+                        highlighted = Some(i);
                     }
                     resp.context_menu(|ui| {
                         if let Some(k) = item_menu(ui, keys_of) {
@@ -1222,6 +1775,10 @@ fn table(
                 }
             });
         });
+    cx.out.extend(check_all);
+    if let Some(row) = highlighted {
+        cx.out.push(Command::Highlight(row));
+    }
     if let Some((row, mods)) = clicked {
         cx.out.push(Command::Click {
             row,
@@ -1280,30 +1837,68 @@ const WHEEL_PAGE: f32 = 10.0;
 const CHAR_WIDTH: f32 = 7.5;
 const TAG_WIDTH: f32 = 110.0;
 
+/// The heading of a group, across the whole table (`full`) and not only its first column.
+pub(super) fn group_heading(ui: &Ui, g: &vett_view::Group, full: egui::Rangef) {
+    let at = ui.max_rect();
+    let clip = egui::Rect::from_x_y_ranges(full, ui.clip_rect().y_range());
+    // `with_clip_rect` could only make the cell's own smaller.
+    let mut p = ui.painter().clone();
+    p.set_clip_rect(clip);
+    let y = at.bottom() - 10.0;
+    let title = p.text(
+        egui::pos2(at.left(), y),
+        egui::Align2::LEFT_BOTTOM,
+        g.title(),
+        theme::ui_font(13.0),
+        theme::text(),
+    );
+    p.text(
+        egui::pos2(title.right() + 6.0, y),
+        egui::Align2::LEFT_BOTTOM,
+        g.count.to_string(),
+        theme::ui_font(12.0),
+        theme::text3(),
+    );
+    p.hline(full, at.bottom(), egui::Stroke::new(1.0, theme::bg3()));
+}
+
 /// Widths for columns in `room` points: a declared width is kept while the columns without
-/// one get at least [`FLEX_MIN`] each; those share what is left.
+/// one get at least [`FLEX_MIN`] each; those share what is left. A column of [`SHORT`] or less
+/// always keeps it: a number cut short is another number.
 fn column_widths(wanted: &[Option<f32>], room: f32) -> Vec<f32> {
     const FLEX_MIN: f32 = 140.0;
+    const SHORT: f32 = 6.0 * CHAR_WIDTH + 10.0;
     #[allow(clippy::cast_precision_loss, reason = "column counts are small")]
     let flex = wanted.iter().filter(|w| w.is_none()).count() as f32;
+    let short: f32 = wanted.iter().flatten().filter(|w| **w <= SHORT).sum();
     let fixed: f32 = wanted.iter().flatten().sum();
     let scale = if fixed <= 0.0 {
         1.0
     } else if flex > 0.0 {
-        ((room - flex * FLEX_MIN) / fixed).clamp(0.4, 1.0)
+        let long = fixed - short;
+        if long > 0.0 {
+            ((room - flex * FLEX_MIN - short) / long).clamp(0.4, 1.0)
+        } else {
+            1.0
+        }
     } else {
         (room / fixed).max(0.4)
     };
-    let share = ((room - fixed * scale) / flex.max(1.0)).max(60.0);
-    wanted
-        .iter()
-        .map(|w| w.map_or(share, |w| w * scale))
-        .collect()
+    let scaled = |w: f32| {
+        if w <= SHORT {
+            w * scale.max(1.0)
+        } else {
+            w * scale
+        }
+    };
+    let taken: f32 = wanted.iter().flatten().map(|w| scaled(*w)).sum();
+    let share = ((room - taken) / flex.max(1.0)).max(60.0);
+    wanted.iter().map(|w| w.map_or(share, scaled)).collect()
 }
 
 /// `(key, title)` of each shown column.
 fn table_columns(data: &super::shell::TableData, keys: Option<&[String]>) -> Vec<(String, String)> {
-    match keys {
+    let mut all: Vec<(String, String)> = match keys {
         Some(k) => k
             .iter()
             .map(|key| {
@@ -1320,7 +1915,12 @@ fn table_columns(data: &super::shell::TableData, keys: Option<&[String]>) -> Vec
             .iter()
             .map(|c| (c.key.clone(), c.title.clone()))
             .collect(),
+    };
+    // The headings say it.
+    if let Some(g) = &data.groups {
+        all.retain(|(key, _)| *key != g.key);
     }
+    all
 }
 
 /// Draws one cell: the link it opened, if any. Clicks elsewhere are the row's.
@@ -1329,15 +1929,32 @@ fn table_cell(
     row: &vett_protocol::Row,
     key: &str,
     selected: bool,
+    cut_middle: bool,
     now: jiff::Timestamp,
 ) -> Option<String> {
-    let c = row
+    let mut c = row
         .cells
         .get(key)
         .map(|v| format::cell(v, now))
         .unwrap_or_default();
+    if cut_middle {
+        let font = egui::TextStyle::Body.resolve(ui.style());
+        let room = ui.available_width();
+        let width = |t: &str| {
+            let g = ui
+                .painter()
+                .layout_no_wrap(t.to_owned(), font.clone(), theme::text());
+            g.size().x
+        };
+        let cut = vett_view::cut_middle(&c.text, |t| width(t) <= room);
+        if cut != c.text {
+            c.hover = Some(std::mem::replace(&mut c.text, cut));
+        }
+    }
     let mut open = None;
-    let resp = if c.badge {
+    let resp = if !c.tags.is_empty() {
+        tags(ui, &c.tags)
+    } else if c.badge {
         badge(ui, &c.text, c.tone)
     } else if let Some(url) = &c.url {
         let l = ui.link(RichText::new(&c.text).color(theme::link()));
@@ -1515,7 +2132,9 @@ fn form(ui: &mut Ui, id: &str, fields: &[Field], submit: &Submit, cx: &mut Cx<'_
     let clicked = ui
         .horizontal(|ui| {
             let button = ui.add(Button::primary(&submit.label).icon(Icon::Check));
-            ui.add(c::Kbd("Ctrl+Enter", false));
+            if !cx.frame.touch {
+                ui.add(c::Kbd("Ctrl+Enter", false));
+            }
             button.clicked()
         })
         .inner;
@@ -1526,6 +2145,7 @@ fn form(ui: &mut Ui, id: &str, fields: &[Field], submit: &Submit, cx: &mut Cx<'_
             form: id.to_owned(),
             action: submit.action.clone(),
             args: submit.args.clone().unwrap_or(Json::Null),
+            progress: submit.progress.clone(),
         });
     }
 }
@@ -1711,6 +2331,7 @@ mod tests {
                     kind: ValueKind::String,
                     sortable: true,
                     width: None,
+                    cut_middle: false,
                 },
                 Column {
                     key: "at".into(),
@@ -1718,6 +2339,7 @@ mod tests {
                     kind: ValueKind::Timestamp,
                     sortable: true,
                     width: None,
+                    cut_middle: false,
                 },
             ],
             rows: vec![
@@ -1734,6 +2356,7 @@ mod tests {
                 },
                 Row::new("b").cell("name", "beta"),
             ],
+            groups: None,
             cursor: Some(0),
             selected: std::iter::once(vett_protocol::RowId::from("b")).collect(),
             error: None,
@@ -1849,6 +2472,42 @@ mod tests {
     }
 
     #[test]
+    fn grouped_rows_are_under_headings_that_take_no_clicks() {
+        let mut f = table_frame();
+        let group = |at, name: &str| vett_view::Group {
+            at,
+            name: name.into(),
+            count: 1,
+        };
+        f.table.groups = Some(vett_view::Groups {
+            key: "at".into(),
+            list: vec![group(0, "vett"), group(1, "edgezero")],
+        });
+        f.table.columns.push(Column {
+            key: "by".into(),
+            title: "By".into(),
+            ..f.table.columns[0].clone()
+        });
+        let (texts, _, _) = draw(&f, egui::RawInput::default());
+        assert!(has(&texts, "vett") && has(&texts, "edgezero"), "{texts:?}");
+        assert!(!has(&texts, "Updated"), "the headings say it: {texts:?}");
+        let (_, at, clip) = rules_and_text(&f, "edgezero");
+        let (_, _, cell) = rules_and_text(&f, "beta");
+        assert!(at.is_some_and(|at| clip.x_range().contains(at.right())));
+        assert!(
+            clip.width() > cell.width() + 10.0,
+            "wider than its cell: {clip:?}, {cell:?}"
+        );
+        let (_, out, _) = draw(&f, click_at(find(&f, "beta"), egui::Modifiers::NONE));
+        assert!(
+            matches!(out[..], [Command::Click { row: 1, .. }]),
+            "{out:?}"
+        );
+        let (_, out, _) = draw(&f, click_at(find(&f, "edgezero"), egui::Modifiers::NONE));
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
     fn empty_tables_say_so() {
         let mut f = frame_with(&json!({ "type": "table", "empty": "no rows here" }));
         f.table = TableData::default();
@@ -1911,6 +2570,115 @@ mod tests {
     }
 
     #[test]
+    fn cards_show_a_title_over_lines_and_take_taps() {
+        let mut f = table_frame();
+        let cards = json!({ "type": "cards", "title": "name", "lines": [["at", "none"]] });
+        f.body = frame_with(&cards).body;
+        f.table.selected.clear();
+        let (texts, _, _) = draw(&f, egui::RawInput::default());
+        for s in ["alpha", "stale-tag", "3h ago", "beta"] {
+            assert!(has(&texts, s), "{s} not drawn in {texts:?}");
+        }
+        let (_, out, _) = draw(&f, click_at(find(&f, "beta"), egui::Modifiers::NONE));
+        assert_eq!(
+            out,
+            [Command::Click {
+                row: 1,
+                ctrl: false,
+                shift: false
+            }]
+        );
+        f.table.rows.clear();
+        f.table.error = Some("offline".into());
+        let (texts, _, _) = draw(&f, egui::RawInput::default());
+        assert!(has(&texts, "offline"), "{texts:?}");
+    }
+
+    /// While some are selected a tap selects, so none opens by mistake.
+    #[test]
+    fn cards_take_taps_as_selecting_while_some_are_selected() {
+        let mut f = table_frame();
+        f.body = frame_with(&json!({ "type": "cards", "title": "name", "lines": [] })).body;
+        let (_, out, _) = draw(&f, click_at(find(&f, "alpha"), egui::Modifiers::NONE));
+        assert_eq!(
+            out,
+            [Command::Click {
+                row: 0,
+                ctrl: true,
+                shift: false
+            }]
+        );
+    }
+
+    /// The check box in the row where `text` is: the column begins at the panel's margin.
+    fn box_beside(f: &Frame, text: &str) -> egui::Pos2 {
+        egui::pos2(8.0 + c::CHECK_SIDE / 2.0, find(f, text).y)
+    }
+
+    #[test]
+    fn a_rows_check_box_selects_it_and_does_not_open_it() {
+        let f = table_frame();
+        for (held, shift) in [
+            (egui::Modifiers::NONE, false),
+            (egui::Modifiers::SHIFT, true),
+        ] {
+            let (_, out, _) = draw(&f, click_at(box_beside(&f, "alpha"), held));
+            assert_eq!(
+                out,
+                [Command::Click {
+                    row: 0,
+                    ctrl: true,
+                    shift
+                }]
+            );
+        }
+    }
+
+    #[test]
+    fn the_check_box_over_the_rows_selects_all_or_none() {
+        let mut f = table_frame();
+        assert_eq!(all_checked(&f.table), c::Check::Partly);
+        let press = |f: &Frame| draw(f, click_at(box_beside(f, "Name"), egui::Modifiers::NONE)).1;
+        assert_eq!(press(&f), [Command::SelectAll]);
+        f.table.selected.insert("a".into());
+        assert_eq!(all_checked(&f.table), c::Check::On);
+        assert_eq!(press(&f), [Command::ClearSelection]);
+        f.table.selected.clear();
+        assert_eq!(all_checked(&f.table), c::Check::Off);
+        assert_eq!(press(&f), [Command::SelectAll]);
+    }
+
+    #[test]
+    fn selecting_the_first_row_moves_no_row() {
+        let f = table_frame();
+        let mut none = f.clone();
+        none.table.selected.clear();
+        assert_eq!(find(&f, "alpha"), find(&none, "alpha"));
+        let bar = find(&f, "1 selected").y;
+        assert!(bar > find(&f, "beta").y && bar < screen().bottom());
+    }
+
+    #[test]
+    fn the_selection_is_counted_with_what_the_query_hides() {
+        let mut f = table_frame();
+        let texts = |f: &Frame| draw(f, egui::RawInput::default()).0;
+        assert!(has(&texts(&f), "1 selected") && !has(&texts(&f), "not shown"));
+        let (_, out, _) = draw(&f, click_at(find(&f, "Clear"), egui::Modifiers::NONE));
+        assert_eq!(out, [Command::ClearSelection]);
+        f.table.selected.insert("gone".into());
+        assert!(has(&texts(&f), "2 selected") && has(&texts(&f), "1 not shown"));
+        // Also when it hides every row.
+        f.table.rows.clear();
+        assert!(has(&texts(&f), "2 not shown"));
+        // A phone says it below the page.
+        f.touch = true;
+        assert!(!has(&texts(&f), "selected"));
+        f.touch = false;
+        f.table.selected.clear();
+        assert!(!has(&texts(&f), "selected"));
+    }
+
+    #[test]
     fn clicking_a_row_moves_the_cursor_with_modifiers() {
         let f = table_frame();
         let at = find(&f, "beta");
@@ -1947,6 +2715,40 @@ mod tests {
             ),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn a_list_under_something_scrolls_alone_where_both_fit() {
+        let cards = json!({ "type": "cards", "title": "name", "lines": [] });
+        let col = json!({ "type": "col", "sizes": [{ "len": 240 }, { "fill": 1 }],
+            "children": [{ "type": "component", "id": "numbers" }, cards] });
+        let page = tree(&json!({ "type": "tabs", "selected": 1,
+            "pages": [{ "title": "Projects", "child": col }] }));
+        assert!(scrolls(&page, 600.0));
+        assert!(!scrolls(&page, 300.0), "the list would be out of reach");
+        let text = json!({ "type": "text", "text": "long" });
+        let col = json!({ "type": "col", "sizes": [{ "fill": 1 }], "children": [text] });
+        assert!(!scrolls(&tree(&col), 600.0));
+    }
+
+    #[test]
+    fn cards_may_be_only_some_of_the_rows() {
+        let cards = |only: Json| {
+            let mut f = frame_with(
+                &json!({ "type": "cards", "title": "name", "lines": [], "only": only, "empty": "none here" }),
+            );
+            f.table = table_frame().table;
+            draw(&f, egui::RawInput::default()).0
+        };
+        let ids: Vec<String> = table_frame()
+            .table
+            .rows
+            .iter()
+            .map(|r| r.id.0.clone())
+            .collect();
+        let (all, one) = (cards(Json::Null), cards(json!([ids[0]])));
+        assert!(all.len() > one.len() && !one.is_empty(), "{all:?} {one:?}");
+        assert!(has(&cards(json!([])), "none here"));
     }
 
     #[test]
@@ -2011,7 +2813,8 @@ mod tests {
             [Command::FormSubmit {
                 form: "new".into(),
                 action: "create".into(),
-                args: json!({ "kind": "task" })
+                args: json!({ "kind": "task" }),
+                progress: None,
             }]
         );
     }
@@ -2040,6 +2843,7 @@ mod tests {
             form: "new".into(),
             action: "create".into(),
             args: json!({ "kind": "task" }),
+            progress: None,
         }];
         // In a page it needs a field of the form to have the keys.
         assert_eq!(draw(&f, ctrl_enter()).1, []);
@@ -2060,6 +2864,10 @@ mod tests {
         let (texts, out, _) = draw(&f, ctrl_enter());
         assert_eq!(out, send);
         assert!(has(&texts, "Ctrl+Enter"), "{texts:?}");
+        // A phone has no such keys.
+        f.touch = true;
+        let (texts, ..) = draw(&f, egui::RawInput::default());
+        assert!(!has(&texts, "Ctrl+Enter"), "{texts:?}");
         // Not again while it runs, nor under a question it raised.
         f.busy_forms
             .insert("new".into(), "create: in progress…".into());
@@ -2067,6 +2875,58 @@ mod tests {
         f.busy_forms.clear();
         f.overlay = Some(crate::scripted::shell::Overlay::Help(Vec::new()));
         assert_eq!(draw(&f, ctrl_enter()).1, []);
+    }
+
+    /// They lost the keys on the frame after the click.
+    #[test]
+    fn fields_keep_the_keys_while_typing() {
+        for kind in ["text", "secret", "area"] {
+            let f = frame_with(&json!({ "type": "form", "id": "f", "fields": [
+                { "key": "body", "label": "Notes", "kind": kind }],
+                "submit": { "label": "Go", "action": "go" } }));
+            let at = find(&f, "Notes") + Vec2::new(20.0, 32.0);
+            let ctx = egui::Context::default();
+            let mut forms = FormBuffers::default();
+            forms.sync(&f);
+            let mut out = Vec::new();
+            let mut run = |input: egui::RawInput| {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen()),
+                    ..input
+                };
+                let mut o = ctx.run_ui(input, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let Body::Tree(t) = &f.body else { panic!() };
+                        let mut cx = Cx {
+                            frame: &f,
+                            forms: &mut forms,
+                            out: &mut out,
+                            now: "2026-12-19T12:00:00Z".parse().unwrap(),
+                        };
+                        widget(ui, t, &mut cx);
+                    });
+                });
+                o.textures_delta.clear();
+            };
+            run(egui::RawInput::default());
+            run(egui::RawInput::default());
+            run(click_at(at, egui::Modifiers::NONE));
+            for c in ["a", "b", "c"] {
+                run(egui::RawInput::default());
+                run(egui::RawInput {
+                    events: vec![egui::Event::Text(c.into())],
+                    ..Default::default()
+                });
+            }
+            let typed: Vec<&Json> = out
+                .iter()
+                .filter_map(|c| match c {
+                    Command::FormSet { value, .. } => Some(value),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(typed, [&json!("a"), &json!("ab"), &json!("abc")], "{kind}");
+        }
     }
 
     #[test]
@@ -2153,6 +3013,10 @@ mod tests {
         // Tight: declared widths shrink so the open column stays readable.
         let w = column_widths(&[Some(200.0), None, Some(200.0)], 400.0);
         assert!((w[1] - 140.0).abs() < 0.1, "{w:?}");
+        assert!((w.iter().sum::<f32>() - 400.0).abs() < 0.1, "{w:?}");
+        // A short one does not shrink.
+        let w = column_widths(&[Some(55.0), None, Some(400.0)], 400.0);
+        assert!((w[0] - 55.0).abs() < 0.1, "{w:?}");
         assert!((w.iter().sum::<f32>() - 400.0).abs() < 0.1, "{w:?}");
         // No open column: they stretch together.
         assert_eq!(

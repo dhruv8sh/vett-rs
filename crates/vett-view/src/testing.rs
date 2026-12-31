@@ -47,11 +47,21 @@ impl Fake {
                     short: None,
                     scope: Scope::Package,
                     from: None,
+                    on_click: false,
                 };
                 ((*k).to_owned(), text)
             })
             .collect();
         self.key = run;
+        self
+    }
+
+    /// Makes `key`, bound before, what a click on a row runs.
+    #[must_use]
+    pub fn on_click(mut self, key: &str) -> Fake {
+        if let Some(text) = self.keys.get_mut(key) {
+            text.on_click = true;
+        }
         self
     }
 }
@@ -126,31 +136,30 @@ pub const WALKS: &[(&[&str], &str)] = &[
     (&[], "work"),
     (&["]"], "runs"),
     (&["]", "]"], "drafts"),
-    (&["]", "]", "]"], "work"),
-    (&["["], "drafts"),
-    (&["}", "{"], "work"),
-    (&["2"], "runs"),
-    (&["3", "1"], "work"),
-    // No such page.
-    (&["2", "9"], "runs"),
-    (&["0"], "work"),
-    // Between tabs; the order goes round.
-    (&["tab"], "alone"),
-    (&["tab", "]", "2"], "alone"),
-    (&["tab", "tab"], "panels"),
-    (&["tab", "tab", "tab"], "work"),
-    (&["shift+tab"], "panels"),
-    // From any page of a tab, `tab` goes to the next tab.
-    (&["]", "tab"], "alone"),
+    (&["]", "["], "work"),
+    // Past the last page is the next tab, before the first the last page of the previous.
+    (&["]", "]", "]"], "alone"),
+    (&["]", "]", "]", "["], "drafts"),
+    (&["["], "more"),
+    (&["[", "]"], "work"),
+    // These are for the views inside a page.
+    (&["}"], "work"),
+    (&["{"], "work"),
+    // A bare digit goes nowhere.
+    (&["2"], "work"),
+    (&["tab"], "work"),
+    (&["shift+tab"], "work"),
     (&["ctrl+2"], "alone"),
+    (&["alt+2"], "alone"),
     (&["ctrl+l"], "alone"),
     (&["ctrl+3"], "panels"),
     (&["ctrl+9"], "work"),
-    // The page `panels` uses `]` itself: the other pair turns, and digits do not.
-    (&["ctrl+3", "]"], "panels"),
-    (&["ctrl+3", "}"], "more"),
+    // The page `panels` asks for `]` and `}`: it never gets the first.
+    (&["ctrl+3", "]"], "more"),
+    (&["ctrl+3", "["], "alone"),
+    (&["ctrl+3", "}"], "panels"),
     (&["ctrl+3", "2"], "panels"),
-    (&["ctrl+3", "}", "]"], "panels"),
+    (&["ctrl+3", "]", "]"], "work"),
     // Typed into the search field, they are text.
     (&["/", "]", "2", "tab"], "work"),
 ];
@@ -189,9 +198,13 @@ pub fn walk_tabs() -> Catalogue {
 /// The views of [`walk_tabs`].
 pub fn walk_views(surface: Surface) -> Views {
     let plain = Fake::new(|_| Ok(serde_json::json!({ "type": "table" })));
-    let panels = plain
-        .clone()
-        .keys(&[("]", "next panel")], |_, _| Ok(Json::Null));
+    let panels = plain.clone().keys(
+        &[("]", "stolen"), ("}", "next panel")],
+        |key, _| match key {
+            "]" => panic!("a page got `]`"),
+            _ => Ok(Json::Null),
+        },
+    );
     let views = Views::new(surface).with("panels", panels);
     ["work", "runs", "drafts", "alone", "more"]
         .into_iter()

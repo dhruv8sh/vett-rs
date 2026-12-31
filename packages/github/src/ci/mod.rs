@@ -1,6 +1,7 @@
 //! Recent GitHub Actions runs of every project: what fails, in which step, and the end of its
 //! log.
 
+mod mobile;
 mod model;
 mod view;
 
@@ -51,7 +52,11 @@ impl Package for Ci {
     }
 
     fn render(&self, _host: &Host, view: ViewContext) -> Result<Value, Error> {
-        Ok(view::render(&view))
+        Ok(if vett_ui::on_phone(&view) {
+            mobile::render(&view)
+        } else {
+            view::render(&view)
+        })
     }
 
     fn command(

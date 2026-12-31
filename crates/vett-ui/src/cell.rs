@@ -46,6 +46,22 @@ fn text_of(value: &Value) -> String {
     }
 }
 
+/// `path` for showing: under the home directory it starts with `~`. The app does the same with
+/// its own home, which on a phone is not the computer's.
+pub fn tilde(path: &str) -> String {
+    under(path, &std::env::var("HOME").unwrap_or_default())
+}
+
+fn under(path: &str, home: &str) -> String {
+    let home = home.trim_end_matches('/');
+    match path.strip_prefix(home) {
+        Some(rest) if !home.is_empty() && (rest.is_empty() || rest.starts_with('/')) => {
+            format!("~{rest}")
+        }
+        _ => path.to_owned(),
+    }
+}
+
 /// A cell as a number.
 pub fn num(cell: &Value) -> Option<f64> {
     v(cell).as_f64()
@@ -87,6 +103,14 @@ pub fn empty(cell: &Value) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_a_path_under_home_is_shortened() {
+        assert_eq!(under("/home/me/src/a", "/home/me/"), "~/src/a");
+        assert_eq!(under("/home/me", "/home/me"), "~");
+        assert_eq!(under("/home/me2/a", "/home/me"), "/home/me2/a");
+        assert_eq!(under("/w/a", ""), "/w/a");
+    }
 
     #[test]
     fn typed_and_plain_cells_read_alike() {

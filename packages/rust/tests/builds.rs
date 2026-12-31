@@ -229,13 +229,16 @@ fn desktop_view_has_buttons_and_an_open_pane() {
     let mut buttons = Vec::new();
     let tree = s.render(&mut h);
     labels(&tree, &mut buttons);
-    assert_eq!(buttons, ["Run again", "Copy command"]);
+    assert_eq!(buttons, ["New build…", "Run again", "Copy command"]);
     assert!(tree.to_string().contains("Build b01 (failed)"));
 
     s.focus("b02-ok");
     buttons.clear();
     labels(&s.render(&mut h), &mut buttons);
-    assert_eq!(buttons, ["Run again", "Fetch files…", "Copy command"]);
+    assert_eq!(
+        buttons,
+        ["New build…", "Run again", "Fetch files…", "Copy command"]
+    );
 
     s.focus("b03-run");
     buttons.clear();
@@ -243,6 +246,7 @@ fn desktop_view_has_buttons_and_an_open_pane() {
     assert_eq!(
         buttons,
         [
+            "New build…",
             "Cancel build…",
             "Run again",
             "Terminal",
@@ -314,5 +318,104 @@ fn a_build_starts_from_its_own_page_or_from_a_directory_elsewhere() {
             "build.submit".into(),
             json!({ "command": "make", "cwd": "/w/fix" })
         )]
+    );
+}
+
+#[test]
+fn a_phone_opens_a_build_and_cancels_or_repeats_it() {
+    let mut h = host();
+    let mut s = Screen::open(&mut h, "builds", Surface::Mobile);
+    assert!(s.render(&mut h).to_string().contains("\"cards\""));
+    s.focus("b03-run");
+    // As a tap on the card does.
+    s.press(&mut h, "enter");
+    let mut buttons = Vec::new();
+    let tree = s.render(&mut h);
+    labels(&tree, &mut buttons);
+    assert_eq!(
+        buttons,
+        [
+            "Back",
+            "Cancel build…",
+            "Run again",
+            "Copy command",
+            "Go to task"
+        ]
+    );
+    assert!(tree.to_string().contains("Build b03 (running)"));
+    assert_eq!(
+        s.tap(&mut h, "Run again"),
+        json!({ "action": "rerun", "rows": ["b03-run"] })
+    );
+    s.tap(&mut h, "Cancel build…");
+    assert!(s.render(&mut h).to_string().contains("Cancel build b03?"));
+    let e = s.submit(&mut h, "cancel", json!({ "reason": "stuck" }));
+    assert_eq!(
+        (e.action.as_str(), &e.rows[..]),
+        ("cancel", &["b03-run".to_owned()][..])
+    );
+    s.tap(&mut h, "Back");
+    assert!(
+        s.render(&mut h).to_string().contains("Build b03"),
+        "back to the build"
+    );
+    s.tap(&mut h, "Back");
+    assert!(s.render(&mut h).to_string().contains("\"cards\""));
+}
+
+#[test]
+fn a_phone_starts_a_build_here_or_where_another_page_says() {
+    let mut h = host();
+    let mut s = Screen::open(&mut h, "builds", Surface::Mobile);
+    s.tap(&mut h, "New build…");
+    let done = s.submit(&mut h, "new", json!({ "command": "cargo doc" }));
+    assert_eq!(
+        (done.action.as_str(), &done.args["cwd"]),
+        ("submit", &json!("/src/vett"))
+    );
+    s.tap(&mut h, "Back");
+
+    // From Tasks or Worktrees, also before this page has any rows.
+    for rows in [h.source("builds"), Vec::new()] {
+        let mut s = Screen::with_rows(&h, "builds", Surface::Mobile, &rows);
+        let args = json!({ "cwd": "/w/fix", "task": "t1" });
+        let opened = h.command("build_here", args, s.view());
+        s.apply(&opened);
+        let done = s.submit(&mut h, "new", json!({ "command": "make" }));
+        assert_eq!(
+            done.args,
+            json!({ "command": "make", "cwd": "/w/fix", "task": "t1" })
+        );
+        s.tap(&mut h, "Back");
+        assert!(s.render(&mut h).to_string().contains("\"cards\""));
+    }
+}
+
+#[test]
+fn a_phone_acts_on_the_selected_builds_and_says_so() {
+    let mut h = host();
+    let mut s = Screen::open(&mut h, "builds", Surface::Mobile);
+    s.select(&["b01-failed", "b03-run"]);
+    assert_eq!(
+        s.tap(&mut h, "Run 2 again"),
+        json!({ "action": "rerun", "rows": ["b01-failed", "b03-run"] })
+    );
+    let tree = s.render(&mut h).to_string();
+    assert!(!tree.contains("Cancel 2"), "one has ended");
+    s.select(&["b03-run"]);
+    s.focus("b02-ok");
+    s.tap(&mut h, "Cancel 1 selected…");
+    let tree = s.render(&mut h).to_string();
+    assert!(tree.contains("Cancel build b03?"), "{tree}");
+    s.tap(&mut h, "Back");
+    s.press(&mut h, "enter");
+    let no = s.tap(&mut h, "Fetch files…");
+    assert!(no["notify"].as_str().unwrap().contains("selected"));
+    s.select(&[]);
+    s.tap(&mut h, "Fetch files…");
+    let e = s.submit(&mut h, "fetch", json!({ "paths": "target/app" }));
+    assert_eq!(
+        (e.action.as_str(), &e.rows[..]),
+        ("fetch", &["b02-ok".to_owned()][..])
     );
 }

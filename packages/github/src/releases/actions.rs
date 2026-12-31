@@ -168,7 +168,10 @@ fn arrived(view: &ViewContext, state: &ViewState, draft: &Value) -> Value {
         patch["mode"] = form.clone().into();
         format!("the notes of {name} are ready: read them before the release is made")
     } else {
-        format!("the notes of {name} are ready: e opens them")
+        format!(
+            "the notes of {name} are ready: {} opens them",
+            super::commands::edit_button(view)
+        )
     };
     merge(
         merge(state.set(patch), notify(said)),

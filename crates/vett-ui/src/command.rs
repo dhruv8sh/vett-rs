@@ -6,7 +6,8 @@ use vett_sdk::protocol::{Command, ViewContext};
 use crate::state::ViewState;
 
 /// A command of `tab` named `name` on default key `key`. `on_item`: it acts on the
-/// highlighted row rather than the tab.
+/// highlighted row rather than the tab. One named `inspect` shows and hides the row's
+/// details, so a click on a row runs it too ([`Command::clicked`] marks another).
 pub fn command(
     tab: &str,
     name: &str,
@@ -22,6 +23,7 @@ pub fn command(
         short: short.into(),
         help: help.into(),
         on_item,
+        on_click: name == "inspect",
         ..Command::default()
     }
 }
@@ -57,36 +59,34 @@ pub fn copy(text: &str) -> Value {
     json!({ "copy": text })
 }
 
-/// Commands switching `n` sub-pages: `page_prev`, `page_next` (`[`, `]`) and `page_1`..
-/// (`1`..).
+/// Commands switching `n` sub-pages: `page_prev`, `page_next` (`{`, `}`; `[` and `]` are
+/// the shell's), and `page_1`.. on no key, for `keymaps.ron`.
 pub fn page_commands(tab: &str, n: usize) -> Vec<Command> {
     let mut out = vec![
         command(
             tab,
             "page_prev",
-            "[",
-            "prev page",
-            "show the previous page",
+            "{",
+            "prev view",
+            "show the previous view of the page",
             false,
         ),
         command(
             tab,
             "page_next",
-            "]",
-            "next page",
-            "show the next page",
+            "}",
+            "next view",
+            "show the next view of the page",
             false,
         ),
     ];
     out.extend((1..=n).map(|i| {
-        command(
-            tab,
-            &format!("page_{i}"),
-            &i.to_string(),
-            &format!("page {i}"),
-            &format!("show page {i}"),
-            false,
-        )
+        let name = format!("page_{i}");
+        let help = format!("show view {i} of the page");
+        Command {
+            keys: Vec::new(),
+            ..command(tab, &name, "", &format!("view {i}"), &help, false)
+        }
     }));
     out
 }
@@ -117,15 +117,23 @@ pub fn run_page_command(
     Some(state.set(json!({ state_key: to.clamp(1, last.max(1)) })))
 }
 
-/// Text split on commas and whitespace.
+/// Text split on commas and whitespace, but not within double quotes: `bug "good first issue"`
+/// is two words.
 pub fn words(s: &str) -> Vec<String> {
-    s.split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|w| !w.is_empty())
-        .map(str::to_owned)
-        .collect()
+    let (mut out, mut word, mut quoted) = (Vec::new(), String::new(), false);
+    for c in s.chars() {
+        match c {
+            '"' => quoted = !quoted,
+            c if !quoted && (c == ',' || c.is_whitespace()) => out.push(std::mem::take(&mut word)),
+            c => word.push(c),
+        }
+    }
+    out.push(word);
+    out.retain(|w| !w.trim().is_empty());
+    out
 }
 
-/// A `+a -b c` label edit as `(add, remove)`.
+/// A `+a -b "c d"` label edit as `(add, remove)`.
 pub fn label_edit(s: &str) -> (Vec<String>, Vec<String>) {
     let (mut add, mut remove) = (Vec::new(), Vec::new());
     for w in words(s) {
@@ -136,4 +144,22 @@ pub fn label_edit(s: &str) -> (Vec<String>, Vec<String>) {
         }
     }
     (add, remove)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quotes_keep_a_label_with_spaces_whole() {
+        assert_eq!(words("a, b  c"), ["a", "b", "c"]);
+        assert_eq!(
+            words(r#"bug "good first issue","x""#),
+            ["bug", "good first issue", "x"]
+        );
+        assert_eq!(words(" \"\" , "), Vec::<String>::new());
+        let (add, remove) = label_edit(r#"+"good first issue" -"help wanted" p0"#);
+        assert_eq!(add, ["good first issue", "p0"]);
+        assert_eq!(remove, ["help wanted"]);
+    }
 }

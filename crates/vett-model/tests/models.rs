@@ -9,7 +9,9 @@ use serde_json::{Value as Json, json};
 use vett_engine::{CallOpts, Caller, Caps, Source};
 use vett_engine::{Cx, ErrKind, Journal, PrimError, PrimitiveDef, Registry, Services, primitive};
 use vett_model::{CodeFuture, HookFuture, Models, TabCode, TabDecl};
-use vett_protocol::{ActionOutcome, ActionRequest, Confirm, RequestId, RowId, TabId, Value};
+use vett_protocol::{
+    ActionOutcome, ActionRequest, Confirm, RequestId, RowId, Surface, TabId, Value,
+};
 
 /// The fake world: items and a log of what really happened.
 #[derive(Default)]
@@ -296,6 +298,79 @@ async fn a_tab_list_picks_and_orders_the_catalogue() {
         !msgs.iter().any(|m| m.contains("broken")),
         "hidden tabs are not compiled: {msgs:?}"
     );
+}
+
+#[tokio::test]
+async fn a_phone_has_the_tabs_that_have_a_place_there() {
+    let store = Arc::new(Store::default());
+    let demo = demo(&store);
+    let load = |specs: &[(&str, Json)]| {
+        let decls = specs.iter().map(|(name, spec)| TabDecl {
+            name: (*name).into(),
+            package: "demo".into(),
+            spec: spec.clone(),
+            code: Arc::new(Sneaky(demo.clone())),
+        });
+        let now = "2026-03-01T00:00:00Z".parse().unwrap();
+        Models::load(decls.collect(), None, demo.journal.clone(), now)
+    };
+    let all = ["tui", "gui", "mobile"];
+    let models = load(&[
+        ("desk", json!({ "title": "Desk" })),
+        (
+            "both",
+            json!({
+                "title": "Both", "surfaces": all, "position": 1, "parent": "desk",
+                "shortcut": "b", "icon": "own",
+                "mobile": { "position": 7, "tab_title": "Phone" },
+            }),
+        ),
+        (
+            "phone",
+            json!({
+                "title": "Phone", "surfaces": ["mobile"], "icon": "own",
+                "mobile": { "position": 8, "parent": "both", "icon": "other", "only": true },
+            }),
+        ),
+        (
+            "orphan",
+            json!({
+                "title": "Orphan", "surfaces": all,
+                "mobile": { "position": 9, "parent": "desk" },
+            }),
+        ),
+    ]);
+    let tabs = |surface| {
+        let tabs = models.catalogue_for(&surface).tabs.into_iter();
+        tabs.map(|t| (t.id.0, t.position, t.parent.map(|p| p.0), t.icon))
+            .collect::<Vec<_>>()
+    };
+    let some = |s: &str| Some(s.to_owned());
+    let desktop = [
+        ("both".to_owned(), 1, some("desk"), some("own")),
+        ("desk".to_owned(), 0, None, None),
+        ("orphan".to_owned(), 0, None, None),
+    ];
+    assert_eq!(tabs(Surface::Gui), desktop);
+    assert_eq!(tabs(Surface::Tui), desktop);
+    assert_eq!(
+        tabs(Surface::Mobile),
+        [
+            ("both".to_owned(), 7, None, some("own")),
+            ("orphan".to_owned(), 9, None, None),
+            ("phone".to_owned(), 8, some("both"), some("other")),
+        ]
+    );
+    let phone = models.catalogue_for(&Surface::Mobile);
+    assert_eq!(phone.tabs[0].bar_name(), "Phone");
+    assert_eq!(phone.tabs[0].shortcut, None, "a phone has no keys");
+    let said: Vec<_> = models.diagnostics().iter().map(|d| &d.message).collect();
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(said[0].contains("`orphan`") && said[0].contains("on a phone"));
+
+    // The next generation's catalogue is newer.
+    let next = load(&[]).continuing(&models);
+    assert!(next.catalogue().rev > models.catalogue().rev);
 }
 
 #[tokio::test]

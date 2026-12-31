@@ -106,7 +106,7 @@ fn primitives(name: &str, args: &Value) -> Result<Value, Error> {
 }
 
 fn start() -> FakeHost {
-    FakeHost::start(Reviews, primitives)
+    FakeHost::start(Reviews::default(), primitives)
 }
 
 fn has(screen: &str, wanted: &[&str]) {
@@ -586,7 +586,7 @@ fn a_draft_that_was_not_shown_is_not_posted() {
 #[test]
 fn every_state_draws_on_both_surfaces() {
     for page in [REQUESTS, RUNS, DRAFTS] {
-        check_every_state(&mut FakeHost::start(Reviews, primitives), page);
+        check_every_state(&mut FakeHost::start(Reviews::default(), primitives), page);
     }
 }
 
@@ -716,4 +716,156 @@ fn the_draft_editor_stays_with_its_run() {
             assert_eq!(made[1].1["summary"], "Looks fine");
         }
     }
+}
+
+#[test]
+fn a_phone_reads_edits_and_posts_a_draft() {
+    for (page, row, open) in [
+        (DRAFTS, "r300aaaa", "enter"),
+        (RUNS, "r300aaaa", "i"),
+        (REQUESTS, "o/demo#5", "enter"),
+    ] {
+        let mut host = start();
+        let mut s = Screen::open(&mut host, page, Surface::Mobile);
+        let list = s.render(&mut host).to_string();
+        has(&list, &[r#""type":"cards""#, r#""ref""#]);
+        assert!(!list.contains("Needs a test") && !list.contains("Post review"));
+        s.press(&mut host, open);
+        let detail = s.render(&mut host).to_string();
+        // Nothing is posted that was not to be read here.
+        has(
+            &detail,
+            &["Needs a test", "a.rs:3 major: x", "b.rs:9 nit: y"],
+        );
+
+        s.tap(&mut host, "Edit draft…");
+        has(&s.render(&mut host).to_string(), &["Draft of r300"]);
+        let sent = s.submit(
+            &mut host,
+            "draft",
+            json!({ "summary": "Looks fine", "include": ["b.rs:9 nit: y"] }),
+        );
+        calls(&mut host);
+        let rows = s.action_input(&sent.rows);
+        host.action(page, &sent.action, rows, sent.args).unwrap();
+        let made = calls(&mut host);
+        assert_eq!(
+            (made[1].0.as_str(), &made[1].1["summary"]),
+            ("review.edit_draft", &json!("Looks fine"))
+        );
+        s.tap(&mut host, "Back");
+
+        // The same action as the key's, which vett confirms.
+        let e = s.tap(&mut host, "Post review");
+        assert_eq!(e, json!({ "action": "post", "rows": [row] }), "{page}");
+        let rows = s.action_input(&[row.to_owned()]);
+        host.action(page, "post", rows, Value::Null).unwrap();
+        assert_eq!(
+            calls(&mut host),
+            [(
+                "review.post".to_owned(),
+                json!({ "key": "r300aaaa", "expected_draft": drafted()["draft"] })
+            )]
+        );
+        s.tap(&mut host, "Back");
+        has(&s.render(&mut host).to_string(), &[r#""type":"cards""#]);
+    }
+}
+
+/// A posted draft leaves the page: the next one does not take its place under the finger.
+#[test]
+fn a_phone_is_back_on_the_list_once_a_draft_is_gone() {
+    let mut host = start();
+    let mut s = Screen::open(&mut host, DRAFTS, Surface::Mobile);
+    s.press(&mut host, "enter");
+    s.focus("r303aaaa");
+    let tree = s.render(&mut host).to_string();
+    assert!(!tree.contains("Post review"), "{tree}");
+    s.press(&mut host, "enter");
+    has(&s.render(&mut host).to_string(), &["Good to go"]);
+}
+
+#[test]
+fn a_phone_has_a_button_for_each_thing_a_request_can_do() {
+    let mut host = start();
+    let mut s = Screen::open(&mut host, REQUESTS, Surface::Mobile);
+    s.press(&mut host, "enter");
+    s.tap(&mut host, "PR status");
+    has(
+        &s.render(&mut host).to_string(),
+        &["PR status: o/demo#5", "test: 2 failed", "https://ci/2"],
+    );
+    s.tap(&mut host, "Review run");
+    has(
+        &s.render(&mut host).to_string(),
+        &["Review r300 · o/demo#5"],
+    );
+    assert_eq!(s.tap(&mut host, "Copy branch"), json!({ "copy": "feat-5" }));
+    for (label, form) in [
+        ("Start review…", "start"),
+        ("Set milestone…", "milestone"),
+        ("Edit labels…", "labels"),
+    ] {
+        s.tap(&mut host, label);
+        let sent = s.submit(&mut host, form, json!({}));
+        assert_eq!(sent.rows, ["o/demo#5"], "{label}");
+        s.tap(&mut host, "Back");
+    }
+    s.tap(&mut host, "Back");
+
+    s.select(&["o/demo#5", "o/demo#7"]);
+    let e = s.tap(&mut host, "Post 1 review");
+    assert_eq!(
+        (&e["action"], &e["rows"]),
+        (&json!("post"), &json!(["o/demo#5"]))
+    );
+    s.tap(&mut host, "Milestone of 2…");
+    has(
+        &s.render(&mut host).to_string(),
+        &["Milestone of 2 selected pull requests"],
+    );
+    s.tap(&mut host, "Back");
+    s.tap(&mut host, "Start 2 reviews…");
+    has(&s.render(&mut host).to_string(), &["Start 2 reviews"]);
+}
+
+#[test]
+fn a_phone_cancels_retries_and_deletes_runs() {
+    let mut host = start();
+    let mut s = Screen::open(&mut host, RUNS, Surface::Mobile);
+    for (row, label, action) in [
+        ("r300aaaa", "Delete draft", "delete"),
+        ("r301aaaa", "Retry review", "retry"),
+        ("r301aaaa", "Delete run", "delete"),
+        ("r302aaaa", "Cancel review", "cancel"),
+    ] {
+        s.focus(row);
+        s.press(&mut host, "i");
+        let e = s.tap(&mut host, label);
+        assert_eq!(e, json!({ "action": action, "rows": [row] }), "{label}");
+        s.tap(&mut host, "Back");
+    }
+    s.select(&["r300aaaa", "r301aaaa", "r302aaaa"]);
+    for (label, rows) in [
+        ("Post 1 review", json!(["r300aaaa"])),
+        ("Delete 2 reviews", json!(["r300aaaa", "r301aaaa"])),
+    ] {
+        assert_eq!(s.tap(&mut host, label)["rows"], rows, "{label}");
+    }
+}
+
+#[test]
+fn requests_that_could_not_be_read_are_named() {
+    let mut host = FakeHost::start(Reviews::default(), |name, args| {
+        let mut out = primitives(name, args)?;
+        if name == "review.requests" {
+            out["warnings"] = json!([{ "repo": "o/gone", "message": "no access" }]);
+        }
+        Ok(out)
+    });
+    let s = Screen::open(&mut host, REQUESTS, Surface::Tui);
+    has(
+        &s.text(&mut host),
+        &["no review requests of o/gone: no access"],
+    );
 }

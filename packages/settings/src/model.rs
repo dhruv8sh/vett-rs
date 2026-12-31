@@ -5,6 +5,8 @@ use vett_sdk::Host;
 use vett_sdk::protocol::Error;
 use vett_ui as ui;
 
+use crate::view::shown;
+
 pub(crate) fn tab() -> Value {
     let f = |key, kind| ui::field(key, kind, json!({}));
     let text = |key| ui::field(key, "text", json!({ "text": true }));
@@ -17,10 +19,13 @@ pub(crate) fn tab() -> Value {
     };
     json!({
         "title": "Settings",
+        "surfaces": ui::EVERYWHERE,
         "icon": "settings",
         "shortcut": ",",
         "position": 100,
         "key": "id",
+        // The section list says "Global": the projects' own settings are one key away.
+        "initial_query": crate::view::query(0, "global"),
         "fields": [
             f("project", "text"),
             text("scope"),
@@ -50,6 +55,8 @@ pub(crate) fn tab() -> Value {
             "reset": ui::declared_action("Reset setting", "x", "one", false),
         },
         "refresh_on": ["project.*"],
+        // Settings changed elsewhere have no event.
+        "refresh_every": "90s",
     })
 }
 
@@ -74,7 +81,7 @@ fn add(rows: &mut Vec<Value>, list: &Value, project: Option<&str>) {
             "global"
         };
         let choices = Some(&s["choices"]).filter(|c| c.as_array().is_some_and(|a| !a.is_empty()));
-        rows.push(ui::prune(json!({
+        let mut row = ui::prune(json!({
             "id": format!("{scope}:{}", s["key"].as_str().unwrap_or_default()),
             "project": project,
             "scope": scope,
@@ -91,12 +98,21 @@ fn add(rows: &mut Vec<Value>, list: &Value, project: Option<&str>) {
             "set": s["source"] == own,
             "changed": show(&s["value"]) != show(&s["default"]),
             "description": s["description"],
-        })));
+        }));
+        // For a phone's cards, which show cells as they are.
+        row["card_value"] = json!(shown(&row));
+        row["card_from"] = json!(format!(
+            "from {}",
+            s["source"].as_str().unwrap_or("default")
+        ));
+        row["card_scope"] = json!(project.unwrap_or("all projects"));
+        rows.push(row);
     }
 }
 
-pub(crate) fn source(host: &Host) -> Result<Vec<Value>, Error> {
-    let mut rows = Vec::new();
+/// The rows, and which projects' settings could not be read: the others still show.
+pub(crate) fn source(host: &Host) -> Result<(Vec<Value>, Vec<String>), Error> {
+    let (mut rows, mut notes) = (Vec::new(), Vec::new());
     add(&mut rows, &host.primitive("setting.list", json!({}))?, None);
     let projects = host.primitive("project.list", json!({}))?;
     for name in projects
@@ -105,10 +121,24 @@ pub(crate) fn source(host: &Host) -> Result<Vec<Value>, Error> {
         .flatten()
         .filter_map(|p| p["name"].as_str())
     {
-        let list = host.primitive("setting.list", json!({ "project": name }))?;
-        add(&mut rows, &list, Some(name));
+        match host.primitive("setting.list", json!({ "project": name })) {
+            Ok(list) => add(&mut rows, &list, Some(name)),
+            Err(e) => notes.push(format!("no settings of {name}: {}", e.message)),
+        }
     }
-    Ok(rows)
+    Ok((rows, notes))
+}
+
+/// The projects with settings, for the phone's menu of scopes: the rows a view sees may be
+/// those of one scope.
+pub(crate) fn summary(rows: &[Value]) -> Value {
+    let mut projects: Vec<String> = Vec::new();
+    for name in rows.iter().filter_map(|r| r["project"].as_str()) {
+        if !projects.iter().any(|p| p == name) {
+            projects.push(name.to_owned());
+        }
+    }
+    json!({ "projects": projects })
 }
 
 /// A value typed into a form (text) as the setting's kind takes it: `true`/`false` (or

@@ -40,6 +40,14 @@ id_type!(
     BuildJobId
 );
 id_type!(
+    /// Identifies a saved workflow.
+    WorkflowId
+);
+id_type!(
+    /// Identifies a task's run through a workflow.
+    WorkflowRunId
+);
+id_type!(
     /// Identifies an agent review run of one pull request head.
     ReviewId
 );

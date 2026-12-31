@@ -27,17 +27,28 @@ vett-engine.workspace = true
 vett-protocol.workspace = true
 vett-sdk = { workspace = true, features = ["egui"] }
 vett-view.workspace = true
+vett-session.workspace = true
 jiff.workspace = true
-eframe = { version = "0.38", features = ["persistence"] }
+# Each app of a phone brings the windowing it needs (`vett-mobile-app`).
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "wgpu"] }
 egui_extras = "0.38"
 egui_commonmark = "0.27"
 serde_json.workspace = true
 serde.workspace = true
 tokio.workspace = true
+futures.workspace = true
+
+# The window's own terminal.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+eframe = { version = "0.38", features = ["persistence"] }
+portable-pty = "0.9"
+vt100 = "0.18"
+base64 = "0.22"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "net"] }
 tempfile.workspace = true
+vett-session = { workspace = true, features = ["host"] }
 
 [lints]
 workspace = true

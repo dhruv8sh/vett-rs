@@ -656,3 +656,65 @@ pub async fn cost_store_contract<S: vett_core::ports::CostStore + 'static>(
         vec![late]
     );
 }
+
+/// `WorkflowStore`: workflows and runs round-trip, are replaced by id and listed in order; a
+/// workflow's name is unique, and deleting it leaves its runs.
+pub async fn workflow_store_contract<S: Store + vett_core::ports::WorkflowStore + 'static>(
+    make: impl Fn() -> Arc<S>,
+) {
+    use vett_core::workflow::{Attempt, NodeState, RunState};
+    let store = make();
+    let p = project(1, "widget", "/src/widget", "acme/widget");
+    let q = project(2, "gadget", "/src/gadget", "acme/gadget");
+    store.insert_project(&p).await.unwrap();
+    store.insert_project(&q).await.unwrap();
+
+    let mut fix = crate::builders::workflow(1, "fix");
+    let all = crate::builders::workflow(2, "all");
+    store.save_workflow(&fix).await.unwrap();
+    store.save_workflow(&all).await.unwrap();
+    fix.description = "Fix a bug".into();
+    store.save_workflow(&fix).await.unwrap();
+    assert_eq!(store.get_workflow(fix.id).await.unwrap(), Some(fix.clone()));
+    assert_eq!(
+        store.list_workflows().await.unwrap(),
+        [all.clone(), fix.clone()]
+    );
+    let mut taken = crate::builders::workflow(3, "fix");
+    let refused = store.save_workflow(&taken).await.unwrap_err();
+    assert_eq!(refused.kind, PortErrorKind::Conflict);
+    taken.name = "other".into();
+    taken.id = all.id;
+    store.save_workflow(&taken).await.unwrap();
+
+    let (a, b) = (task(1, &p, "one"), task(2, &q, "two"));
+    let mut first = crate::builders::task_run(1, &a, &p, fix.graph.clone());
+    first.workflow = Some(fix.id.to_string());
+    let mut second = crate::builders::task_run(2, &a, &p, fix.graph.clone());
+    second.created_at = ts("2026-12-01T00:00:01Z");
+    let other = crate::builders::task_run(3, &b, &q, fix.graph.clone());
+    for run in [&first, &second, &other] {
+        store.save_run(run).await.unwrap();
+    }
+    first.state = RunState::Waiting;
+    first.cost_usd = 0.25;
+    first.node_mut("a").state = NodeState::Waiting;
+    first.node_mut("a").attempts.push(Attempt {
+        findings: vec!["no test".into()],
+        cost_usd: Some(0.25),
+        ..Attempt::default()
+    });
+    store.save_run(&first).await.unwrap();
+    assert_eq!(store.get_run(first.id).await.unwrap(), Some(first.clone()));
+    assert_eq!(
+        store.list_runs(Some(p.id), None).await.unwrap(),
+        [second.clone(), first.clone()]
+    );
+    assert_eq!(store.list_runs(None, Some(b.id)).await.unwrap(), [other]);
+    assert_eq!(store.list_runs(None, None).await.unwrap().len(), 3);
+
+    assert!(store.delete_workflow(fix.id).await.unwrap());
+    assert!(!store.delete_workflow(fix.id).await.unwrap());
+    assert_eq!(store.get_workflow(fix.id).await.unwrap(), None);
+    assert_eq!(store.get_run(first.id).await.unwrap(), Some(first));
+}

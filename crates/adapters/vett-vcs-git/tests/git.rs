@@ -434,6 +434,32 @@ async fn delete_branch_checked_refuses_unmerged_commits_unless_forced() {
 }
 
 #[tokio::test]
+async fn own_commits_are_those_no_other_branch_has() {
+    let (tmp, root) = repo();
+    let vcs = GitVcs::new("git");
+    let wt = std::fs::canonicalize(tmp.path()).unwrap().join("wt-own");
+    vcs.create_worktree(&root, &wt, "vett/own", "main")
+        .await
+        .unwrap();
+    assert!(!vcs.has_own_commits(&root, "vett/own").await.unwrap());
+    commit_file(&wt, "work.txt", "wip\n", "Work");
+    assert!(vcs.has_own_commits(&root, "vett/own").await.unwrap());
+    // Pushed, it is still this branch's work.
+    git(
+        &root,
+        &["update-ref", "refs/remotes/origin/vett/own", "vett/own"],
+    );
+    assert!(vcs.has_own_commits(&root, "vett/own").await.unwrap());
+    // The remote default branch has it: merged there, whatever the local one is at.
+    git(
+        &root,
+        &["update-ref", "refs/remotes/origin/main", "vett/own"],
+    );
+    assert!(!vcs.has_own_commits(&root, "vett/own").await.unwrap());
+    assert!(!vcs.has_own_commits(&root, "no-such").await.unwrap());
+}
+
+#[tokio::test]
 async fn removal_works_through_a_symlink_or_non_canonical_path() {
     let (tmp, root) = repo();
     let vcs = GitVcs::new("git");
@@ -1408,4 +1434,51 @@ async fn counts_the_commits_only_a_detached_checkout_has() {
     assert_eq!(vcs.unreferenced_commits(&root, &own).await.unwrap(), 1);
     git(&root, &["update-ref", "refs/vett/pr/1/head", &own]);
     assert_eq!(vcs.unreferenced_commits(&root, &own).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn snapshots_see_uncommitted_and_new_files_and_leave_the_index_alone() {
+    let (_tmp, root) = repo();
+    let vcs = GitVcs::new("git");
+    std::fs::write(root.join(".gitignore"), "ignored\n").unwrap();
+    std::fs::write(root.join("staged.txt"), "staged\n").unwrap();
+    git(&root, &["add", "staged.txt"]);
+    let status = || {
+        let out = std::process::Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&root)
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let staged = status();
+    let before = vcs.snapshot(&root).await.unwrap();
+    assert_eq!(vcs.snapshot(&root).await.unwrap(), before);
+    assert_eq!(status(), staged);
+
+    std::fs::write(root.join("README.md"), "changed\n").unwrap();
+    std::fs::write(root.join("new.txt"), "new\n").unwrap();
+    std::fs::write(root.join("ignored"), "x\n").unwrap();
+    git(&root, &["add", "README.md"]);
+    git(&root, &["commit", "-q", "-m", "a step may commit"]);
+    let after = vcs.snapshot(&root).await.unwrap();
+    let all = vcs.changes(&root, &before, &after, 10_000).await.unwrap();
+    assert!(
+        all.diff.contains("+changed") && all.diff.contains("+new"),
+        "{}",
+        all.diff
+    );
+    assert!(
+        !all.diff.contains("staged") && !all.diff.contains("ignored"),
+        "{}",
+        all.diff
+    );
+    assert!(all.stat.contains("2 files changed") && !all.truncated);
+    assert!(
+        vcs.changes(&root, &before, &after, 10)
+            .await
+            .unwrap()
+            .truncated
+    );
+    assert!(vcs.changes(&root, "--output=x", &after, 10).await.is_err());
 }

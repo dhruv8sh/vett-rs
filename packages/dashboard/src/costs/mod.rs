@@ -1,5 +1,6 @@
 //! What agent calls cost, by project, action, day and model. The page only reads.
 
+mod mobile;
 mod model;
 mod view;
 
@@ -39,6 +40,9 @@ impl Package for Costs {
     }
 
     fn render(&self, _host: &Host, view: ViewContext) -> Result<Value, Error> {
+        if vett_ui::on_phone(&view) {
+            return Ok(mobile::render(&view));
+        }
         Ok(view::render(&view))
     }
 
@@ -50,7 +54,7 @@ impl Package for Costs {
         ui: &mut egui::Ui,
     ) -> Result<Value, Error> {
         match id {
-            view::DAYS => crate::gui::cost(ui, &view::days(view)),
+            view::DAYS => crate::gui::cost(ui, &view::days(view), vett_ui::on_phone(view)),
             view::FOLLOW => {
                 ui.weak(FOLLOWING);
                 return Ok(follow(view));

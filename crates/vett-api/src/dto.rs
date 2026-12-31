@@ -1,5 +1,7 @@
 use serde::{Deserialize, Serialize};
 
+use std::collections::BTreeMap;
+
 use crate::{ErrorBody, ErrorCode};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -107,6 +109,10 @@ pub struct StatusDto {
     /// The binary was updated; the daemon restarts on it once idle.
     #[serde(default)]
     pub restart_pending: bool,
+    /// The agents' programs in the config file by agent name, for launching sessions; the
+    /// others are on `PATH`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub programs: BTreeMap<String, String>,
 }
 
 /// One GitHub API budget (`GET /rate_limit`).
@@ -482,7 +488,7 @@ pub struct BranchPruneReq {
     pub scope: ScopeParam,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    /// Every local branch, not only `vett/*` ones.
+    /// Every local branch, not only those of tasks.
     #[serde(default)]
     pub all: bool,
     /// Also delete branches with unpushed commits and no open pull request, and branches
@@ -1057,6 +1063,9 @@ pub struct TaskLaunchPlanDto {
     /// `None` when the task has no issue or it could not be read (then see `warnings`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issue: Option<String>,
+    /// Tells the agent that it works on this vett task, and how.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// What the plan had to leave out, and why.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -1193,9 +1202,13 @@ impl Default for BuildListParams {
 /// Query for `POST /v1/daemon/shutdown`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ShutdownParams {
-    /// Refuse (409 `conflict`) unless no build and no review is queued or running.
+    /// Refuse (409 `conflict`) unless no build and no review is queued or running, and no
+    /// agent session is open.
     #[serde(default)]
     pub if_idle: bool,
+    /// Refuse (409 `conflict`) while an agent session is open: it would end with the daemon.
+    #[serde(default)]
+    pub unless_agents: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -1843,6 +1856,29 @@ pub struct ForgeItemDto {
     /// Issues only: the open issues blocking it.
     #[serde(default)]
     pub blocked_by: Vec<u64>,
+}
+
+/// Query of `GET /v1/forge/issues/show`: issue `number` of `repo` (`owner/name`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueShowParams {
+    pub repo: String,
+    pub number: u64,
+}
+
+/// A comment on an issue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueCommentDto {
+    pub author: String,
+    pub body: String,
+}
+
+/// Response of `GET /v1/forge/issues/show`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IssueShowDto {
+    #[serde(flatten)]
+    pub issue: ForgeItemDto,
+    /// Oldest first.
+    pub comments: Vec<IssueCommentDto>,
 }
 
 /// A pull request linked to (closing) an issue.

@@ -8,7 +8,7 @@ use vett_sdk::protocol::Error;
 use vett_ui::{column, declared_action, field, merge, prune, rule, s, v};
 
 use super::chain::{Link, Place, places};
-use crate::prs::model::{self as prs, id_of, items};
+use crate::prs::model::{self as prs, id_of, items, tag};
 
 /// The most `pr.list` answers at once.
 const PAGE: usize = 500;
@@ -33,6 +33,7 @@ pub(crate) fn tab() -> Value {
     json!({
         "title": "Stacks",
         "position": 21,
+        "surfaces": vett_ui::EVERYWHERE,
         "key": "id",
         "fields": [
             field("id", "text", text()),
@@ -236,29 +237,26 @@ fn chain_text(pr: &Value, level: usize) -> String {
     }
 }
 
-/// Everything that is not as it should be, in one column.
-fn needs_text(pr: &Value, base: &Value, looped: bool) -> String {
-    let mut parts = Vec::new();
-    if looped {
-        parts.push("loop");
-    }
-    if pr["draft"] == true {
-        parts.push("draft");
-    }
-    let needs = string(&base["needs"]);
-    if needs != "–" {
-        parts.push(needs);
-    }
+/// Everything that is not as it should be, each a tag of one column.
+fn needs(pr: &Value, base: &Value, looped: bool, holds: bool, waits: bool) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut add = |when: bool, text: &str, tone: &str| {
+        if when {
+            out.push(tag(text, tone));
+        }
+    };
+    add(looped, "loop", "danger");
+    add(holds, "holds up", "warning");
+    add(waits, "waits", "muted");
+    add(pr["draft"] == true, "draft", "muted");
+    out.extend(base["needs"].as_array().into_iter().flatten().cloned());
     if !conflicts(pr) && pr["mergeable"] != "mergeable" {
-        parts.push("? conflicts");
+        out.push(tag("? conflicts", "muted"));
     }
     if pr["review_status"]["status"] == "pending" {
-        parts.push("review asked");
+        out.push(tag("review asked", "info"));
     }
-    if parts.is_empty() {
-        return "–".into();
-    }
-    parts.join(" · ")
+    out
 }
 
 fn row(
@@ -289,17 +287,20 @@ fn row(
     let same: Vec<String> = place.same_head.iter().map(|n| format!("#{n}")).collect();
     // The same words as the Pull requests page has.
     let base = prs::row(pr, names, false);
+    let holds = holder == Some(&place.at);
+    let waits = holder.is_some_and(|i| *i != place.at);
+    let needs = needs(pr, &base, place.looped, holds, waits);
     let mut out = json!({
         "stack": id_of(prs[path[0]]),
         "chain": chain_text(pr, place.below.len()),
         "mergeable": pr["mergeable"].as_str().filter(|m| !m.is_empty()).unwrap_or("unknown"),
-        "needs": needs_text(pr, &base, place.looped),
+        "needs": (!needs.is_empty()).then_some(needs),
         "level": place.below.len(),
         "below": (!below.is_empty()).then_some(below),
         "on_top": place.on_top,
         "looped": place.looped,
-        "holds": holder == Some(&place.at),
-        "waits": holder.is_some_and(|i| *i != place.at),
+        "holds": holds,
+        "waits": waits,
         "why": why,
         "no_merge": no_merge(prs, &path, looped),
         "same_head": (!same.is_empty()).then(|| same.join(", ")),

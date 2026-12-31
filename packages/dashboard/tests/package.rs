@@ -127,8 +127,8 @@ fn one_failing_source_does_not_blank_the_dashboard() {
         &text,
         &["vett", "site", "budget unknown", "no activity yet"],
     );
-    screen.press(&mut host, "]");
-    screen.press(&mut host, "]");
+    screen.press(&mut host, "}");
+    screen.press(&mut host, "}");
     has(&screen.text(&mut host), &["no agent cost recorded yet"]);
 }
 
@@ -153,20 +153,20 @@ fn terminal_view_and_keys() {
             "build.failed",
         ],
     );
-    screen.press(&mut host, "]");
+    screen.press(&mut host, "}");
     has(
         &screen.text(&mut host),
         &["build b1", "cargo test", "review #12", "Fix login"],
     );
-    screen.press(&mut host, "]");
+    screen.press(&mut host, "}");
     has(
         &screen.text(&mut host),
         &["12-18  $4.00", "12-19  $2.50", "this week"],
     );
-    screen.press(&mut host, "[");
-    screen.press(&mut host, "[");
+    screen.press(&mut host, "{");
+    screen.press(&mut host, "{");
     assert_eq!(screen.state["page"], 1);
-    screen.press(&mut host, "[");
+    screen.press(&mut host, "{");
     assert_eq!(screen.state["page"], 3, "the panels wrap");
 
     assert_eq!(screen.press(&mut host, "esc"), json!({"pass": true}));
@@ -183,7 +183,7 @@ fn terminal_view_and_keys() {
         ],
     );
     // While a modal is open the panel keys pass on.
-    assert_eq!(screen.press(&mut host, "]"), json!({"pass": true}));
+    assert_eq!(screen.press(&mut host, "}"), json!({"pass": true}));
     screen.press(&mut host, "esc");
     assert!(!screen.text(&mut host).contains("Project: vett"));
 
@@ -327,7 +327,7 @@ fn desktop_view() {
     ] {
         assert!(tree.contains(wanted), "{wanted}: {tree}");
     }
-    for key in ["]", "]", "enter", "n", "esc", "A"] {
+    for key in ["}", "}", "enter", "n", "esc", "A"] {
         screen.press(&mut host, key);
         screen.render(&mut host);
     }
@@ -443,4 +443,180 @@ fn the_desktop_draws_the_cards_and_the_cost_of_each_day() {
     let cost = texts(&screen, &mut host, "cost");
     // The highest day has its amount.
     assert_eq!(cost, ["12-18", "$4.00", "12-19"]);
+}
+
+#[test]
+fn an_auto_base_is_picked_by_the_agent_first() {
+    let mut host = host();
+    let screen = open(&mut host, Surface::Tui);
+    host.set_primitives(|name, _| {
+        Ok(match name {
+            "task.suggest_base" => json!({ "base": "release", "reason": "it says so" }),
+            _ => json!({ "slug": "x" }),
+        })
+    });
+    host.take_calls();
+    let rows = screen.action_input(&["p2".to_owned()]);
+    let form = json!({ "name": "x", "base": "auto", "issue": "" });
+    let value = host.action("projects", "task", rows, form).unwrap();
+    assert_eq!(
+        host.take_calls(),
+        [
+            ("task.suggest_base".to_owned(), json!({ "project": "vett" })),
+            (
+                "task.create".to_owned(),
+                json!({ "name": "x", "project": "vett", "base": "release" })
+            ),
+        ]
+    );
+    let result = json!({ "action": "task", "ok": true, "value": value });
+    let done = host.action_result(screen.view(), result);
+    assert_eq!(done["notify"], "task created from release: it says so");
+}
+
+#[test]
+fn a_phone_shows_the_numbers_projects_and_panels() {
+    let mut host = host();
+    let mut screen = open(&mut host, Surface::Mobile);
+    let tree = screen.render(&mut host).to_string();
+    has(
+        &tree,
+        &[
+            "\"id\":\"cards\"",
+            r#""title":"project""#,
+            r#"["health","work"]"#,
+            "Activity",
+            "Queue",
+            "Cost",
+        ],
+    );
+    let row = &host.source("projects")[1];
+    assert_eq!(
+        (&row["work"], &row["spent"]),
+        (&json!("2 tasks · 1 blocked"), &json!("$2.50 today"))
+    );
+    let numbers: Vec<String> = screen
+        .texts(&mut host, "cards")
+        .into_iter()
+        .map(|t| t.0)
+        .collect();
+    let numbers = numbers.join("\n");
+    has(
+        &numbers,
+        &["Cost today", "$2.50", "4200", "blocked", "cap $50.00"],
+    );
+
+    // The titles of the pages set this.
+    for (page, wanted) in [
+        (2, &["build.failed"][..]),
+        (3, &["running  ", "cargo test", "Fix login"]),
+        (4, &["this week", r#""id":"cost""#]),
+    ] {
+        screen.state = json!({ "page": page });
+        let tree = screen.render(&mut host).to_string();
+        has(&tree, wanted);
+        assert!(!tree.contains(r#""type":"list""#), "a list cuts: {tree}");
+    }
+}
+
+#[test]
+fn a_phone_works_on_one_project() {
+    let mut host = host();
+    let mut screen = open(&mut host, Surface::Mobile);
+    screen.focus("p2");
+    screen.press(&mut host, "enter");
+    let tree = screen.render(&mut host).to_string();
+    has(&tree, &["Project: vett", "https://github.com/o/vett"]);
+    assert!(!tree.contains("Terminal") && !tree.contains("Editor"));
+    let action = |name: &str| json!({ "action": name, "rows": ["p2"] });
+    assert_eq!(screen.tap(&mut host, "Sync tasks"), action("sync"));
+    assert_eq!(screen.tap(&mut host, "Remove project…"), action("remove"));
+
+    // The task goes to the project shown, not to one selected before.
+    screen.select(&["p1"]);
+    screen.tap(&mut host, "New task…");
+    let form = json!({ "name": "landing page", "base": "auto" });
+    let sent = screen.submit(&mut host, "new_task", form);
+    host.set_primitives(|name, args| match name {
+        "task.suggest_base" => Ok(json!({ "base": "release" })),
+        _ => answer(name, args),
+    });
+    host.take_calls();
+    let rows = screen.action_input(&sent.rows);
+    let value = host
+        .action("projects", &sent.action, rows, sent.args)
+        .unwrap();
+    assert_eq!(
+        host.take_calls()[1],
+        (
+            "task.create".to_owned(),
+            json!({ "name": "landing page", "project": "vett", "priority": "normal", "base": "release" })
+        )
+    );
+    let result = json!({ "action": "task", "ok": true, "value": value });
+    let done = host.action_result(screen.view(), result);
+    assert!(done["launch"].is_null(), "{done}");
+    screen.apply(&done);
+    has(&screen.render(&mut host).to_string(), &["Project: vett"]);
+
+    let removed = json!({ "action": "remove", "ok": true });
+    let done = host.action_result(screen.view(), removed);
+    screen.apply(&done);
+    has(
+        &screen.render(&mut host).to_string(),
+        &[r#""type":"cards""#],
+    );
+    for key in ["t", "e"] {
+        let effects = screen.press(&mut host, key);
+        assert!(effects["launch"].is_null(), "{effects}");
+    }
+}
+
+#[test]
+fn a_phone_without_projects_adds_one() {
+    let mut host = FakeHost::start(package(), |name, args| match name {
+        "project.list" => Ok(json!([])),
+        _ => answer(name, args),
+    });
+    let mut screen = open(&mut host, Surface::Mobile);
+    let tree = screen.render(&mut host).to_string();
+    has(&tree, &["Welcome to vett", "Tap **Add project**"]);
+    assert!(!tree.contains("Press"), "{tree}");
+    screen.tap(&mut host, "Add project…");
+    let sent = screen.submit(&mut host, "add_project", json!({ "path": "/src/new" }));
+    assert_eq!(sent.action, "add");
+    screen.tap(&mut host, "Back");
+    has(&screen.render(&mut host).to_string(), &["Welcome to vett"]);
+}
+
+#[test]
+fn a_reached_cap_is_red_and_a_quiet_project_keeps_its_events() {
+    let mut host = FakeHost::start(package(), |name, args| match name {
+        "cost.summary" => {
+            let mut cost = answer(name, args)?;
+            cost["cap"]["level"] = json!("reached");
+            Ok(cost)
+        }
+        "event.list" => {
+            let event = |kind: &str, project: &str| json!({ "at": "2026-12-19T11:00:00Z", "kind": kind, "project": project });
+            let mut events = vec![event("task.created", "p1")];
+            events.extend((0..20).map(|_| event("build.started", "p2")));
+            Ok(events.into())
+        }
+        _ => answer(name, args),
+    });
+    let rows = host.source("projects");
+    let summary = host.summary("projects", &rows);
+    assert_eq!(summary["events"].as_array().unwrap().len(), 12);
+    assert_eq!(summary["recent"]["site"][0]["kind"], "task.created");
+    assert_eq!(summary["cost"]["level"], "reached");
+}
+
+#[test]
+fn an_issue_that_is_not_a_number_is_refused() {
+    let mut host = host();
+    let rows = host.source("projects");
+    let args = json!({ "name": "x", "issue": "twelve" });
+    let e = host.action("projects", "task", rows, args).unwrap_err();
+    assert!(e.message.contains("twelve"), "{e}");
 }

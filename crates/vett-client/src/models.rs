@@ -4,9 +4,8 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
-use tokio::net::unix::OwnedWriteHalf;
 use tokio::sync::{Mutex, mpsc};
 use vett_protocol::framing::{LineDecoder, encode_line};
 use vett_protocol::{
@@ -32,13 +31,16 @@ pub enum ModelError {
 /// Sends requests. Cheap to clone.
 #[derive(Clone)]
 pub struct ModelSender {
-    wr: Arc<Mutex<OwnedWriteHalf>>,
+    wr: Arc<Mutex<Box<dyn AsyncWrite + Send + Unpin>>>,
 }
 
 impl ModelSender {
     async fn send(&self, msg: &ClientMsg) -> Result<(), ModelError> {
         let line = encode_line(msg, MAX_LINE).map_err(|e| ModelError::Protocol(e.to_string()))?;
-        self.wr.lock().await.write_all(&line).await?;
+        let mut wr = self.wr.lock().await;
+        wr.write_all(&line).await?;
+        // Over TLS a written line may still sit in a buffer.
+        wr.flush().await?;
         Ok(())
     }
 
@@ -85,10 +87,17 @@ pub struct ModelSession {
 
 /// Connects to `socket` and runs the handshake.
 pub async fn connect(socket: &Path, client: ClientInfo) -> Result<ModelSession, ModelError> {
-    let stream = UnixStream::connect(socket).await?;
-    let (mut rd, wr) = stream.into_split();
+    open(UnixStream::connect(socket).await?, client).await
+}
+
+/// Runs the handshake on `stream`.
+pub async fn open<S>(stream: S, client: ClientInfo) -> Result<ModelSession, ModelError>
+where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (mut rd, wr) = tokio::io::split(stream);
     let sender = ModelSender {
-        wr: Arc::new(Mutex::new(wr)),
+        wr: Arc::new(Mutex::new(Box::new(wr))),
     };
     sender.send(&ClientMsg::Hello(Hello::new(client))).await?;
     let (tx, mut messages) = mpsc::channel(1024);
@@ -96,7 +105,12 @@ pub async fn connect(socket: &Path, client: ClientInfo) -> Result<ModelSession, 
         let mut dec = LineDecoder::new(MAX_LINE);
         let mut buf = vec![0u8; 64 << 10];
         loop {
-            let n = match rd.read(&mut buf).await {
+            let read = tokio::select! {
+                read = rd.read(&mut buf) => read,
+                // Nobody listens: let the connection go now, not at its next message.
+                () = tx.closed() => return,
+            };
+            let n = match read {
                 Ok(0) | Err(_) => return,
                 Ok(n) => n,
             };

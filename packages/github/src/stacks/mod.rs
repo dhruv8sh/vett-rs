@@ -1,6 +1,7 @@
 //! Stacks: open pull requests that build on each other.
 
 mod chain;
+mod mobile;
 mod model;
 mod view;
 
@@ -9,6 +10,8 @@ use std::sync::{Mutex, PoisonError};
 use serde_json::{Map, Value, json};
 use vett_sdk::protocol::{Declaration, Error, ViewContext};
 use vett_sdk::{Host, Package};
+
+use crate::merge_method;
 
 const TAB: &str = "stacks";
 
@@ -33,9 +36,9 @@ impl Package for Stacks {
         Ok(rows)
     }
 
-    fn summary(&self, _host: &Host, _tab: &str, _rows: Vec<Value>) -> Result<Value, Error> {
+    fn summary(&self, host: &Host, _tab: &str, rows: Vec<Value>) -> Result<Value, Error> {
         let problems = self.problems.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(json!({ "problems": *problems }))
+        Ok(json!({ "problems": *problems, "methods": merge_method::summary(host, &rows) }))
     }
 
     fn action(
@@ -51,7 +54,11 @@ impl Package for Stacks {
     }
 
     fn render(&self, _host: &Host, view: ViewContext) -> Result<Value, Error> {
-        Ok(view::render(&view))
+        Ok(if vett_ui::on_phone(&view) {
+            mobile::render(&view)
+        } else {
+            view::render(&view)
+        })
     }
 
     fn command(

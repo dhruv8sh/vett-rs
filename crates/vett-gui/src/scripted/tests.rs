@@ -13,7 +13,7 @@ use vett_protocol::{
     ValueKind,
 };
 use vett_view::testing::{Fake, Views};
-use vett_view::{Launch, ViewEvent};
+use vett_view::{AgentLaunch, Launch, NotLaunched, ViewEvent};
 
 use super::launch::{Launcher, Resolved, Spawn, Spawned, SystemLauncher};
 use super::shell::{Body, Command, HostFactory, Level, Overlay, Shell, UiEffect};
@@ -122,6 +122,7 @@ fn snap(tab: &str, rev: u64, rows: &[(&str, &str)]) -> ModelSnapshot {
             kind: ValueKind::String,
             sortable: true,
             width: None,
+            cut_middle: false,
         }],
         rows: rows
             .iter()
@@ -173,6 +174,75 @@ pub async fn shell_showing(id: &str, view: Fake) -> Shell {
     s
 }
 
+/// A shell with a phone's page called `items`, connected.
+async fn phone_shell() -> (Shell, Catalogue) {
+    let mut views = Views::new(Surface::Mobile);
+    let view = Fake::new(|i| Ok(json!({ "type": "text", "text": i.model.shown.to_string() })));
+    let view = view.keys(&[("d", "delete")], |_, _| Ok(json!({ "action": "delete" })));
+    views = views.with("items", view);
+    let mut s =
+        Shell::new(factory(Arc::new(Mutex::new(views))), FakeLauncher::new()).on(Surface::Mobile);
+    let mut all = catalogue(1, &[("items", 0), ("other", 1)]);
+    all.tabs[0].surfaces.push(Surface::Mobile);
+    s.connected(all.clone(), Vec::new()).await;
+    s.server(ServerMsg::Snapshot(snap("items", 1, &[("a", "vett")])))
+        .await;
+    (s, all)
+}
+
+#[tokio::test]
+async fn a_phone_shows_its_own_pages_and_goes_back_step_by_step() {
+    let (mut s, _) = phone_shell().await;
+    let f = s.frame().await;
+    assert_eq!(f.tabs.len(), 1, "only the page for phones: {:?}", f.tabs);
+    assert!(f.touch && !f.back);
+
+    let state = json!({ "state": { "detail": true, "mode": "new", "ctx": 1, "kept": 2 } });
+    s.command(Command::Button(state)).await;
+    s.command(Command::OpenFocus).await;
+    let f = s.frame().await;
+    assert!(f.back && f.overlay.is_some());
+    s.command(Command::Back).await;
+    let f = s.frame().await;
+    assert!(f.back && f.overlay.is_none());
+    s.command(Command::Back).await;
+    assert!(s.frame().await.back, "the form closed, the detail is open");
+    s.command(Command::Back).await;
+    assert!(!s.frame().await.back);
+}
+
+#[tokio::test]
+async fn a_phones_page_outlives_its_connection() {
+    let (mut s, all) = phone_shell().await;
+    let (kept, rows) = s.kept().expect("a connected session is kept");
+    assert_eq!((kept, rows.len()), (&all, 1));
+    let rows: Vec<_> = rows.into_iter().cloned().collect();
+    s.command(Command::Button(json!({ "state": { "detail": true } })))
+        .await;
+    s.disconnected(1, None);
+    s.take_outbox();
+
+    // Nothing is done, and nothing is done later either.
+    s.command(Command::Key("d".into())).await;
+    assert_eq!(s.take_outbox(), []);
+    let said = s.frame().await.toasts;
+    let last = said.last().expect("a word about it");
+    assert!(last.text.contains("nothing was done"), "{said:?}");
+
+    s.connected(all.clone(), Vec::new()).await;
+    let f = s.frame().await;
+    assert!(f.back && f.body == Body::Tree(shown_rows(1)), "{f:?}");
+
+    // Another run, without the computer.
+    let (mut again, _) = phone_shell().await;
+    again.restore(all, rows).await;
+    assert_eq!(again.frame().await.body, Body::Tree(shown_rows(1)));
+}
+
+fn shown_rows(n: usize) -> GuiWidget {
+    serde_json::from_value(json!({ "type": "text", "text": n.to_string() })).unwrap()
+}
+
 #[tokio::test]
 async fn connecting_subscribes_the_first_gui_tab() {
     let mut s = shell().await;
@@ -210,7 +280,7 @@ async fn switching_tabs_moves_the_subscription() {
     s.command(Command::SelectTab("tui-only".into())).await;
     assert_eq!(s.take_outbox(), []);
     // Keys switch too.
-    s.command(Command::Key("shift+tab".into())).await;
+    s.command(Command::Key("[".into())).await;
     assert_eq!(s.active(), Some(&TabId::from("items")));
     s.command(Command::Key("2".into())).await;
     assert_eq!(
@@ -491,6 +561,68 @@ async fn key_effects_reach_the_window() {
 }
 
 #[tokio::test]
+async fn a_click_shows_a_rows_details_and_hides_them_again() {
+    let view = Fake::new(|_| Ok(json!({ "type": "table" })))
+        .keys(&[("enter", "inspect")], |_, i| {
+            // Open until told otherwise, as on the desktop.
+            let open = i.state["detail"].as_bool().unwrap_or(true);
+            Ok(json!({ "state": { "detail": !open } }))
+        })
+        .on_click("enter");
+    let mut s = shell_with(Arc::new(Mutex::new(gui(&[("items", view)])))).await;
+    let click = |row| Command::Click {
+        row,
+        ctrl: false,
+        shift: false,
+    };
+    let detail = |s: &Shell| s.view("items").unwrap().state()["detail"].clone();
+    let steps = [
+        (click(1), json!(null), "another row: they stay open"),
+        (click(1), json!(false), "the same one: hidden"),
+        (click(2), json!(true), "another one: shown again"),
+        (click(0), json!(true), "and stay so"),
+        (
+            Command::Highlight(1),
+            json!(true),
+            "a right click only highlights",
+        ),
+        (
+            Command::Click {
+                row: 1,
+                ctrl: true,
+                shift: false,
+            },
+            json!(true),
+            "ctrl selects",
+        ),
+        (
+            Command::Key("enter".into()),
+            json!(false),
+            "the key still toggles",
+        ),
+    ];
+    for (command, want, why) in steps {
+        s.command(command).await;
+        assert_eq!(detail(&s), want, "{why}");
+    }
+}
+
+#[tokio::test]
+async fn what_a_drop_down_sets_is_in_the_filter_text() {
+    let mut s = shell().await;
+    s.command(Command::SetQuery("project:vett".into())).await;
+    let picked =
+        json!({ "query": "project:vett group:project", "state": { "grouped_by": "project" } });
+    s.command(Command::Button(picked)).await;
+    assert_eq!(s.frame().await.query, "project:vett group:project");
+    let v = s.view("items").unwrap();
+    assert_eq!(
+        (v.rows().len(), &v.state()["grouped_by"]),
+        (2, &json!("project"))
+    );
+}
+
+#[tokio::test]
 async fn clicks_move_and_select() {
     let mut s = shell().await;
     s.command(Command::Click {
@@ -520,6 +652,10 @@ async fn clicks_move_and_select() {
     assert!(s.view("items").unwrap().selected().is_empty());
     s.command(Command::Key("ctrl+a".into())).await;
     assert_eq!(s.view("items").unwrap().selected().len(), 3);
+    s.command(Command::ClearSelection).await;
+    assert!(s.view("items").unwrap().selected().is_empty());
+    s.command(Command::SelectAll).await;
+    assert_eq!(s.view("items").unwrap().selected().len(), 3);
     s.command(Command::Key("k".into())).await;
     assert_eq!(s.view("items").unwrap().cursor(), Some(1));
 }
@@ -534,6 +670,7 @@ async fn forms_declare_seed_submit_and_clear() {
         form: "new".into(),
         action: "create".into(),
         args: json!({ "kind": "task" }),
+        progress: None,
     })
     .await;
     assert_eq!(s.take_outbox(), []);
@@ -576,6 +713,7 @@ async fn forms_declare_seed_submit_and_clear() {
         form: "new".into(),
         action: "create".into(),
         args: json!({ "kind": "task" }),
+        progress: None,
     })
     .await;
     let out = s.take_outbox();
@@ -677,12 +815,19 @@ impl Launcher for FakeLauncher {
     fn launch(
         &self,
         l: Launch,
-    ) -> Pin<Box<dyn Future<Output = Result<String, String>> + Send + '_>> {
+    ) -> Pin<Box<dyn Future<Output = Result<String, NotLaunched>> + Send + '_>> {
         let bad = matches!(&l, Launch::Terminal { path } if path == "/bad");
+        let asks = match &l {
+            Launch::Agent(l) if !l.understood => Some(l.clone()),
+            _ => None,
+        };
         self.0.lock().unwrap().push(l);
         Box::pin(async move {
+            if let Some(l) = asks {
+                return Err(NotLaunched::AskBypass(Box::new(l)));
+            }
             if bad {
-                Err("cannot start kitty: nope".into())
+                Err("cannot start kitty: nope".to_owned().into())
             } else {
                 Ok("launched".into())
             }
@@ -758,6 +903,7 @@ async fn on_result_closes_the_form_after_success() {
         form: "new".into(),
         action: "create".into(),
         args: Json::Null,
+        progress: None,
     })
     .await;
     let id = action_id(&s.take_outbox());
@@ -776,6 +922,7 @@ async fn on_result_closes_the_form_after_success() {
         form: "new".into(),
         action: "create".into(),
         args: Json::Null,
+        progress: None,
     })
     .await;
     let id = action_id(&s.take_outbox());
@@ -801,6 +948,7 @@ async fn on_result_follows_a_confirmation_to_the_originating_tab() {
         form: "new".into(),
         action: "create".into(),
         args: Json::Null,
+        progress: None,
     })
     .await;
     let id = action_id(&s.take_outbox());
@@ -824,6 +972,37 @@ async fn on_result_follows_a_confirmation_to_the_originating_tab() {
     ))
     .await;
     assert_eq!(s.view("fx").unwrap().state()["last"], "create");
+}
+
+#[tokio::test]
+async fn an_agent_without_permission_checks_is_confirmed_first() {
+    let (mut s, launcher) = fx_shell().await;
+    let effect =
+        json!({ "launch": { "kind": "agent", "path": "/w", "mode": "bypassPermissions" } });
+    let agent = |understood| {
+        Launch::Agent(AgentLaunch {
+            path: "/w".into(),
+            mode: Some("bypassPermissions".into()),
+            understood,
+            ..AgentLaunch::default()
+        })
+    };
+    for yes in [false, true] {
+        s.command(Command::Button(effect.clone())).await;
+        s.frame().await;
+        let r = s.next_launched().await.unwrap();
+        s.launched(r);
+        let c = s.confirmation().unwrap();
+        assert!(c.effects[0].contains("any command"), "{c:?}");
+        s.command(Command::Confirm(yes)).await;
+        s.frame().await;
+    }
+    let r = s.next_launched().await.unwrap();
+    s.launched(r);
+    assert!(s.confirmation().is_none());
+    assert_eq!(s.toasts().last().unwrap().text, "launched");
+    let seen = launcher.0.lock().unwrap().clone();
+    assert_eq!(seen, [agent(false), agent(false), agent(true)]);
 }
 
 // ---- the system launcher, with a fake spawner ----
@@ -851,8 +1030,7 @@ fn kitty() -> Resolved {
             kind: Kind::Kitty,
             program: "kitty".into(),
         })),
-        shell: "/bin/zsh".into(),
-        claude: "claude".into(),
+        shell: Ok(vec!["/bin/zsh".into()]),
         ..Resolved::default()
     }
 }
@@ -890,6 +1068,24 @@ fn terminal_launch_opens_the_shell_in_the_path() {
     assert!(args(&seen[0]).contains(&"/bin/zsh".to_owned()), "{seen:?}");
 }
 
+#[tokio::test]
+async fn a_shell_opens_in_the_windows_own_terminal() {
+    let opened = Arc::new(Mutex::new(Vec::new()));
+    let (l, spawn) = system(false);
+    let to = opened.clone();
+    let l = l.embedding(Box::new(move |e| to.lock().unwrap().push(e)));
+    let path = "/w/x".to_owned();
+    let msg = l.launch(Launch::Terminal { path }).await.unwrap();
+    assert_eq!(msg, "", "it is there to be seen");
+    let opened = opened.lock().unwrap();
+    let [vett_view::Embedding::Shell(e)] = &opened[..] else {
+        panic!("{opened:?}");
+    };
+    assert_eq!((e.title.as_str(), e.shell), ("x", true));
+    assert_eq!(e.cwd, PathBuf::from("/w/x"));
+    assert!(spawn.seen.lock().unwrap().is_empty(), "no other window");
+}
+
 #[test]
 fn editor_launch_uses_the_setting_then_the_environment() {
     let d = tempfile::tempdir().unwrap();
@@ -919,76 +1115,6 @@ fn editor_launch_uses_the_setting_then_the_environment() {
         l.run(Launch::Editor { path }, r)
             .unwrap_err()
             .contains("badly quoted")
-    );
-}
-
-#[test]
-fn agent_launch_plans_a_claude_session() {
-    let d = tempfile::tempdir().unwrap();
-    let path = d.path().to_string_lossy().into_owned();
-    let (l, spawn) = system(false);
-    let agent = |mode: Option<&str>, effort: Option<&str>| Launch::Agent {
-        path: path.clone(),
-        task: Some("t1".into()),
-        prompt: Some("fix it".into()),
-        mode: mode.map(str::to_owned),
-        effort: effort.map(str::to_owned),
-        model: Some("opus".into()),
-    };
-    let msg = l.run(agent(Some("edit"), Some("high")), kitty()).unwrap();
-    assert_eq!(msg, "launched t1 in kitty");
-    let seen = spawn.seen.lock().unwrap().clone();
-    assert_eq!(seen[0].program, "kitty");
-    assert_eq!(seen[0].cwd, d.path());
-    let a = args(&seen[0]);
-    for want in [
-        "VETT_TASK=t1",
-        "claude",
-        "--permission-mode",
-        "acceptEdits",
-        "--effort",
-        "high",
-        "--model",
-        "opus",
-        "fix it",
-    ] {
-        assert!(a.iter().any(|x| x == want), "{want} in {a:?}");
-    }
-    assert!(
-        l.run(agent(Some("yolo"), None), kitty())
-            .unwrap_err()
-            .contains("unknown launch mode")
-    );
-    assert!(
-        l.run(agent(None, Some("huge")), kitty())
-            .unwrap_err()
-            .contains("unknown effort")
-    );
-    let no_terminal = Resolved {
-        terminal: Some(Err("no terminal found".into())),
-        ..kitty()
-    };
-    assert_eq!(
-        l.run(agent(None, None), no_terminal).unwrap_err(),
-        "no terminal found"
-    );
-    let missing = Launch::Agent {
-        path: "/nonexistent/vett-wt".into(),
-        task: None,
-        prompt: None,
-        mode: None,
-        effort: None,
-        model: None,
-    };
-    assert!(
-        l.run(missing, kitty())
-            .unwrap_err()
-            .contains("worktree is missing")
-    );
-    assert_eq!(
-        spawn.seen.lock().unwrap().len(),
-        1,
-        "failures spawn nothing"
     );
 }
 
@@ -1209,6 +1335,7 @@ mod overflow {
         frame: Frame,
         forms: FormBuffers,
         out: Vec<Command>,
+        opened: Vec<String>,
         size: Vec2,
     }
 
@@ -1227,6 +1354,7 @@ mod overflow {
                 },
                 forms: FormBuffers::default(),
                 out: Vec::new(),
+                opened: Vec::new(),
                 size: Vec2::new(width, 400.0),
             }
         }
@@ -1264,6 +1392,11 @@ mod overflow {
                 });
             });
             o.textures_delta.clear();
+            for c in &o.platform_output.commands {
+                if let egui::OutputCommand::OpenUrl(u) = c {
+                    self.opened.push(u.url.clone());
+                }
+            }
             let mut d = Vec::new();
             for c in &o.shapes {
                 walk(&c.shape, &mut d);
@@ -1320,6 +1453,132 @@ mod overflow {
             assert!(drawn(&d, l), "{l}");
         }
         assert!(!drawn(&d, MORE));
+    }
+
+    #[test]
+    fn a_link_is_a_button_that_opens_its_url() {
+        let link = json!({ "type": "link", "text": "Open on GitHub", "url": "https://x" });
+        let row = json!({ "type": "row", "children": [link] });
+        for tree in [link, row] {
+            let mut h = Headless::new(&tree, Vec::new(), 400.0);
+            h.step(Vec::new());
+            let d = h.step(Vec::new());
+            let at = find(&d, "Open on GitHub").1;
+            assert!(
+                at.left() >= 8.0 + 10.0 + 20.0,
+                "the icon is before it: {at:?}"
+            );
+            // At the button's edge, off the text.
+            let edge = Pos2::new(at.left() - 25.0, at.center().y);
+            let press = |pressed| Event::PointerButton {
+                pos: edge,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            h.step(vec![Event::PointerMoved(edge), press(true)]);
+            h.step(vec![press(false)]);
+            assert_eq!(h.opened, ["https://x"]);
+        }
+    }
+
+    #[test]
+    fn a_filter_is_a_box_that_runs_its_effect() {
+        let b = json!({ "type": "button", "label": "Mine", "checked": false,
+            "effect": { "query": "is:mine" } });
+        for tree in [b.clone(), json!({ "type": "row", "children": [b] })] {
+            let mut h = Headless::new(&tree, Vec::new(), 400.0);
+            h.step(Vec::new());
+            let d = h.step(Vec::new());
+            assert!(find(&d, "Mine").1.left() >= 26.0, "the box is before it");
+            h.click(&d, "Mine");
+            assert_eq!(h.out, [Command::Button(json!({ "query": "is:mine" }))]);
+        }
+    }
+
+    fn menus() -> Json {
+        let e = |l: &str| json!({ "label": l, "effect": { "notify": l } });
+        let mut done = e("Done");
+        done["checked"] = json!(true);
+        json!({ "type": "row", "children": [
+            { "type": "button", "label": "New", "effect": { "notify": "New" } },
+            { "type": "menu", "label": "Status", "value": "Done", "items": [e("Any"), done] },
+            { "type": "menu", "label": "Change", "items": [e("Close"), e("Reopen")] },
+        ] })
+    }
+
+    #[test]
+    fn a_menu_opens_under_its_button_and_runs_what_is_picked() {
+        let menu = menus()["children"][1].clone();
+        for tree in [menu, menus()] {
+            let mut h = Headless::new(&tree, Vec::new(), 600.0);
+            h.step(Vec::new());
+            let d = h.step(Vec::new());
+            assert!(!drawn(&d, "Any"), "closed");
+            let button = find(&d, "Status: Done").1;
+            let d = h.click(&d, "Status: Done");
+            let (any, done) = (find(&d, "Any").1, find(&d, "Done").1);
+            assert!(any.top() > button.bottom() && done.top() > any.bottom());
+            assert!(
+                (any.left() - done.left()).abs() < 1.5,
+                "in line: {any:?}, {done:?}"
+            );
+            assert_eq!(h.out, [], "opening it does nothing");
+            let d = h.click(&d, "Any");
+            assert_eq!(h.out, [Command::Button(json!({ "notify": "Any" }))]);
+            assert!(!drawn(&d, "Any"), "closed again");
+        }
+    }
+
+    #[test]
+    fn a_menu_is_as_wide_as_its_widest_entry() {
+        let menu = menus()["children"][1].clone();
+        let mut h = Headless::new(&menu, Vec::new(), 600.0);
+        h.step(Vec::new());
+        let d = h.step(Vec::new());
+        let d = h.click(&d, "Status: Done");
+        let beside = find(&d, "Any").1.right_center() + egui::vec2(150.0, 0.0);
+        let press = |pressed| Event::PointerButton {
+            pos: beside,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        h.step(vec![Event::PointerMoved(beside), press(true)]);
+        h.step(vec![press(false)]);
+        assert_eq!(h.out, [], "that is beside the menu");
+    }
+
+    #[test]
+    fn a_menu_that_does_not_fit_is_a_menu_in_the_menu() {
+        let mut h = Headless::new(&menus(), Vec::new(), 130.0);
+        h.step(Vec::new());
+        let d = h.step(Vec::new());
+        assert!(drawn(&d, "New") && !drawn(&d, "Change"), "{d:?}");
+        let d = h.click(&d, MORE);
+        h.click(&d, "Change");
+        let d = h.step(Vec::new());
+        h.click(&d, "Reopen");
+        assert_eq!(h.out, [Command::Button(json!({ "notify": "Reopen" }))]);
+    }
+
+    #[test]
+    fn the_items_toolbar_starts_with_what_other_packages_add() {
+        let mut tree = toolbar();
+        tree["item"] = json!(true);
+        let launch = KeyHelp {
+            from: Some("tasks".into()),
+            scope: vett_view::Scope::Item,
+            ..key("l", Some("launch task"), "create a task")
+        };
+        let mut h = Headless::new(&tree, vec![launch], 300.0);
+        h.frame.table.cursor = Some(0);
+        h.step(Vec::new());
+        let d = h.step(Vec::new());
+        let at = find(&d, "Launch task").1;
+        assert!(at.right() < find(&d, "o/demo#1").1.left(), "first");
+        h.click(&d, "Launch task");
+        assert_eq!(h.out, [Command::Key("l".into())]);
     }
 
     #[test]
@@ -1384,14 +1643,7 @@ mod overflow {
         let d = h.step(Vec::new());
         // On the text itself: it must not take the row's click.
         let d = h.press(&d, "second", PointerButton::Secondary);
-        assert_eq!(
-            h.out,
-            [Command::Click {
-                row: 1,
-                ctrl: false,
-                shift: false
-            }]
-        );
+        assert_eq!(h.out, [Command::Highlight(1)]);
         assert!(drawn(&d, "launch") && !drawn(&d, "new"), "{d:?}");
         assert_eq!(d.iter().filter(|(t, ..)| t == "inspect").count(), 1);
         h.out.clear();
@@ -1584,17 +1836,18 @@ async fn paged(keys: &[(&str, &str)]) -> Shell {
 }
 
 #[tokio::test]
-async fn keys_and_digits_turn_the_pages_as_in_the_terminal() {
+async fn brackets_turn_the_pages_and_tabs_as_in_the_terminal() {
     let mut s = paged(&[]).await;
     for (key, on) in [
         ("]", "other"),
-        ("]", "items"),
-        ("{", "other"),
-        ("1", "items"),
-        ("2", "other"),
-        ("tab", "new"),
         ("]", "new"),
-        ("1", "new"),
+        ("[", "other"),
+        ("{", "other"),
+        ("1", "other"),
+        ("tab", "other"),
+        ("[", "items"),
+        ("[", "new"),
+        ("]", "items"),
     ] {
         s.command(Command::Key(key.into())).await;
         assert_eq!(s.active(), Some(&TabId::from(on)), "{key}");
@@ -1602,12 +1855,10 @@ async fn keys_and_digits_turn_the_pages_as_in_the_terminal() {
 }
 
 #[tokio::test]
-async fn a_page_keeps_its_own_brackets() {
+async fn a_page_never_gets_the_brackets() {
     let mut s = paged(&[("]", "next panel")]).await;
-    assert_eq!(s.frame().await.pages.keys.as_deref(), Some("{ }"));
+    assert_eq!(s.frame().await.pages.keys.as_deref(), Some("[ ]"));
     s.command(Command::Key("]".into())).await;
-    assert_eq!(s.active(), Some(&TabId::from("items")));
-    s.command(Command::Key("}".into())).await;
     assert_eq!(s.active(), Some(&TabId::from("other")));
 }
 
@@ -1650,6 +1901,10 @@ fn what_other_packages_add_shows_as_buttons_that_press_their_key() {
             key("l", "task", Some("tasks")),
             key("T", "task", Some("tasks")),
         ],
+        table: super::shell::TableData {
+            cursor: Some(0),
+            ..super::shell::TableData::default()
+        },
         ..super::shell::Frame::default()
     };
     let draw = |f: &_, click| draw_part(f, click, super::render::added_actions);
@@ -1657,9 +1912,20 @@ fn what_other_packages_add_shows_as_buttons_that_press_their_key() {
     let names: Vec<&str> = texts.iter().map(|(t, _)| t.as_str()).collect();
     assert_eq!(names, ["Task"], "once, and not the page's own");
     let at = Some(texts[0].1.center());
-    assert_eq!(draw(&frame, at).1, [], "no row to act on");
-    frame.table.cursor = Some(0);
     assert_eq!(draw(&frame, at).1, [Command::Key("l".into())]);
+    // The page has a toolbar for the row: it is there instead.
+    frame.body = super::shell::Body::Tree(
+        serde_json::from_value(
+            serde_json::json!({ "type": "row", "item": true, "children": [
+            { "type": "button", "label": "Comment", "effect": {} },
+        ] }),
+        )
+        .unwrap(),
+    );
+    assert_eq!(draw(&frame, None).0, []);
+    frame.body = super::shell::Body::Loading;
+    frame.table.cursor = None;
+    assert_eq!(draw(&frame, None).0, [], "no row to act on");
 }
 
 /// Draws one part of the window, clicking at `click`: its texts and the commands it sent.
@@ -1830,6 +2096,7 @@ fn submit() -> Command {
         form: "start".into(),
         action: "review.start".into(),
         args: Json::Null,
+        progress: None,
     }
 }
 
@@ -1858,6 +2125,34 @@ async fn a_submitted_popup_takes_nothing_until_it_is_answered() {
     assert!(f.busy_forms.is_empty() && f.progress.is_none(), "{f:?}");
     s.command(submit()).await;
     action_id(&s.take_outbox());
+}
+
+#[tokio::test]
+async fn a_form_with_its_own_progress_text_says_it() {
+    for (typed, wanted) in [("auto", "asking the agent…"), ("main", STARTING)] {
+        let (mut s, id) = submitted().await;
+        let error = vett_engine::PrimError::new(vett_engine::ErrKind::InvalidArgs, "no");
+        s.server(respond(id, ActionOutcome::Failed { error })).await;
+        s.command(Command::FormSet {
+            form: "start".into(),
+            key: "note".into(),
+            value: json!(typed),
+        })
+        .await;
+        s.command(Command::FormSubmit {
+            form: "start".into(),
+            action: "review.start".into(),
+            args: Json::Null,
+            progress: serde_json::from_value(
+                json!({ "text": "asking the agent…", "when": { "note": "auto" } }),
+            )
+            .unwrap(),
+        })
+        .await;
+        let f = s.frame().await;
+        assert_eq!(f.busy_forms["start"], wanted);
+        assert_eq!(f.progress.as_deref(), Some(wanted));
+    }
 }
 
 #[tokio::test]
@@ -2002,7 +2297,7 @@ async fn pages_turn_while_a_package_is_stuck() {
         for (command, page, shown) in [
             (Command::Key("]".into()), "runs", 1),
             (Command::SelectTab("drafts".into()), "drafts", 2),
-            (Command::Key("tab".into()), "alone", 0),
+            (Command::Key("]".into()), "alone", 0),
             (Command::Key("ctrl+1".into()), "work", 0),
         ] {
             s.command(command).await;

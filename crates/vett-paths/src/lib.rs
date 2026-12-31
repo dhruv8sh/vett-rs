@@ -9,6 +9,9 @@ use std::path::{Path, PathBuf};
 /// Unix socket paths are limited to 104 bytes on macOS and 108 on Linux; stay well under both.
 pub const MAX_SOCKET_PATH: usize = 100;
 
+/// The agent sessions' socket, beside the daemon's other ones.
+pub const SESSIONS_SOCKET: &str = "vett-sessions.sock";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Paths {
     pub config_dir: PathBuf,
@@ -95,6 +98,11 @@ impl Paths {
         self.runtime_dir.join("vett-models.sock")
     }
 
+    /// The agent sessions' socket (`vett-session`).
+    pub fn sessions_socket(&self) -> PathBuf {
+        self.runtime_dir.join(SESSIONS_SOCKET)
+    }
+
     pub fn pid_file(&self) -> PathBuf {
         self.runtime_dir.join("vett.pid")
     }
@@ -142,7 +150,7 @@ impl Paths {
 
     /// Every socket path fits the platform's limit (checked on the longest name).
     pub fn check_socket_len(&self) -> Result<(), PathsError> {
-        for path in [self.socket(), self.models_socket()] {
+        for path in [self.socket(), self.models_socket(), self.sessions_socket()] {
             let len = path.as_os_str().len();
             if len > MAX_SOCKET_PATH {
                 return Err(PathsError::SocketTooLong {

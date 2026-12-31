@@ -10,6 +10,7 @@ pub mod effect;
 pub mod error;
 pub mod gate;
 pub mod journal;
+pub mod reach;
 pub mod registry;
 pub mod services;
 pub mod suggest;
@@ -21,6 +22,7 @@ pub use effect::Effect;
 pub use error::{ErrKind, PrimError};
 pub use gate::{Meta, Outcome, Route};
 pub use journal::{Entry as JournalEntry, Journal};
+pub use reach::Reach;
 pub use registry::{
     DynHandler, DynPrimitive, Entry, FUTURE_SLOT, PrimitiveDef, Registry, RegistryError,
 };

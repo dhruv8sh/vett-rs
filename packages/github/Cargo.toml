@@ -11,6 +11,7 @@ rust-version.workspace = true
 publish = false
 
 [dependencies]
+jiff.workspace = true
 serde_json.workspace = true
 vett-ui.workspace = true
 vett-sdk = { workspace = true, features = ["egui", "ratatui"] }

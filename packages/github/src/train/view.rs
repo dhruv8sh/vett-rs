@@ -1,4 +1,5 @@
-//! Both surfaces' views and keys: what is next in each train, the order, and a detail pane.
+//! The terminal's and the desktop's views and keys: what is next in each train,
+//! the order, and a detail pane.
 
 use serde_json::{Value, json};
 use vett_sdk::protocol::{Command, Error, Surface, ViewContext};
@@ -9,7 +10,7 @@ use vett_ui::{
 
 use super::TAB;
 
-const RULES: [(&str, &str, &str); 5] = [
+pub(super) const RULES: [(&str, &str, &str); 5] = [
     ("ready", "Ready to merge", "success"),
     ("misplaced", "Wrong order", "warning"),
     ("ci_failing", "CI failing", "danger"),
@@ -80,7 +81,7 @@ fn next_of<'a>(model: Model<'a>, row: &Value) -> Option<&'a Value> {
 }
 
 /// What is next in each train that shows, the ready ones first.
-fn next_lines(view: &ViewContext) -> Vec<Value> {
+pub(super) fn next_lines(view: &ViewContext) -> Vec<Value> {
     let model = Model::of(view);
     let mut lines = Vec::new();
     if truthy(&model.extras()["damaged"]) {
@@ -121,14 +122,8 @@ fn next_lines(view: &ViewContext) -> Vec<Value> {
     lines
 }
 
-fn detail(view: &ViewContext) -> Value {
-    let Some(r) = Model::of(view).focused() else {
-        return block(
-            Some("Pull request"),
-            nothing("no pull request selected"),
-            None,
-        );
-    };
+/// What there is to say about `r`.
+pub(super) fn facts(r: &Value) -> Value {
     let known = !truthy(&r["unloaded"]);
     let ready = truthy(&r["ready"]);
     let or = |key: &str, none: &str| match s(&r[key]) {
@@ -177,7 +172,18 @@ fn detail(view: &ViewContext) -> Value {
         ]);
     }
     pairs.push(pair("url", s(&r["url"]), None));
-    let body = ui::kv(pairs);
+    ui::kv(pairs)
+}
+
+fn detail(view: &ViewContext) -> Value {
+    let Some(r) = Model::of(view).focused() else {
+        return block(
+            Some("Pull request"),
+            nothing("no pull request selected"),
+            None,
+        );
+    };
+    let body = facts(r);
     let body = if view.surface == Surface::Gui {
         body
     } else {
@@ -187,10 +193,9 @@ fn detail(view: &ViewContext) -> Value {
     block(Some(&format!("PR {}", s(&r["id"]))), body, None)
 }
 
-/// What the highlighted pull request can do (desktop).
-fn actions(view: &ViewContext) -> Option<Value> {
+/// What `r`, the highlighted pull request, can do.
+pub(super) fn actions(view: &ViewContext, r: &Value) -> Vec<Value> {
     let model = Model::of(view);
-    let r = model.focused()?;
     let run =
         |label: &str, action: &str| button(label, json!({ "action": action, "rows": [r["id"]] }));
     let mut items = Vec::new();
@@ -213,7 +218,12 @@ fn actions(view: &ViewContext) -> Option<Value> {
     if !empty(&r["url"]) {
         items.push(link("Open on GitHub", s(&r["url"])));
     }
-    ui::toolbar(items)
+    items
+}
+
+/// Where pull requests are added from.
+pub(super) fn adder() -> Value {
+    button("Add pull requests…", ui::open_tab("page:github:prs"))
 }
 
 pub(crate) fn render(view: &ViewContext) -> Value {
@@ -242,18 +252,14 @@ pub(crate) fn render(view: &ViewContext) -> Value {
             None,
         ),
         detail: detail_open(view).then(|| detail(view)),
-        actions: gui.then(|| actions(view)).flatten(),
+        actions: model
+            .focused()
+            .filter(|_| gui)
+            .and_then(|r| ui::toolbar(actions(view, r))),
         item_hints: (!gui).then(|| model.focused().is_some()),
         ..ui::Page::default()
     });
-    let top = gui
-        .then(|| {
-            ui::toolbar(vec![button(
-                "Add pull requests…",
-                ui::open_tab("page:github:prs"),
-            )])
-        })
-        .flatten();
+    let top = gui.then(|| ui::toolbar(vec![adder()])).flatten();
     ui::prune(ui::with_toolbar(top, page))
 }
 

@@ -3,8 +3,8 @@
 //! small builders that end in `show`); state they animate is keyed by their response id.
 
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, Margin, Rect, Response, RichText, Sense,
-    Stroke, StrokeKind, Ui, Vec2, Widget, pos2, vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, Id, Margin, Pos2, Rect, Response, RichText,
+    Sense, Stroke, StrokeKind, Ui, Vec2, Widget, pos2, vec2,
 };
 
 use crate::icons::{self, Icon};
@@ -113,6 +113,7 @@ pub struct Button<'a> {
     size: Size,
     full_width: bool,
     selected: bool,
+    opens: bool,
 }
 
 impl<'a> Button<'a> {
@@ -125,6 +126,7 @@ impl<'a> Button<'a> {
             size: Size::Medium,
             full_width: false,
             selected: false,
+            opens: false,
         }
     }
     #[must_use]
@@ -166,6 +168,19 @@ impl<'a> Button<'a> {
         self
     }
 
+    /// Opens a menu: a chevron after the label says so.
+    #[must_use]
+    pub fn opens(mut self) -> Self {
+        self.opens = true;
+        self
+    }
+
+    /// What the icon and the chevron take beside the label.
+    fn beside(&self) -> f32 {
+        let icon = if self.icon.is_some() { 14.0 + 6.0 } else { 0.0 };
+        icon + if self.opens { 6.0 + 10.0 } else { 0.0 }
+    }
+
     fn metrics(&self) -> (f32, f32, f32) {
         // (height, horizontal padding, font size)
         match self.size {
@@ -182,14 +197,24 @@ impl<'a> Button<'a> {
             .layout_no_wrap(self.label.to_owned(), theme::ui_font(font), Color32::WHITE)
             .size()
             .x;
-        let icon = if self.icon.is_some() { 14.0 + 6.0 } else { 0.0 };
-        text + icon + 2.0 * pad
+        text + self.beside() + 2.0 * pad
+    }
+}
+
+/// `height`, but no less than what a finger hits where the style asks for that (a phone).
+fn finger(ui: &Ui, height: f32) -> f32 {
+    let least = ui.spacing().interact_size.y;
+    if least >= 40.0 {
+        height.max(least)
+    } else {
+        height
     }
 }
 
 impl Widget for Button<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
         let (h, pad, font) = self.metrics();
+        let h = finger(ui, h);
         let w = if self.full_width {
             ui.available_width()
         } else {
@@ -255,7 +280,7 @@ impl Widget for Button<'_> {
             );
         }
         let galley = p.layout_no_wrap(self.label.to_owned(), theme::ui_font(font), fg);
-        let content = galley.size().x + if self.icon.is_some() { 20.0 } else { 0.0 };
+        let content = galley.size().x + self.beside();
         let mut x = if self.full_width {
             rect.center().x - content / 2.0
         } else {
@@ -270,7 +295,12 @@ impl Widget for Button<'_> {
             );
             x += 20.0;
         }
+        let end = x + galley.size().x;
         p.galley(pos2(x, rect.center().y - galley.size().y / 2.0), galley, fg);
+        if self.opens {
+            let at = Rect::from_center_size(pos2(end + 11.0, rect.center().y), Vec2::splat(10.0));
+            icons::paint(p, at, Icon::Chevron, fg);
+        }
         resp.on_hover_cursor(CursorIcon::PointingHand)
     }
 }
@@ -300,14 +330,14 @@ impl<'a> IconButton<'a> {
 
 impl Widget for IconButton<'_> {
     fn ui(self, ui: &mut Ui) -> Response {
-        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
+        let (rect, resp) = ui.allocate_exact_size(Vec2::splat(finger(ui, 30.0)), Sense::click());
         let hover = hover_t(ui, &resp);
         let on = if self.selected { 1.0 } else { hover };
         ui.painter()
             .rect_filled(rect, theme::R_WIDGET, theme::bg3().gamma_multiply(on));
         icons::paint(
             ui.painter(),
-            rect.shrink(8.0),
+            Rect::from_center_size(rect.center(), Vec2::splat(14.0)),
             self.icon,
             mix(theme::text3(), theme::text(), on),
         );
@@ -321,6 +351,7 @@ pub fn icon_for_label(label: &str) -> Option<Icon> {
     let l = label.to_ascii_lowercase();
     let first = l.split_whitespace().next().unwrap_or("");
     Some(match first {
+        "back" => Icon::Back,
         "new" | "add" | "create" => Icon::Plus,
         "review" => Icon::Review,
         "task" => Icon::Tasks,
@@ -376,6 +407,15 @@ impl<'a> Badge<'a> {
     pub fn dot(mut self) -> Self {
         self.dot = true;
         self
+    }
+
+    /// How wide one saying `text` is.
+    pub fn width(ui: &Ui, text: &str) -> f32 {
+        let font = theme::ui_font(11.5);
+        let g = ui
+            .painter()
+            .layout_no_wrap(text.to_owned(), font, theme::text());
+        g.size().x + 16.0
     }
 }
 
@@ -571,13 +611,80 @@ pub fn alert(ui: &mut Ui, tone: Tone, text: &str) {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let (r, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
-                icons::paint(ui.painter(), r, Icon::Bug, tone.fg());
+                let icon = match tone {
+                    Tone::Success => Icon::Check,
+                    Tone::Info | Tone::Neutral => Icon::Comment,
+                    _ => Icon::Bug,
+                };
+                icons::paint(ui.painter(), r, icon, tone.fg());
                 ui.add(egui::Label::new(RichText::new(text).color(tone.fg())).wrap());
             });
         });
 }
 
 // --- Inputs ----------------------------------------------------------------------------
+
+/// What a check box shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Check {
+    Off,
+    /// Some of what it stands for is checked: a dash.
+    Partly,
+    On,
+}
+
+impl From<bool> for Check {
+    fn from(on: bool) -> Self {
+        if on { Check::On } else { Check::Off }
+    }
+}
+
+/// The side of a check box.
+pub const CHECK_SIDE: f32 = 18.0;
+
+/// Paints the box of a check box around `center`, `hover` from 0 to 1. Its fill is animated
+/// under `id`. Returns where it is.
+pub fn check_box(ui: &Ui, id: Id, center: Pos2, state: Check, hover: f32) -> Rect {
+    let t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("check"), state != Check::Off, MOTION);
+    let b = Rect::from_center_size(center, Vec2::splat(CHECK_SIDE));
+    let p = ui.painter();
+    p.rect_filled(
+        b,
+        5.0,
+        mix(mix(theme::bg2(), theme::bg3(), hover), theme::accent(), t),
+    );
+    let edge = mix(theme::line_hi(), theme::text3(), hover);
+    p.rect_stroke(
+        b,
+        5.0,
+        Stroke::new(1.5, mix(edge, theme::accent(), t)),
+        StrokeKind::Inside,
+    );
+    if t > 0.0 {
+        let a = b.left_top();
+        let st = Stroke::new(2.0, theme::bg0().gamma_multiply(t));
+        if state == Check::Partly {
+            p.line_segment([a + vec2(5.0, 9.0), a + vec2(13.0, 9.0)], st);
+        } else {
+            let pts = [a + vec2(4.5, 9.5), a + vec2(7.8, 12.6), a + vec2(13.8, 5.5)];
+            p.line_segment([pts[0], pts[1]], st);
+            p.line_segment([pts[1], pts[2]], st);
+        }
+    }
+    b
+}
+
+/// A check box that fills the table cell `ui` is, margin included, so that a click beside the box is not one on the
+/// row. `id` is what it stands for.
+pub fn check_cell(ui: &Ui, id: Id, state: Check) -> Response {
+    let at = ui.max_rect();
+    let resp = ui.interact(ui.clip_rect(), id, Sense::click());
+    let hover = hover_t(ui, &resp);
+    check_box(ui, id, at.center(), state, hover);
+    resp.on_hover_cursor(CursorIcon::PointingHand)
+}
 
 /// A check box: rounded square that fills (animated) with a tick; the label is clickable.
 pub struct Checkbox<'a> {
@@ -590,12 +697,20 @@ impl<'a> Checkbox<'a> {
     pub fn new(on: &'a mut bool, label: &'a str) -> Self {
         Checkbox { on, label }
     }
+
+    /// The width one labelled `label` takes on one line.
+    pub fn width(ui: &Ui, label: &str) -> f32 {
+        let text =
+            ui.painter()
+                .layout_no_wrap(label.to_owned(), theme::ui_font(13.0), Color32::WHITE);
+        18.0 + 8.0 + text.size().x
+    }
 }
 
 impl Widget for Checkbox<'_> {
     #[allow(clippy::many_single_char_names)]
     fn ui(self, ui: &mut Ui) -> Response {
-        const SIDE: f32 = 18.0;
+        const SIDE: f32 = CHECK_SIDE;
         const ROW: f32 = 22.0;
         let g = (!self.label.is_empty()).then(|| {
             let room = (ui.max_rect().width() - SIDE - 8.0).max(80.0);
@@ -614,41 +729,11 @@ impl Widget for Checkbox<'_> {
             *self.on = !*self.on;
             resp.mark_changed();
         }
-        let t = ui
-            .ctx()
-            .animate_bool_with_time(resp.id.with("check"), *self.on, MOTION);
         let hover = hover_t(ui, &resp);
-        let b = Rect::from_center_size(
-            // Beside the label's first line.
-            pos2(rect.left() + SIDE / 2.0, rect.top() + ROW / 2.0),
-            Vec2::splat(SIDE),
-        );
+        // Beside the label's first line.
+        let center = pos2(rect.left() + SIDE / 2.0, rect.top() + ROW / 2.0);
+        let b = check_box(ui, resp.id, center, Check::from(*self.on), hover);
         let p = ui.painter();
-        p.rect_filled(
-            b,
-            5.0,
-            mix(mix(theme::bg2(), theme::bg3(), hover), theme::accent(), t),
-        );
-        p.rect_stroke(
-            b,
-            5.0,
-            Stroke::new(
-                1.5,
-                mix(
-                    mix(theme::line_hi(), theme::text3(), hover),
-                    theme::accent(),
-                    t,
-                ),
-            ),
-            StrokeKind::Inside,
-        );
-        if t > 0.0 {
-            let a = b.left_top();
-            let pts = [a + vec2(4.5, 9.5), a + vec2(7.8, 12.6), a + vec2(13.8, 5.5)];
-            let st = Stroke::new(2.0, theme::bg0().gamma_multiply(t));
-            p.line_segment([pts[0], pts[1]], st);
-            p.line_segment([pts[1], pts[2]], st);
-        }
         if let Some(g) = g {
             p.galley(
                 pos2(b.right() + 8.0, rect.center().y - g.size().y / 2.0),
@@ -656,6 +741,62 @@ impl Widget for Checkbox<'_> {
                 theme::text(),
             );
         }
+        resp.on_hover_cursor(CursorIcon::PointingHand)
+    }
+}
+
+/// An entry of a menu, as wide as the menu.
+pub struct MenuEntry<'a> {
+    pub label: &'a str,
+    pub color: Color32,
+    /// Whether it is checked; `None` leaves no room for the mark.
+    pub checked: Option<bool>,
+}
+
+impl MenuEntry<'_> {
+    const PAD: f32 = 10.0;
+
+    fn galley(&self, ui: &Ui) -> std::sync::Arc<egui::Galley> {
+        let font = theme::ui_font(13.0);
+        ui.painter()
+            .layout_no_wrap(self.label.to_owned(), font, self.color)
+    }
+
+    fn mark(&self) -> f32 {
+        if self.checked.is_some() { 20.0 } else { 0.0 }
+    }
+
+    /// The least width it takes.
+    pub fn width(&self, ui: &Ui) -> f32 {
+        self.galley(ui).size().x + self.mark() + 2.0 * Self::PAD
+    }
+}
+
+impl Widget for MenuEntry<'_> {
+    fn ui(self, ui: &mut Ui) -> Response {
+        const PAD: f32 = MenuEntry::PAD;
+        let galley = self.galley(ui);
+        let mark = self.mark();
+        let w = self.width(ui).max(ui.available_width());
+        let (rect, resp) = ui.allocate_exact_size(vec2(w, 28.0), Sense::click());
+        let on = self.checked == Some(true);
+        resp.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, self.label)
+        });
+        let p = ui.painter();
+        if resp.hovered() || resp.has_focus() {
+            p.rect_filled(rect, theme::R_WIDGET, theme::bg3());
+        }
+        if on {
+            let at = pos2(rect.left() + PAD + 6.0, rect.center().y);
+            let at = Rect::from_center_size(at, Vec2::splat(12.0));
+            icons::paint(p, at, Icon::Check, self.color);
+        }
+        let at = pos2(
+            rect.left() + PAD + mark,
+            rect.center().y - galley.size().y / 2.0,
+        );
+        p.galley(at, galley, self.color);
         resp.on_hover_cursor(CursorIcon::PointingHand)
     }
 }
@@ -686,12 +827,14 @@ pub fn text_field(
     password: bool,
     width: f32,
 ) -> Response {
-    let id = ui.next_auto_id();
+    // Not the id of the room allocated below: that takes no keys, so egui would take them from
+    // the field again on every frame.
+    let id = ui.next_auto_id().with("field");
     let focused = ui.ctx().memory(egui::Memory::focused) == Some(id);
     let glow = ui
         .ctx()
         .animate_bool_with_time(id.with("glow"), focused, MOTION);
-    let (rect, _) = ui.allocate_exact_size(vec2(width, 32.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(vec2(width, finger(ui, 32.0)), Sense::hover());
     ui.painter()
         .rect_filled(rect, theme::R_WIDGET, theme::bg1());
     ui.painter().rect_stroke(
@@ -700,7 +843,7 @@ pub fn text_field(
         Stroke::new(1.0, mix(theme::line_hi(), theme::text2(), glow)),
         StrokeKind::Inside,
     );
-    ui.put(
+    let resp = ui.put(
         text_line(ui, rect.shrink2(vec2(10.0, 0.0))),
         egui::TextEdit::singleline(buf)
             .id(id)
@@ -708,7 +851,12 @@ pub fn text_field(
             .hint_text(hint)
             .password(password)
             .desired_width(f32::INFINITY),
-    )
+    );
+    // What is next in the row comes after the field, not after its text.
+    if ui.layout().is_horizontal() {
+        ui.advance_cursor_after_rect(rect);
+    }
+    resp
 }
 
 /// The most of a [`text_area`] that shows at once, in points; the rest scrolls.
@@ -749,6 +897,42 @@ pub fn segmented(
     items: &[(String, Option<String>, Option<Tone>)],
     selected: Option<usize>,
 ) -> Option<usize> {
+    segments(ui, id, items, selected).0
+}
+
+/// [`segmented`] for a narrow screen: what does not fit scrolls sideways, the selected one
+/// into view. The place it has when it scrolls.
+pub fn segmented_scrolling(
+    ui: &mut Ui,
+    id: egui::Id,
+    items: &[(String, Option<String>, Option<Tone>)],
+    selected: Option<usize>,
+) -> (Option<usize>, Option<Rect>) {
+    let shown = egui::ScrollArea::horizontal()
+        .id_salt(id)
+        .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+        .show(ui, |ui| {
+            let (clicked, on) = segments(ui, id, items, selected);
+            let seen = id.with("seen");
+            if ui.data(|d| d.get_temp::<Option<usize>>(seen)) != Some(selected) {
+                ui.data_mut(|d| d.insert_temp(seen, selected));
+                if let Some(on) = on {
+                    ui.scroll_to_rect(on.expand2(vec2(40.0, 0.0)), None);
+                }
+            }
+            clicked
+        });
+    let more = shown.content_size.x > shown.inner_rect.width() + 1.0;
+    (shown.inner, more.then_some(shown.inner_rect))
+}
+
+/// What was tapped, and where the selected one is.
+fn segments(
+    ui: &mut Ui,
+    id: egui::Id,
+    items: &[(String, Option<String>, Option<Tone>)],
+    selected: Option<usize>,
+) -> (Option<usize>, Option<Rect>) {
     let mut clicked = None;
     let mut rects = Vec::new();
     let row = ui.horizontal(|ui| {
@@ -774,8 +958,10 @@ pub fn segmented(
                     .x
                     + 16.0
             });
-            let (rect, resp) =
-                ui.allocate_exact_size(vec2(g.size().x + 20.0 + bw, 34.0), Sense::click());
+            let (rect, resp) = ui.allocate_exact_size(
+                vec2(g.size().x + 20.0 + bw, finger(ui, 34.0)),
+                Sense::click(),
+            );
             let hover = hover_t(ui, &resp);
             let color = if on {
                 tone.map_or(theme::text(), Tone::fg)
@@ -820,7 +1006,8 @@ pub fn segmented(
         full.bottom(),
         Stroke::new(1.0, theme::line()),
     );
-    if let Some(r) = selected.and_then(|i| rects.get(i)) {
+    let on = selected.and_then(|i| rects.get(i)).copied();
+    if let Some(r) = on {
         let ctx = ui.ctx();
         let x0 = ctx.animate_value_with_time(id.with("u0"), r.left() + 8.0, GLIDE_SECS);
         let x1 = ctx.animate_value_with_time(id.with("u1"), r.right() - 8.0, GLIDE_SECS);
@@ -830,7 +1017,7 @@ pub fn segmented(
             theme::accent(),
         );
     }
-    clicked
+    (clicked, on)
 }
 
 /// A key/value list: muted keys in a column, values beside them. Times read as ages (the

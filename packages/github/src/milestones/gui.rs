@@ -3,14 +3,29 @@
 use vett_sdk::egui::{FontId, Frame, Margin, ProgressBar, RichText, Stroke, Ui};
 use vett_sdk::gui::style::{self, DARK, tone};
 
-use super::view::Progress;
+use super::view::{Number, Progress};
 
 /// The points it needs.
 pub(super) const HEIGHT: u16 = 116;
 
-pub(super) fn draw(ui: &mut Ui, p: &Progress) {
+/// ... and on a phone, where two are beside each other.
+pub(super) const PHONE_HEIGHT: u16 = 2 * HEIGHT;
+
+pub(super) fn draw(ui: &mut Ui, p: &Progress, phone: bool) {
     ui.spacing_mut().item_spacing.x = 10.0;
-    ui.columns(p.numbers.len() + 1, |columns| {
+    if phone {
+        let (above, below) = p.numbers.split_at(2);
+        tiles(ui, above, None);
+        ui.add_space(4.0);
+        tiles(ui, below, Some(p));
+    } else {
+        tiles(ui, &p.numbers, Some(p));
+    }
+}
+
+/// A line of `numbers`, then how much of `done` is.
+fn tiles(ui: &mut Ui, numbers: &[Number], done: Option<&Progress>) {
+    ui.columns(numbers.len() + usize::from(done.is_some()), |columns| {
         let tile = |ui: &mut Ui, title: &str, value: &str, color, more: &mut dyn FnMut(&mut Ui)| {
             Frame::new()
                 .fill(DARK.bg2)
@@ -25,7 +40,7 @@ pub(super) fn draw(ui: &mut Ui, p: &Progress) {
                     more(ui);
                 });
         };
-        for (ui, n) in columns.iter_mut().zip(&p.numbers) {
+        for (ui, n) in columns.iter_mut().zip(numbers) {
             let color = tone(n.tone.unwrap_or_default());
             tile(ui, n.title, &n.value, color, &mut |ui| {
                 if !n.about.is_empty() {
@@ -34,7 +49,7 @@ pub(super) fn draw(ui: &mut Ui, p: &Progress) {
                 }
             });
         }
-        if let Some(ui) = columns.last_mut() {
+        if let Some((ui, p)) = columns.last_mut().zip(done) {
             tile(ui, "progress", &p.percent(), DARK.text, &mut |ui| {
                 #[allow(clippy::cast_possible_truncation, reason = "0 to 1")]
                 let bar = ProgressBar::new(p.done as f32);

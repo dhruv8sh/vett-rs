@@ -15,6 +15,7 @@ pub(crate) mod settings;
 pub(crate) mod setup;
 pub(crate) mod system;
 pub(crate) mod tasks;
+pub(crate) mod workflows;
 pub(crate) mod worktrees;
 
 use std::path::Path;
@@ -70,6 +71,7 @@ pub fn app(state: AppState) -> Router {
         .route(routes::FORGE_PRS, get(forge::prs))
         .route(routes::FORGE_PRS_STREAM, get(forge::prs_stream))
         .route(routes::FORGE_ISSUES, get(forge::issues))
+        .route(routes::FORGE_ISSUE_SHOW, get(forge::issue))
         .route(routes::FORGE_ISSUE_GRAPH, get(issue_graph::graph))
         .route(routes::FORGE_ISSUE_PLAN, get(issue_graph::plan))
         .route(routes::FORGE_MILESTONES, get(forge::milestones))
@@ -89,6 +91,7 @@ pub fn app(state: AppState) -> Router {
         .route(routes::FORGE_ITEM_STATUS, post(forge::set_status))
         .merge(worktrees::routes())
         .merge(milestones::routes())
+        .merge(workflows::routes())
         .route(routes::IDENTITY, post(setup::identity))
         .route(routes::EVENTS, get(events::stream))
         .route(routes::TASKS, get(tasks::list).post(tasks::create))
@@ -215,7 +218,9 @@ pub(crate) async fn resolve_scope_in(
     }
 }
 
-async fn add_version_header(mut response: axum::response::Response) -> axum::response::Response {
+pub(crate) async fn add_version_header(
+    mut response: axum::response::Response,
+) -> axum::response::Response {
     let headers = response.headers_mut();
     headers.insert(
         "x-vett-version",

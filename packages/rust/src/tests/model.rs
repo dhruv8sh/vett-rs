@@ -11,6 +11,7 @@ use vett_ui as ui;
 
 use super::config::{self, Report};
 use super::junit::{self, Attempt, Case};
+use super::view::tone;
 
 /// The most `fs.read` gives.
 const MAX_READ: u64 = 8 * 1024 * 1024;
@@ -29,6 +30,7 @@ pub(super) fn tab() -> Value {
     let text = |key| ui::field(key, "text", json!({ "text": true }));
     json!({
         "title": "Tests",
+        "surfaces": ui::EVERYWHERE,
         "icon": "check",
         "position": 41,
         "key": "id",
@@ -190,6 +192,22 @@ fn message(a: &Attempt) -> String {
     )
 }
 
+/// A test's own name and the modules it is in, for a phone's card: a long path would push the
+/// name off it.
+fn parted(name: &str) -> (&str, &str) {
+    // Nothing after the last `::` of a name with spaces or arguments is sure to be the name.
+    match name.rsplit_once("::") {
+        Some((module, own)) if !own.is_empty() && !name.contains(char::is_whitespace) => {
+            (own, module)
+        }
+        _ => (name, ""),
+    }
+}
+
+fn card_outcome(outcome: &str) -> Value {
+    json!({ "text": outcome, "tone": tone(outcome) })
+}
+
 /// A report in a workspace.
 struct Source<'a> {
     project: &'a str,
@@ -212,6 +230,7 @@ impl Source<'_> {
         let name = plain(&case.name);
         let binary = plain(&case.binary);
         let krate = binary.split("::").next().unwrap_or_default();
+        let (own, module) = parted(&name);
         ui::prune(json!({
             "id": format!("{}#{binary}#{name}", self.path()),
             "outcome": outcome,
@@ -230,6 +249,9 @@ impl Source<'_> {
             "cwd": self.root.display().to_string(),
             // A name that had to be cleaned is not the test's.
             "runnable": name == case.name && binary == case.binary && runnable(&name, &binary),
+            "card_outcome": card_outcome(outcome),
+            "card_name": own,
+            "card_from": module,
         }))
     }
 
@@ -280,6 +302,9 @@ fn unreadable(project: &str, path: &str, why: &str) -> Value {
         "message": plain(why),
         "report": path,
         "runnable": false,
+        "card_outcome": card_outcome("unreadable"),
+        "card_name": name.to_string_lossy(),
+        "card_from": ui::tilde(path),
     })
 }
 
@@ -516,6 +541,13 @@ mod tests {
         ] {
             assert_eq!(plain(from), to, "{from:?}");
         }
+    }
+
+    #[test]
+    fn a_card_is_named_by_the_test_not_its_modules() {
+        assert_eq!(parted("a::b::works"), ("works", "a::b"));
+        assert_eq!(parted("works"), ("works", ""));
+        assert_eq!(parted("case a::b is c::d"), ("case a::b is c::d", ""));
     }
 
     #[test]

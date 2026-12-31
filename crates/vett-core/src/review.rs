@@ -173,6 +173,10 @@ pub struct ReviewDraft {
     pub comments: Vec<DraftComment>,
 }
 
+fn default_agent() -> String {
+    crate::agents::DEFAULT.to_string()
+}
+
 /// Most agents one review may split its pull request among.
 pub const MAX_AGENTS: u32 = 8;
 
@@ -607,6 +611,9 @@ pub fn strip_frontmatter(text: &str) -> &str {
 /// What the review agent is given.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReviewSpec {
+    /// The agent that reviews, by its name in the [catalog](crate::agents).
+    #[serde(default = "default_agent")]
+    pub agent: String,
     /// A detached worktree checked out at `head_rev`. Its contents are untrusted.
     pub cwd: PathBuf,
     /// A directory outside `cwd` the agent may create for files it hands the reviewer (the

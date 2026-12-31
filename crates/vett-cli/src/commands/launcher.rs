@@ -31,7 +31,7 @@ async fn list(ctx: &Ctx) -> CmdResult {
     let config = Config::load_user(&ctx.paths)
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("{e:#}")))?;
     let settings = apps::settings(ctx, None).await;
-    let env = super::launch::build_env(ctx, settings.as_ref(), &config);
+    let env = super::launch::build_env(settings.as_ref(), &config);
     let registry = vett_launch::launchers::default_registry();
     let mut items = Vec::new();
     for launcher in registry.list() {

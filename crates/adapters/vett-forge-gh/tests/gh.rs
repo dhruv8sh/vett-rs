@@ -1753,6 +1753,33 @@ mod review_threads {
     }
 
     #[test]
+    fn what_reviewers_wrote_and_nobody_resolved() {
+        use vett_forge_gh::args::pr_feedback_args;
+        use vett_forge_gh::parse::parse_pr_feedback;
+        let args = pr_feedback_args(&repo(), 5);
+        assert_eq!(args[args.len() - 1], "number=5");
+        let json = r#"{"data": {"repository": {"pullRequest": {
+            "reviews": {"pageInfo": {"hasPreviousPage": false}, "nodes": [
+                {"author": {"login": "ana"}, "state": "CHANGES_REQUESTED", "body": "Add a test"},
+                {"author": null, "state": "COMMENTED", "body": ""}]},
+            "reviewThreads": {"pageInfo": {"hasPreviousPage": true}, "nodes": [
+                {"isResolved": true, "path": "a.rs", "line": 1, "comments": {"nodes": []}},
+                {"isResolved": false, "path": "b.rs", "line": null, "comments": {"nodes": [
+                    {"author": null, "body": "Why?"}]}}]}
+        }}}}"#;
+        let found = parse_pr_feedback(json).unwrap();
+        assert_eq!(found.reviews.len(), 1);
+        assert_eq!(found.reviews[0].body, "Add a test");
+        assert_eq!(found.unresolved.len(), 1);
+        assert_eq!(found.unresolved[0].path, "b.rs");
+        assert_eq!(found.unresolved[0].comments[0].author, "ghost");
+        assert!(found.more);
+        let none = r#"{"data": {"repository": {"pullRequest": null}}}"#;
+        let err = parse_pr_feedback(none).unwrap_err();
+        assert_eq!(err.kind, PortErrorKind::NotFound);
+    }
+
+    #[test]
     fn review_threads_of_a_missing_repository_are_not_found() {
         let err = parse_unresolved_threads(r#"{"data": {"repository": null}}"#).unwrap_err();
         assert_eq!(err.kind, PortErrorKind::NotFound);
@@ -2004,6 +2031,9 @@ fn classifies_rate_limits_by_api() {
     let graphql = classify_failure("GraphQL: API rate limit exceeded for user ID 1.");
     assert_eq!(graphql.kind, PortErrorKind::RateLimited);
     assert!(graphql.message.contains("GraphQL"));
+    // What `gh api graphql` prints: without the name of the API.
+    let bare = classify_failure("gh: API rate limit already exceeded for user ID 1.");
+    assert_eq!(bare.message, graphql.message);
     let rest = classify_failure("gh: API rate limit exceeded for user ID 1. (HTTP 403)");
     assert!(rest.message.contains("REST"));
     let secondary = classify_failure("You have exceeded a secondary rate limit.");

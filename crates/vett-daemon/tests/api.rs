@@ -36,6 +36,7 @@ pub struct Harness {
     pub releases: Arc<vett_testkit::fakes::FakeReleases>,
     /// The fake runner of each configured remote, by name.
     pub remotes: Remotes,
+    pub steps: Arc<vett_testkit::fakes::FakeSteps>,
 }
 
 type Remotes = Arc<std::sync::Mutex<std::collections::HashMap<String, Arc<FakeRemoteRunner>>>>;
@@ -79,9 +80,12 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
     let remotes = Remotes::default();
     let processes = Arc::new(vett_testkit::fakes::FakeProcesses::default());
     let releases = Arc::new(vett_testkit::fakes::FakeReleases::default());
+    let steps = Arc::new(vett_testkit::fakes::FakeSteps::default());
     let ports = Ports {
         store: store.clone(),
         tasks: store.clone(),
+        workflows: store.clone(),
+        steps: Some(steps.clone()),
         builds: store.clone(),
         reviews: store.clone(),
         agent: locator,
@@ -128,6 +132,7 @@ pub fn harness_with_agent(config: Config, locator: Option<Arc<dyn AgentLocator>>
         clock,
         releases,
         remotes,
+        steps,
     }
 }
 
@@ -893,7 +898,7 @@ async fn task_lifecycle_over_http() {
     assert_eq!(task["slug"], "fix-login");
     assert_eq!(task["project"], "widget");
     assert_eq!(task["status"], "planned");
-    assert_eq!(task["branch"], "vett/fix-login");
+    assert_eq!(task["branch"], "fix/login");
     assert_eq!(task["owned_paths"], json!(["src/**"]));
     assert!(
         task["worktree"]
@@ -1773,10 +1778,10 @@ async fn pending_reviews_start_every_old_enough_request() {
 #[tokio::test]
 async fn without_an_agent_the_daemon_serves_but_starting_reviews_is_dependency_missing() {
     use vett_core::ports::ReviewStore;
-    use vett_daemon::agent::{MissingAgent, missing_claude};
+    use vett_daemon::agent::{MissingAgent, missing};
     let h = harness_with_agent(
         Config::default(),
-        Some(Arc::new(MissingAgent(missing_claude(None)))),
+        Some(Arc::new(MissingAgent(missing("claude", None)))),
     );
     h.with_review_request().await;
     let (status, requests) = call(&h.app, "GET", "/v1/reviews/requests", None).await;
@@ -2558,6 +2563,34 @@ mod milestones_and_labels {
     }
 
     #[tokio::test]
+    async fn an_issue_with_its_text_and_comments() {
+        let h = world().await;
+        let comment = |author: &str, body: &str| vett_core::forge::IssueComment {
+            author: author.into(),
+            body: body.into(),
+        };
+        h.forge
+            .add_issue_comment("acme/widget", 1613, comment("bob", "Since v2."));
+        h.forge
+            .add_issue_comment("acme/widget", 1613, comment("eve", "Same here."));
+        let show = |repo: &str, n: u32| format!("/v1/forge/issues/show?repo={repo}&number={n}");
+        let (status, body) = call(&h.app, "GET", &show("acme%2Fwidget", 1613), None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["body"], "It crashes.");
+        assert_eq!(
+            body["comments"],
+            json!([
+                {"author": "bob", "body": "Since v2."},
+                {"author": "eve", "body": "Same here."},
+            ])
+        );
+        for (repo, n) in [("acme%2Fwidget", 99), ("nobody%2Fhere", 1613)] {
+            let (status, _) = call(&h.app, "GET", &show(repo, n), None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{repo}#{n}");
+        }
+    }
+
+    #[tokio::test]
     async fn milestone_items_route() {
         let h = world().await;
         let (status, body) = call(
@@ -3027,10 +3060,10 @@ async fn suggest_base_gathers_the_context_and_validates_the_pick() {
 
 #[tokio::test]
 async fn suggest_base_without_claude_is_dependency_missing() {
-    use vett_daemon::agent::{MissingAgent, missing_claude};
+    use vett_daemon::agent::{MissingAgent, missing};
     let h = harness_with_agent(
         Config::default(),
-        Some(Arc::new(MissingAgent(missing_claude(None)))),
+        Some(Arc::new(MissingAgent(missing("claude", None)))),
     );
     h.register("/src/widget", "acme/widget").await;
     let (status, body) = call(
@@ -3278,7 +3311,7 @@ mod authoring {
         assert_eq!(status, StatusCode::OK, "{body}");
         h.vcs.set_comparison(
             "/src/widget",
-            "vett/42-fix",
+            "feat/42-fix",
             Comparison {
                 base_rev: "b".into(),
                 ahead: 1,
@@ -3295,7 +3328,7 @@ mod authoring {
             number: 5,
             state: vett_core::forge::ItemState::Open,
             is_draft: false,
-            head_ref: "vett/42-fix".into(),
+            head_ref: "feat/42-fix".into(),
             head_sha: "abc".into(),
             mergeable: vett_core::forge::MergeState::Mergeable,
             checks,
@@ -3519,6 +3552,11 @@ mod notifications {
                 json!({"repo": "acme/widget", "number": 10, "title": "y"}),
             ),
             (
+                EventKind::WorkflowRunSettled,
+                "notifications.workflow",
+                json!({"task": "fix-login", "state": "waiting", "says": "Push?"}),
+            ),
+            (
                 EventKind::CostCap,
                 "notifications.cost_cap",
                 json!({"level": "warn", "cap": "5.00", "spent": "4.00"}),
@@ -3538,7 +3576,7 @@ mod notifications {
         assert_eq!(emit(&h, EventKind::BuildSucceeded, ok.clone()).await, 0);
         set(&h, "notifications.build_success", json!(true)).await;
         assert_eq!(emit(&h, EventKind::BuildSucceeded, ok).await, 1);
-        assert_eq!(h.notifier.sent().len(), 8);
+        assert_eq!(h.notifier.sent().len(), 9);
         assert_eq!(
             h.notifier.titles()[0],
             "vett: review drafted — acme/widget#7"
@@ -4354,7 +4392,7 @@ async fn worktree_fixture(h: &Harness) -> (tempfile::TempDir, std::path::PathBuf
         &root_s,
         vec![
             worktree(&root_s, Some("main")),
-            worktree(&task_path.display().to_string(), Some("vett/fix-login")),
+            worktree(&task_path.display().to_string(), Some("fix/login")),
             worktree(&stray.display().to_string(), Some("stray")),
             worktree(&base.join("gone").display().to_string(), Some("gone")),
         ],
@@ -4942,7 +4980,7 @@ async fn a_task_from_an_issue_carries_it_into_its_launch_plan() {
     .await;
     assert_eq!(status, StatusCode::OK, "{task}");
     assert_eq!(task["slug"], "login-fails-on-safari");
-    assert_eq!(task["branch"], "vett/login-fails-on-safari");
+    assert_eq!(task["branch"], "feat/login-fails-on-safari");
     assert_eq!(task["issue"], 42);
 
     let (status, plan) = call(
@@ -5703,4 +5741,200 @@ async fn focus_groups_are_kept_changed_and_announced() {
     assert_eq!(s, StatusCode::NOT_FOUND);
     let (_, b) = call(&h.app, "GET", "/v1/focus-groups", None).await;
     assert_eq!(b.as_array().unwrap().len(), 1);
+}
+
+mod workflows {
+    use vett_core::ports::Store;
+
+    use super::*;
+
+    fn step(id: &str) -> Value {
+        json!({"id": id, "title": "Look", "goal": "look around", "needs": [], "writes": false,
+            "kind": "agent"})
+    }
+
+    async fn post(h: &Harness, uri: &str, body: Value) -> (StatusCode, Value) {
+        call(&h.app, "POST", uri, Some(body)).await
+    }
+
+    /// A task of a project that is a real directory: its settings are read from there.
+    async fn task() -> (Harness, tempfile::TempDir) {
+        let (h, dir) = (harness(), tempfile::tempdir().unwrap());
+        let root = dir.path().to_str().unwrap();
+        h.register(root, "acme/widget").await;
+        let new = json!({"name": "Fix login", "cwd": root});
+        let (status, task) = post(&h, "/v1/tasks", new).await;
+        assert_eq!(status, StatusCode::OK, "{task}");
+        (h, dir)
+    }
+
+    /// Waits until a step of `run` runs.
+    async fn works(h: &Harness, run: &Value) {
+        let uri = format!("/v1/workflow-runs/{}", run["id"].as_str().unwrap());
+        for _ in 0..500 {
+            if !h.steps.running().is_empty() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("no step runs: {}", call(&h.app, "GET", &uri, None).await.1);
+    }
+
+    /// The run once it is in `state`.
+    async fn reaches(h: &Harness, id: &str, state: &str) -> Value {
+        let uri = format!("/v1/workflow-runs/{id}");
+        for _ in 0..500 {
+            let (_, run) = call(&h.app, "GET", &uri, None).await;
+            if run["state"] == state {
+                return run;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        panic!("it never was {state}");
+    }
+
+    #[tokio::test]
+    async fn are_saved_changed_and_deleted() {
+        let h = harness();
+        let body = json!({"name": "look", "graph": {"nodes": [step("a")]}});
+        let (status, saved) = post(&h, "/v1/workflows", body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["graph"]["nodes"][0]["goal"], "look around");
+        let (status, _) = post(&h, "/v1/workflows", body).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let bad = json!({"name": "bad", "graph": {"nodes": []}});
+        let (status, e) = post(&h, "/v1/workflows", bad).await;
+        assert!(status.is_client_error());
+        assert!(e["error"]["message"].as_str().unwrap().contains("no steps"));
+
+        let uri = format!("/v1/workflows/{}", saved["id"].as_str().unwrap());
+        let changed = json!({"name": "look twice", "graph": {"nodes": [step("a"), step("b")]}});
+        let (_, changed) = call(&h.app, "PUT", &uri, Some(changed)).await;
+        assert_eq!(changed["name"], "look twice");
+        let (_, all) = call(&h.app, "GET", "/v1/workflows", None).await;
+        assert_eq!(all, json!([changed]));
+        let (_, gone) = call(&h.app, "DELETE", &uri, None).await;
+        assert_eq!(gone, changed);
+        for (method, uri) in [("GET", uri.as_str()), ("GET", "/v1/workflows/nonsense")] {
+            let (status, _) = call(&h.app, method, uri, None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+    }
+
+    #[tokio::test]
+    async fn run_only_once_approved_and_are_steered_by_a_person() {
+        let (h, _dir) = task().await;
+        let new = json!({"graph": {"nodes": [step("a")]}});
+        let (status, run) = post(&h, "/v1/tasks/fix-login/workflow-runs", new).await;
+        assert_eq!(status, StatusCode::OK, "{run}");
+        assert_eq!(
+            (&run["state"], &run["task"]),
+            (&json!("draft"), &json!("fix-login"))
+        );
+        assert_eq!(h.steps.started().len(), 0);
+        let id = run["id"].as_str().unwrap();
+        let uri = format!("/v1/workflow-runs/{id}");
+        let edit = json!({"do": "edit", "graph": {"nodes": [step("b")]}});
+        let (_, run) = post(&h, &uri, edit).await;
+        assert_eq!(run["graph"]["nodes"][0]["id"], "b");
+        let (_, run) = post(&h, &uri, json!({"do": "approve", "cost_cap_usd": 5.0})).await;
+        assert_eq!(
+            (&run["state"], &run["cost_cap_usd"]),
+            (&json!("running"), &json!(5.0))
+        );
+        works(&h, &run).await;
+        let (_, now) = call(&h.app, "GET", "/v1/workflow-progress", None).await;
+        assert_eq!(
+            (&now[0]["run"], &now[0]["task"]),
+            (&json!(id), &json!("fix-login"))
+        );
+        let step = &now[0]["steps"][0];
+        assert_eq!(step["live"]["latest"], "> Bash make in s1", "{now}");
+        let ask = json!({"status": "blocked", "summary": "", "question": "Where?"});
+        h.steps.end("Look", Ok(ask), Some(0.25));
+        let run = reaches(&h, id, "waiting").await;
+        assert_eq!(run["nodes"]["b"]["reason"], "Where?");
+        assert_eq!(run["nodes"]["b"]["attempts"][0]["session"], "s1");
+        assert_eq!(run["cost_usd"], 0.25);
+        let (_, now) = call(&h.app, "GET", "/v1/workflow-progress", None).await;
+        assert_eq!(now[0]["steps"][0]["reason"], "Where?");
+        assert!(now[0]["steps"][0].get("live").is_none());
+        let (_, run) = post(&h, &uri, json!({"do": "pass_node", "node": "b"})).await;
+        assert_eq!(run["state"], "done");
+        let (status, _) = post(&h, &uri, json!({"do": "cancel"})).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+
+        let list = |q: &str| format!("/v1/workflow-runs?{q}");
+        let (_, all) = call(&h.app, "GET", &list("task=fix-login"), None).await;
+        assert_eq!(all.as_array().unwrap().len(), 1);
+        let (_, none) = call(&h.app, "GET", &list("task=other"), None).await;
+        assert_eq!(none, json!([]));
+        let events = h.store.events_since(0, 1000).await.unwrap();
+        let changed = events
+            .iter()
+            .filter(|e| e.kind.as_str() == "workflow.run_changed");
+        let changed: Vec<_> = changed.collect();
+        assert!(changed.len() >= 5);
+        assert_eq!(changed[0].payload, json!({"run": id}));
+    }
+
+    #[tokio::test]
+    async fn are_suggested_from_a_prompt_alone_as_long_as_someone_waits() {
+        let (h, _dir) = task().await;
+        let running = async |n: usize| {
+            for _ in 0..500 {
+                if h.steps.running().len() == n {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+            panic!("not {n} run: {:?}", h.steps.running());
+        };
+        let app = h.app.clone();
+        let ask = move || {
+            let app = app.clone();
+            let graph = json!({"nodes": [step("a")]});
+            let body = json!({"prompt": "fix bugs", "project": "widget", "graph": graph,
+                "earlier": ["be quick"]});
+            tokio::spawn(
+                async move { call(&app, "POST", "/v1/workflow-suggestions", Some(body)).await },
+            )
+        };
+        let gone = ask();
+        running(1).await;
+        gone.abort();
+        running(0).await;
+        let asked = ask();
+        running(1).await;
+        let by = json!({"agent": "claude", "model": "opus", "effort": "high", "why": "hard"});
+        let mut look = step("a");
+        look["run_by"] = by;
+        let plan = json!({"name": "Fix bugs", "why": "Short.", "nodes": [look]});
+        h.steps.end("plan", Ok(plan.clone()), Some(0.5));
+        let (status, found) = asked.await.unwrap();
+        assert_eq!(status, StatusCode::OK, "{found}");
+        assert_eq!(
+            (&found["name"], &found["cost_usd"]),
+            (&json!("Fix bugs"), &json!(0.5))
+        );
+        assert_eq!(found["graph"]["nodes"][0]["id"], "a");
+    }
+
+    #[tokio::test]
+    async fn are_suggested_at_once_and_planned_after() {
+        let (h, _dir) = task().await;
+        let wish = json!({"wish": "small"});
+        let (_, run) = post(&h, "/v1/tasks/fix-login/workflow-runs", wish).await;
+        assert_eq!(run["state"], "planning");
+        works(&h, &run).await;
+        h.steps.end("plan", Err("not logged in".into()), None);
+        let run = reaches(&h, run["id"].as_str().unwrap(), "failed").await;
+        assert!(run["reason"].as_str().unwrap().contains("not logged in"));
+        let (_, options) = call(&h.app, "GET", "/v1/workflow-options", None).await;
+        assert_eq!(options["agents"][0]["name"], "claude");
+        assert_eq!(options["agents"][0]["can_verify"], true);
+        assert_eq!(options["agents"][1]["can_verify"], false);
+        let (status, _) = post(&h, "/v1/tasks/nope/workflow-runs", json!({})).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+    }
 }

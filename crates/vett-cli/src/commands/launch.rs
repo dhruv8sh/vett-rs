@@ -1,6 +1,6 @@
 //! `vett task launch` and `vett task new --launch`: an interactive Claude Code session for a
 //! task, in a new terminal window. The window is opened here (this process has the desktop
-//! session's environment); the daemon only records the launch.
+//! session's environment) and shows the agent, which runs in the daemon.
 
 use std::io::IsTerminal;
 use std::path::PathBuf;
@@ -42,6 +42,8 @@ struct Launched<'a> {
     /// `@` references attached with `--file`.
     files: Vec<String>,
     pid: Option<u32>,
+    /// The agent's session in the daemon; none for GUI/IDE launchers.
+    session: Option<String>,
     /// Whether the daemon recorded the launch (`task.launched`).
     recorded: bool,
     warnings: Vec<String>,
@@ -85,7 +87,7 @@ pub async fn start(
         return Ok(None);
     }
 
-    let env = build_env(ctx, settings.as_ref(), &config);
+    let env = build_env(settings.as_ref(), &config);
     let tty = std::io::stdin().is_terminal()
         && std::io::stdout().is_terminal()
         && std::io::stderr().is_terminal();
@@ -106,7 +108,7 @@ pub async fn start(
         eprintln!("warning: {w}");
         warnings.push(w.clone());
     }
-    let prompt = with_issue(launch.issue.as_deref(), prompt);
+    let prompt = refs::with_issue(launch.issue.as_deref(), prompt);
     let mode = Mode::parse(&launch.mode).ok_or_else(|| usage("unknown --mode"))?;
     let effective_mode = if launcher.capabilities().supports_mode {
         mode
@@ -139,6 +141,7 @@ pub async fn start(
         effort: launch.effort.clone(),
         model: launch.model.clone(),
         persona: launch.persona.clone(),
+        note: launch.note.clone(),
         env,
     };
     let prepared = launcher.prepare(&input).map_err(|e| launch_error(&e))?;
@@ -150,7 +153,14 @@ pub async fn start(
         &prepared.target,
     )?;
 
-    let outcome = execute_prepared(ctx, prepared).await?;
+    let to = vett_view::Hosting {
+        sessions: ctx.client.sessions(),
+        title: task.slug.clone(),
+        task: Some(task.slug.clone()),
+        project: Some(task.project.clone()),
+        windows: true,
+    };
+    let (outcome, session) = execute_prepared(ctx, prepared, to).await?;
     for w in &outcome.warnings {
         eprintln!("warning: {w}");
     }
@@ -190,6 +200,7 @@ pub async fn start(
             claude: outcome.agent_argv,
             files: attached.iter().map(|a| a.mention.clone()).collect(),
             pid: outcome.pid,
+            session,
             recorded: recorded.is_ok(),
             warnings,
         })
@@ -207,16 +218,20 @@ pub async fn start(
     Ok(None)
 }
 
-/// Runs blocking launcher steps (CLI waits, focus delay, clipboard) off the Tokio worker pool.
+/// Runs blocking launcher steps (CLI waits, focus delay, clipboard) off the Tokio worker pool,
+/// the agent in the daemon: the outcome and the agent's session.
 pub(super) async fn execute_prepared(
     ctx: &Ctx,
     prepared: PreparedLaunch,
-) -> Result<LaunchOutcome, ErrorBody> {
+    to: vett_view::Hosting,
+) -> Result<(LaunchOutcome, Option<String>), ErrorBody> {
     let dir = ctx.paths.data_dir.join("launchers");
-    tokio::task::spawn_blocking(move || prepared.execute(&dir))
+    let done = tokio::task::spawn_blocking(move || vett_view::hosted(prepared, &to, &dir));
+    let (outcome, sessions) = done
         .await
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("launcher task failed: {e}")))?
-        .map_err(|e| launch_error(&e))
+        .map_err(|e| launch_error(&e))?;
+    Ok((outcome, sessions.into_iter().next().map(|s| s.id)))
 }
 
 pub(super) fn resolve_launcher_id(
@@ -224,9 +239,9 @@ pub(super) fn resolve_launcher_id(
     settings: Option<&SettingsDto>,
 ) -> Result<String, ErrorBody> {
     if let (Some(agent), Some(via)) = (&opts.agent, &opts.via) {
-        let conflict = (agent == "claude" && (via == "codex" || via == "vscode-codex"))
-            || (agent == "codex" && (via == "claude" || via == "vscode-claude"));
-        if conflict {
+        // An unknown launcher is reported when it is looked up.
+        let registry = vett_launch::launchers::default_registry();
+        if registry.get(via).is_ok_and(|l| l.agent() != agent) {
             return Err(usage(format!("--agent {agent} conflicts with --via {via}")));
         }
     }
@@ -244,7 +259,7 @@ pub(super) fn resolve_launcher_id(
     {
         return Ok(configured.to_string());
     }
-    Ok("claude".to_string())
+    Ok(vett_launch::launchers::DEFAULT.to_string())
 }
 
 pub(super) fn validate_at_root(launcher_id: &str, at_root: bool) -> Result<(), ErrorBody> {
@@ -278,47 +293,13 @@ pub(super) fn resolve_workspace(
     Ok(None)
 }
 
-pub(super) fn build_env(ctx: &Ctx, settings: Option<&SettingsDto>, config: &Config) -> LaunchEnv {
-    let setting = match settings.and_then(|s| s.get("apps.terminal")) {
-        Some(t) if !(t.source == "global" && t.from_config) => t.as_text().map(str::to_string),
-        _ => config.terminal.command.clone().map(|c| vett_core_quote(&c)),
+pub(super) fn build_env(settings: Option<&SettingsDto>, config: &Config) -> LaunchEnv {
+    let programs = vett_view::Programs {
+        read: true,
+        terminal: config.terminal.command.clone(),
+        agents: config.agents.programs.clone(),
     };
-    let program = vett_launch::apps::terminal_program(setting.as_deref());
-    let (terminal, terminal_error) = match terminal::choose_here(program.as_deref()) {
-        Ok(t) => (Some(t), None),
-        Err(err) => (None, Some(err)),
-    };
-    let vscode_cmd = settings
-        .and_then(|s| s.get("apps.vscode"))
-        .and_then(|s| s.as_text())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| "code".to_string(), str::to_string);
-    let browser_cmd = settings
-        .and_then(|s| s.get("apps.browser"))
-        .and_then(|s| s.as_text())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string);
-
-    LaunchEnv {
-        terminal,
-        terminal_error,
-        script_dir: ctx.paths.data_dir.join("launchers"),
-        claude_bin: config
-            .agents
-            .claude
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("claude")),
-        codex_bin: config
-            .agents
-            .codex
-            .clone()
-            .unwrap_or_else(|| PathBuf::from("codex")),
-        vscode_cmd,
-        browser_cmd,
-        ..LaunchEnv::default()
-    }
+    vett_view::environment(settings, &programs, None)
 }
 
 pub(super) fn launch_error(err: &LaunchError) -> ErrorBody {
@@ -407,24 +388,10 @@ async fn resolve(
             },
         )
         .await?;
-    let mut files = Vec::new();
-    for file in &launch.context {
-        if worktree.join(file).exists() {
-            let a = refs::attach(worktree, worktree, std::path::Path::new(file));
-            if !files.contains(&a) {
-                files.push(a);
-            }
-        } else {
-            let warning =
-                format!("context file {file} does not exist in the worktree; not attached");
-            eprintln!("warning: {warning}");
-            warnings.push(warning);
-        }
-    }
-    for a in attached {
-        if !files.contains(&a) {
-            files.push(a);
-        }
+    let (files, missing) = refs::with_context(worktree, &launch.context, attached);
+    for w in missing {
+        eprintln!("warning: {w}");
+        warnings.push(w);
     }
     Ok((launch, files))
 }
@@ -521,7 +488,7 @@ async fn edit_prompt(
         .tempfile()
         .map_err(|e| ErrorBody::internal(format!("cannot create a temporary file: {e}")))?;
     let mut text = format!(
-        "\n# The prompt for claude in task {} ({}).\n# Use @path to put files in context. Lines starting with # are dropped.\n",
+        "\n# The prompt for the agent in task {} ({}).\n# Use @path to put files in context. Lines starting with # are dropped.\n",
         task.slug, task.worktree
     );
     for a in attached {
@@ -535,15 +502,6 @@ async fn edit_prompt(
     let edited = std::fs::read_to_string(file.path())
         .map_err(|e| ErrorBody::internal(format!("cannot read the prompt file: {e}")))?;
     Ok(strip_comments(&edited))
-}
-
-/// The task's issue first, then what the user wrote.
-fn with_issue(issue: Option<&str>, prompt: String) -> String {
-    match issue.map(str::trim) {
-        Some(issue) if !issue.is_empty() && prompt.is_empty() => issue.to_string(),
-        Some(issue) if !issue.is_empty() => format!("{issue}\n\n{prompt}"),
-        _ => prompt,
-    }
 }
 
 fn strip_comments(text: &str) -> String {
@@ -567,7 +525,7 @@ pub(super) fn confirm(question: &str) -> bool {
 
 fn confirm_bypass() -> bool {
     eprintln!(
-        "bypassPermissions lets claude run any command without asking, including deleting files and pushing code."
+        "bypassPermissions lets the agent run any command without asking, including deleting files and pushing code."
     );
     dialoguer::Input::<String>::new()
         .with_prompt("Type yes to launch anyway")
@@ -630,6 +588,22 @@ mod tests {
             strip_comments("\n# hi\nfix @a.rs\n#x\n  #kept\n"),
             "fix @a.rs\n  #kept"
         );
+    }
+
+    #[test]
+    fn the_catalogs_interactive_agents_are_the_ones_with_a_launcher() {
+        let registry = vett_launch::launchers::default_registry();
+        let own: Vec<_> = registry
+            .list()
+            .iter()
+            .filter(|l| l.id() == l.agent())
+            .collect();
+        let names: Vec<_> = own.iter().map(|l| l.id()).collect();
+        assert_eq!(names, vett_core::agents::INTERACTIVE);
+        assert_eq!(vett_launch::launchers::DEFAULT, vett_core::agents::DEFAULT);
+        for l in registry.list() {
+            assert!(names.contains(&l.agent()), "{}", l.id());
+        }
     }
 
     #[test]

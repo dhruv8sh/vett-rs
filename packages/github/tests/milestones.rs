@@ -53,7 +53,7 @@ fn answer(name: &str, args: &Value) -> Result<Value, Error> {
 }
 
 fn host() -> FakeHost {
-    FakeHost::start(Milestones, answer)
+    FakeHost::start(Milestones::default(), answer)
 }
 
 const SURFACES: [Surface; 2] = [Surface::Tui, Surface::Gui];
@@ -67,10 +67,18 @@ fn rows_come_from_the_forge() {
         json!({
             "id": "o/demo/1", "project": "demo", "repo": "o/demo", "number": 1,
             "title": "v1.0", "description": "The first release",
-            "due": "2000-12-01T12:00:00Z", "state": "open", "open": 3, "closed": 1, "high": 1,
-            "progress": 25, "url": "https://github.com/o/demo/milestone/v1.0",
+            "due": "2000-12-01T12:00:00Z", "state": "open", "open": 3, "closed": 1,
+            "progress": 25, "counts": "3 open, 1 closed, 25%", "due_day": "due 2000-12-01",
+            "url": "https://github.com/o/demo/milestone/v1.0",
+            "styles": { "due": "danger", "due_day": "danger" },
         })
     );
+    // A closed one is gray, whatever its columns.
+    let spec = host.declaration().tabs["milestones"].clone();
+    for column in spec["columns"].as_array().unwrap() {
+        let key = column["key"].as_str().unwrap();
+        assert_eq!(rows[2]["styles"][key], "muted", "{key}");
+    }
     host.take_calls();
     let rows = host.source("items");
     assert_eq!(rows.len(), 2);
@@ -118,9 +126,15 @@ fn milestones_views_on_both_surfaces() {
     ] {
         assert!(screen.contains(wanted), "`{wanted}`:\n{screen}");
     }
+    assert!(!screen.to_lowercase().contains("p0/p1"), "{screen}");
 
     let gui = Screen::open(&mut host, "milestones", Surface::Gui);
     let tree = gui.render(&mut host).to_string();
+    assert!(tree.contains(r#""show_tags":false"#), "{tree}");
+    assert!(
+        tree.contains(r#"{"key":"due","tone":"danger","value":"2000-12-01"}"#),
+        "{tree}"
+    );
     for wanted in ["New milestone", "New issue", "Close", "Open on GitHub"] {
         assert!(tree.contains(wanted), "`{wanted}`: {tree}");
     }
@@ -164,10 +178,9 @@ fn milestone_keys() {
     let mut v = Screen::open(&mut host, "milestones", Surface::Tui);
     assert_eq!(
         v.press(&mut host, "enter"),
-        json!({
-            "open_tab": "page:github:items",
-            "notify": "items of v1.0: filter with milestone:v1.0",
-        })
+        json!({ "open_tab": {
+            "tab": "page:github:items", "query": "repo:o/demo milestone:\"v1.0\"",
+        } })
     );
     assert_eq!(
         v.press(&mut host, "o"),
@@ -502,7 +515,7 @@ fn a_drafted_issue_is_confirmed_before_it_is_opened() {
 
 #[test]
 fn the_first_milestone_can_be_created_from_an_empty_tab() {
-    let mut host = FakeHost::start(Milestones, |name, _| {
+    let mut host = FakeHost::start(Milestones::default(), |name, _| {
         Ok(match name {
             "project.list" => json!([{ "name": "demo", "repo": "o/demo" }]),
             _ => json!({ "items": [] }),
@@ -519,4 +532,182 @@ fn every_state_draws_on_both_surfaces() {
     for page in ["milestones", "items"] {
         check_every_state(&mut host(), page);
     }
+}
+
+#[test]
+fn a_phone_shows_a_milestone_whole_and_goes_to_its_items() {
+    let mut host = host();
+    let mut v = Screen::open(&mut host, "milestones", Surface::Mobile);
+    assert!(
+        v.render(&mut host)
+            .to_string()
+            .contains(r#""type":"cards""#)
+    );
+    v.press(&mut host, "i");
+    let tree = v.render(&mut host).to_string();
+    for wanted in [
+        "o/demo · v1.0",
+        "The first release",
+        "Edit…",
+        "Close milestone…",
+    ] {
+        assert!(tree.contains(wanted), "`{wanted}`: {tree}");
+    }
+    // Two tiles beside each other, two below: the date is whole.
+    let texts = v.texts(&mut host, "progress");
+    let at = |wanted: &str| {
+        let t = texts.iter().find(|t| t.0 == wanted);
+        t.unwrap_or_else(|| panic!("no `{wanted}` in {texts:?}"))
+    };
+    assert!(at("2000-12-01").2 > at("open").2 && at("25%").1 > at("yes").1);
+    assert!((at("overdue").1 - at("open").1).abs() < 1.0);
+    // They fit the height they are given.
+    assert!(texts.iter().all(|t| t.2 < 220.0), "{texts:?}");
+
+    assert_eq!(
+        v.tap(&mut host, "Show items")["open_tab"],
+        json!({ "tab": "page:github:items", "query": "repo:o/demo milestone:\"v1.0\"" })
+    );
+    for (label, form, action) in [
+        ("New issue…", "issue", "issue"),
+        ("Edit…", "edit", "edit"),
+        ("Move open items…", "roll", "roll"),
+        ("Close milestone…", "close", "close"),
+    ] {
+        v.tap(&mut host, label);
+        let sent = v.submit(
+            &mut host,
+            form,
+            json!(if form == "issue" {
+                json!({ "description": "x" })
+            } else {
+                json!({})
+            }),
+        );
+        assert_eq!(
+            (sent.action.as_str(), &sent.rows[..]),
+            (action, &["o/demo/1".to_owned()][..])
+        );
+        v.tap(&mut host, "Back");
+        assert_eq!(v.state["detail"], true, "{label}");
+    }
+    v.tap(&mut host, "Back");
+    v.focus("o/demo/3");
+    v.press(&mut host, "i");
+    let e = v.tap(&mut host, "Reopen milestone");
+    assert_eq!(
+        (&e["action"], &e["rows"]),
+        (&json!("reopen"), &json!(["o/demo/3"]))
+    );
+    v.tap(&mut host, "Back");
+    assert_eq!(v.tap(&mut host, "Open only")["query"], "is:open");
+    v.query = "sort:open is:open".into();
+    assert_eq!(v.tap(&mut host, "Open only")["query"], "sort:open");
+    v.tap(&mut host, "New milestone…");
+    let sent = v.submit(&mut host, "new", json!({ "title": "v3.0" }));
+    assert_eq!(sent.args["repo"], "o/demo");
+}
+
+#[test]
+fn a_phone_changes_items_one_or_several() {
+    let mut host = host();
+    let mut v = Screen::open(&mut host, "items", Surface::Mobile);
+    v.press(&mut host, "enter");
+    for (label, heading) in [
+        ("Set milestone…", "Milestone of o/demo#10"),
+        ("Edit labels…", "Labels of o/demo#10"),
+        ("Set parent…", "Parent of o/demo#10"),
+        ("Edit blockers…", "Blockers of o/demo#10"),
+    ] {
+        v.tap(&mut host, label);
+        let tree = v.render(&mut host).to_string();
+        assert!(tree.contains(heading), "{label}: {tree}");
+        v.tap(&mut host, "Back");
+    }
+    v.tap(&mut host, "Back");
+    // A pull request has no parent.
+    v.focus("o/demo#12");
+    v.press(&mut host, "enter");
+    let tree = v.render(&mut host).to_string();
+    assert!(
+        tree.contains("PR o/demo#12") && !tree.contains("Set parent…"),
+        "{tree}"
+    );
+    v.tap(&mut host, "Back");
+
+    v.select(&["o/demo#10", "o/demo#12"]);
+    let tree = v.render(&mut host).to_string();
+    assert!(!tree.contains("Parent of 2…"), "{tree}");
+    v.tap(&mut host, "Milestone of 2…");
+    let tree = v.render(&mut host).to_string();
+    assert!(tree.contains("Milestone of 2 selected items"), "{tree}");
+    let sent = v.submit(&mut host, "milestone", json!({ "milestone": "v2.0" }));
+    assert_eq!(sent.rows.len(), 2);
+    v.tap(&mut host, "Back");
+    v.query = "milestone:v1.0".into();
+    assert_eq!(v.tap(&mut host, "Show all")["query"], "");
+}
+
+#[test]
+fn an_issue_leads_to_its_task() {
+    let mut host = FakeHost::start(Milestones::default(), |name, args| match name {
+        "task.list" => Ok(json!([{ "slug": "crash", "repo": "o/demo", "issue": 10 }])),
+        _ => answer(name, args),
+    });
+    let jump = json!({ "tab": "page:tasks:tasks", "query": "repo:o/demo issue:10" });
+    for surface in [Surface::Tui, Surface::Gui] {
+        let mut s = Screen::open(&mut host, "items", surface);
+        s.focus("o/demo#10");
+        assert_eq!(s.press(&mut host, "V")["open_tab"], jump);
+        if surface == Surface::Gui {
+            assert_eq!(s.tap(&mut host, "Go to task")["open_tab"], jump);
+        }
+    }
+}
+
+#[test]
+fn an_edit_can_empty_the_description_and_clear_the_date() {
+    let mut host = host();
+    let mut s = Screen::open(&mut host, "milestones", Surface::Tui);
+    s.press(&mut host, "e");
+    let sent = s.submit(
+        &mut host,
+        "edit",
+        json!({ "description": "", "clear_due": true }),
+    );
+    let rows = s.action_input(&sent.rows);
+    host.take_calls();
+    host.action("milestones", "edit", rows, sent.args).unwrap();
+    assert_eq!(
+        host.take_calls()[0].1,
+        json!({
+            "repo": "o/demo", "milestone": "v1.0", "title": "v1.0", "description": "",
+            "clear_due": true,
+        })
+    );
+}
+
+#[test]
+fn a_milestone_that_cannot_be_read_hides_no_other() {
+    let mut host = FakeHost::start(Milestones::default(), |name, args| {
+        if name == "milestone.items" && args["number"] == 2 {
+            return Err(Error::failed("rate limited"));
+        }
+        answer(name, args)
+    });
+    let s = Screen::open(&mut host, "items", Surface::Tui);
+    let text = s.text(&mut host);
+    assert!(text.contains("Crash on start"), "{text}");
+    assert!(
+        text.contains("no items of o/demo v2.0: rate limited"),
+        "{text}"
+    );
+    host.set_primitives(|name, args| match name {
+        "milestone.items" => Err(Error::failed("rate limited")),
+        _ => answer(name, args),
+    });
+    let source = vett_sdk::protocol::Call::Source {
+        tab: "items".into(),
+    };
+    assert_eq!(host.request(source).unwrap_err().message, "rate limited");
 }

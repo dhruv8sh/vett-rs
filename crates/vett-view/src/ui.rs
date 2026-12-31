@@ -11,14 +11,9 @@ use crate::keymap::KeyMap;
 /// The shell's own keys. An empty list disables one (`ctrl+c` still quits).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlobalKeys {
-    pub next_tab: Vec<String>,
-    pub prev_tab: Vec<String>,
-    /// Turns the pages of the tab, unless the page uses the key itself.
+    /// Turns the pages of the tab, then of the next one. No page and no component ever gets these keys.
     pub next_page: Vec<String>,
     pub prev_page: Vec<String>,
-    /// The same, for when it does.
-    pub next_page_alt: Vec<String>,
-    pub prev_page_alt: Vec<String>,
     pub focus_projects: Vec<String>,
     pub diagnostics: Vec<String>,
     pub refresh: Vec<String>,
@@ -30,15 +25,28 @@ fn keys(k: &[&str]) -> Vec<String> {
     k.iter().map(|s| (*s).to_owned()).collect()
 }
 
+impl GlobalKeys {
+    /// The two keys that turn pages, for a hint (`[ ]`); `None` when there is no such pair.
+    pub fn page_pair(&self) -> Option<String> {
+        let pair = self.prev_page.first().zip(self.next_page.first());
+        pair.map(|(prev, next)| format!("{prev} {next}"))
+    }
+
+    /// Whether `key` turns the pages of a tab: the shell takes it before anything else does,
+    /// also where there is no other page.
+    pub fn turns_pages(&self, key: &str) -> bool {
+        self.next_page
+            .iter()
+            .chain(&self.prev_page)
+            .any(|k| k == key)
+    }
+}
+
 impl Default for GlobalKeys {
     fn default() -> Self {
         GlobalKeys {
-            next_tab: keys(&["tab"]),
-            prev_tab: keys(&["shift+tab"]),
             next_page: keys(&["]"]),
             prev_page: keys(&["["]),
-            next_page_alt: keys(&["}"]),
-            prev_page_alt: keys(&["{"]),
             focus_projects: keys(&["P", "F"]),
             diagnostics: keys(&["D"]),
             refresh: keys(&["r", "f5"]),
@@ -150,12 +158,8 @@ impl UiConfig {
         let mut global = GlobalKeys::default();
         for (name, keys) in &dto.global {
             let slot = match name.as_str() {
-                "next_tab" => &mut global.next_tab,
-                "prev_tab" => &mut global.prev_tab,
                 "next_page" => &mut global.next_page,
                 "prev_page" => &mut global.prev_page,
-                "next_page_alt" => &mut global.next_page_alt,
-                "prev_page_alt" => &mut global.prev_page_alt,
                 "focus_projects" => &mut global.focus_projects,
                 "diagnostics" => &mut global.diagnostics,
                 "refresh" => &mut global.refresh,

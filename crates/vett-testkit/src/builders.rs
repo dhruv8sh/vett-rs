@@ -301,3 +301,53 @@ pub fn project_entry(repo: &str, kind: ContentKind, number: u64) -> ProjectEntry
         fields: std::collections::BTreeMap::default(),
     }
 }
+
+/// A workflow of two steps: `a`, then `b`.
+pub fn workflow(n: u128, name: &str) -> vett_core::workflow::Workflow {
+    use vett_core::workflow::{Graph, Node, Workflow};
+    let step = |id: &str, needs: &[&str]| Node {
+        id: id.into(),
+        title: format!("Step {id}"),
+        goal: "do it".into(),
+        needs: needs.iter().map(|n| (*n).to_owned()).collect(),
+        ..Node::default()
+    };
+    Workflow {
+        id: vett_core::ids::WorkflowId(Uuid::from_u128(n)),
+        name: name.into(),
+        description: String::new(),
+        graph: Graph {
+            nodes: vec![step("a", &[]), step("b", &["a"])],
+        },
+        updated_at: ts("2026-12-01T00:00:00Z"),
+    }
+}
+
+/// A draft run of `task` through `graph`.
+pub fn task_run(
+    n: u128,
+    task: &vett_core::task::Task,
+    project: &Project,
+    graph: vett_core::workflow::Graph,
+) -> vett_core::workflow::WorkflowRun {
+    vett_core::workflow::WorkflowRun {
+        id: vett_core::ids::WorkflowRunId(Uuid::from_u128(n)),
+        task: task.id,
+        task_slug: task.slug.clone(),
+        project: project.id,
+        project_name: project.name.clone(),
+        workflow: None,
+        state: vett_core::workflow::RunState::Draft,
+        graph,
+        nodes: std::collections::BTreeMap::new(),
+        why: None,
+        reason: None,
+        planning_session: None,
+        cost_usd: 0.0,
+        cost_unknown: false,
+        cost_cap_usd: None,
+        hold: None,
+        created_at: ts("2026-12-01T00:00:00Z"),
+        updated_at: ts("2026-12-01T00:00:00Z"),
+    }
+}

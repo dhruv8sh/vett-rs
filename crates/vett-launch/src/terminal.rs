@@ -52,12 +52,6 @@ impl Kind {
         KNOWN.into_iter().find(|k| k.name() == name)
     }
 
-    /// Whether the terminal cannot be told a working directory, so the command runs through
-    /// a launcher script that changes into it first.
-    pub fn needs_script(self) -> bool {
-        self == Self::Xterm
-    }
-
     /// The terminal's argv (without the program) to open a window titled `title` in `dir`
     /// running `cmd` (its program then arguments, each one argument, never re-split).
     pub fn args(self, dir: &Path, title: &str, cmd: &[OsString]) -> Vec<OsString> {

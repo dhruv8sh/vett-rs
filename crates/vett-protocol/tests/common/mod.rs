@@ -88,13 +88,15 @@ pub fn column() -> impl Strategy<Value = Column> {
         value_kind(),
         any::<bool>(),
         option::of(any::<u16>()),
+        any::<bool>(),
     )
-        .prop_map(|(key, title, kind, sortable, width)| Column {
+        .prop_map(|(key, title, kind, sortable, width, cut_middle)| Column {
             key,
             title,
             kind,
             sortable,
             width,
+            cut_middle,
         })
 }
 

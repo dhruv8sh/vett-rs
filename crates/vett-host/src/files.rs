@@ -1,5 +1,5 @@
 //! The RON files of `<config>`: `vett.ron` (what loads, and where the rest is),
-//! `keymaps.ron`, `theme.ron`, and each package's `package.ron` and `config.ron`.
+//! `keymaps.ron`, `theme.ron`, `mobile.ron`, and each package's `package.ron` and `config.ron`.
 //!
 //! vett creates the ones that are missing and never rewrites what a person wrote: the only
 //! edits are adding or removing a package entry in `vett.ron`, and adding a new package's
@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use vett_engine::Caps;
 use vett_paths::Paths;
@@ -107,12 +107,13 @@ pub struct RootConfig {
     pub keymaps: String,
     pub config: String,
     pub theme: String,
+    pub mobile: String,
     pub packages: Vec<PackageEntry>,
     /// Which tab each page shows in, in the bar's order; without it, one tab per package.
     pub tabs: Option<Vec<TabEntry>>,
 }
 
-/// A tab of `vett.ron`: one page, or a named tab of several.
+/// A tab of `vett.ron` or `mobile.ron`: one page, or a named tab of several.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     untagged,
@@ -131,7 +132,68 @@ pub struct TabGroup {
     /// Its shortcut, pressed with `ctrl`.
     #[serde(default)]
     pub key: Option<String>,
+    /// Only `mobile.ron` has it.
+    #[serde(skip)]
+    pub icon: Option<String>,
     pub pages: Vec<String>,
+}
+
+/// `mobile.ron`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MobileConfig {
+    /// The phone app's tabs, in order; without it, those of `vett.ron`.
+    #[serde(deserialize_with = "mobile_tabs")]
+    pub tabs: Option<Vec<TabEntry>>,
+}
+
+/// A [`TabEntry`] as `mobile.ron` writes it: an icon in place of a key.
+#[derive(Deserialize)]
+#[serde(
+    untagged,
+    expecting = "a tab is \"page:PACKAGE:PAGE\" or (title: \"…\", icon: \"…\", pages: [\"page:PACKAGE:PAGE\", …]); a phone has no keys"
+)]
+enum MobileTab {
+    Page(String),
+    Tab(MobileGroup),
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MobileGroup {
+    title: String,
+    #[serde(default)]
+    icon: Option<String>,
+    pages: Vec<String>,
+}
+
+impl From<MobileTab> for TabEntry {
+    fn from(tab: MobileTab) -> Self {
+        match tab {
+            MobileTab::Page(page) => Self::Page(page),
+            MobileTab::Tab(MobileGroup { title, icon, pages }) => Self::Tab(TabGroup {
+                title,
+                key: None,
+                icon,
+                pages,
+            }),
+        }
+    }
+}
+
+fn mobile_tabs<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Vec<TabEntry>>, D::Error> {
+    let tabs = Option::<Vec<MobileTab>>::deserialize(d)?;
+    Ok(tabs.map(|tabs| tabs.into_iter().map(TabEntry::from).collect()))
+}
+
+impl MobileConfig {
+    /// Without a file, no tabs.
+    pub fn load(path: &Path) -> Result<Self, FileError> {
+        match read_optional(path)? {
+            Some(text) => parse(path, &text),
+            None => Ok(Self::default()),
+        }
+    }
 }
 
 impl Default for RootConfig {
@@ -140,6 +202,7 @@ impl Default for RootConfig {
             keymaps: "keymaps.ron".into(),
             config: "config.ron".into(),
             theme: "theme.ron".into(),
+            mobile: "mobile.ron".into(),
             packages: Vec::new(),
             tabs: None,
         }
@@ -193,6 +256,10 @@ impl RootConfig {
 
     pub fn theme_path(&self, paths: &Paths) -> PathBuf {
         resolve(&paths.config_dir, &self.theme)
+    }
+
+    pub fn mobile_path(&self, paths: &Paths) -> PathBuf {
+        resolve(&paths.config_dir, &self.mobile)
     }
 }
 
@@ -526,12 +593,8 @@ pub(crate) const BUILTINS: &[(&str, &[&str])] = &[
 
 /// The shell's own keys.
 pub(crate) const GLOBAL: &[(&str, &[&str])] = &[
-    ("next_tab", &["tab"]),
-    ("prev_tab", &["shift+tab"]),
     ("next_page", &["]"]),
     ("prev_page", &["["]),
-    ("next_page_alt", &["}"]),
-    ("prev_page_alt", &["{"]),
     ("focus_projects", &["P", "F"]),
     ("diagnostics", &["D"]),
     ("refresh", &["r", "f5"]),
@@ -679,6 +742,7 @@ const ROOT_TEXT: &str = "\
     keymaps: \"keymaps.ron\",
     config: \"config.ron\",
     theme: \"theme.ron\",
+    mobile: \"mobile.ron\",
     // (name: \"github\", enabled: true, projects: [\"owner/name\"])
     packages: [
     ],
@@ -699,6 +763,17 @@ const THEME_TEXT: &str = "\
 )
 ";
 
+const MOBILE_TEXT: &str = "\
+// The phone app's tabs, in order. Without `tabs`, those of vett.ron that have pages for a
+// phone.
+(
+    // tabs: [
+    //     \"page:github:prs\",
+    //     (title: \"Work\", icon: \"tasks\", pages: [\"page:tasks:tasks\", \"page:git:worktrees\"]),
+    // ],
+)
+";
+
 const CONFIG_TEXT: &str = "\
 // vett settings, e.g.
 // user: (login: \"octocat\"),
@@ -707,13 +782,15 @@ const CONFIG_TEXT: &str = "\
 )
 ";
 
-/// Creates whichever of `vett.ron`, `keymaps.ron`, `theme.ron` and `config.ron` are missing.
+/// Creates whichever of `vett.ron`, `keymaps.ron`, `theme.ron`, `mobile.ron` and `config.ron`
+/// are missing.
 /// `config.ron` is left alone while a `config.toml` still waits to be migrated.
 pub fn scaffold(paths: &Paths) -> Result<(), FileError> {
     create_missing(&paths.root_config_file(), ROOT_TEXT)?;
     let root = RootConfig::load(paths)?;
     create_missing(&root.keymaps_path(paths), &default_keymaps_text())?;
     create_missing(&root.theme_path(paths), THEME_TEXT)?;
+    create_missing(&root.mobile_path(paths), MOBILE_TEXT)?;
     if !paths.config_file().exists() {
         create_missing(&root.config_path(paths), CONFIG_TEXT)?;
     }
@@ -946,6 +1023,68 @@ mod tests {
             let root = RootConfig::load(&paths).unwrap();
             assert_eq!(root.tabs.map(|t| t.len()), tabs, "{text}");
         }
+    }
+
+    #[test]
+    fn the_mobile_ron_vett_writes_works_as_it_is_and_uncommented() {
+        let (_d, paths) = home();
+        scaffold(&paths).unwrap();
+        let path = RootConfig::load(&paths).unwrap().mobile_path(&paths);
+        assert_eq!(MobileConfig::load(&path).unwrap().tabs, None);
+        let text = fs::read_to_string(&path).unwrap();
+        let edited = text.replace("    // ", "    ");
+        fs::write(&path, &edited).unwrap();
+        scaffold(&paths).unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), edited, "overwritten");
+        let tabs = MobileConfig::load(&path).unwrap().tabs.unwrap();
+        assert_eq!(tabs[0], TabEntry::Page("page:github:prs".into()));
+        let TabEntry::Tab(work) = &tabs[1] else {
+            panic!("{tabs:?}")
+        };
+        assert_eq!(
+            (work.title.as_str(), work.icon.as_deref(), work.pages.len()),
+            ("Work", Some("tasks"), 2)
+        );
+        fs::remove_file(&path).unwrap();
+        assert_eq!(MobileConfig::load(&path).unwrap(), MobileConfig::default());
+    }
+
+    #[test]
+    fn mobile_ron_is_found_through_vett_ron() {
+        let (_d, paths) = home();
+        let text = r#"(mobile: "phone/tabs.ron")"#;
+        write_atomic(&paths.root_config_file(), text.as_bytes()).unwrap();
+        scaffold(&paths).unwrap();
+        assert!(paths.config_dir.join("phone/tabs.ron").exists());
+        assert!(!paths.config_dir.join("mobile.ron").exists());
+    }
+
+    #[test]
+    fn mistakes_in_mobile_ron_say_what_and_where() {
+        let (_d, paths) = home();
+        let path = RootConfig::default().mobile_path(&paths);
+        let form = "\"page:PACKAGE:PAGE\" or (title: \"…\", icon:";
+        for (text, wanted) in [
+            ("(tabs: [", "Unexpected end"),
+            ("(tab: [])", "tab"),
+            (r#"(tabs: "page:a:b")"#, "1:7-1:8: Expected opening `[`"),
+            (r#"(tabs: [(title: "T")])"#, form),
+            (r#"(tabs: [(title: "T", key: "t", pages: [])])"#, form),
+            ("(tabs: [3])", form),
+        ] {
+            write_atomic(&path, text.as_bytes()).unwrap();
+            let e = MobileConfig::load(&path).unwrap_err().to_string();
+            assert!(
+                e.contains("mobile.ron") && e.contains(wanted),
+                "{text}: {e}"
+            );
+        }
+        // And only there.
+        let text = r#"(tabs: [(title: "T", icon: "i", pages: [])])"#;
+        write_atomic(&path, text.as_bytes()).unwrap();
+        MobileConfig::load(&path).unwrap();
+        write_atomic(&paths.root_config_file(), text.as_bytes()).unwrap();
+        RootConfig::load(&paths).unwrap_err();
     }
 
     #[test]

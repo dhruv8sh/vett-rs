@@ -5,7 +5,14 @@ use std::collections::{HashMap, HashSet};
 use serde_json::{Map, Value, json};
 use vett_sdk::Host;
 use vett_sdk::protocol::Error;
-use vett_ui::{column, declared_action, field, label_edit, prune, rule, words};
+use vett_ui::{
+    column, declared_action, field, label_edit, number_columns, prune, rule, s, typed_number, words,
+};
+
+use crate::notes::{Notes, warn};
+
+/// The most `pr.list` answers with.
+const LIMIT: usize = 500;
 
 pub(crate) fn tab() -> Value {
     let none = || json!({});
@@ -64,6 +71,7 @@ pub(crate) fn tab() -> Value {
         style("ci:pending", "warning", false),
         style("review:approved ci:success", "success", false),
     ]);
+    let [number, project] = number_columns();
     let mut updated = column("updated", "updated", Some(8));
     updated["styles"] = json!([style("updated:<14d", "muted", false)]);
     json!({
@@ -71,10 +79,12 @@ pub(crate) fn tab() -> Value {
         "icon": "pr",
         "shortcut": "p",
         "position": 20,
+        "surfaces": vett_ui::EVERYWHERE,
         "key": "id",
         "fields": fields,
         "columns": [
-            column("id", "pr", Some(24)),
+            number,
+            project,
             column("title", "title", None),
             column("author", "by", Some(12)),
             needs,
@@ -129,6 +139,15 @@ fn checks_text(conflict: bool, ci: &str) -> String {
     parts.join(" ")
 }
 
+/// The review status; `partly_approved` when someone approved and others are still asked.
+fn review_state(review: &Value) -> Value {
+    let approved = review["approved_by"].as_array();
+    if review["status"] == "pending" && approved.is_some_and(|by| !by.is_empty()) {
+        return json!("partly_approved");
+    }
+    review["status"].clone()
+}
+
 /// What needs your action: `✘ alice +1` (changes requested), `✎ 3` (unresolved threads).
 fn needs_action(review: &Value, unresolved: i64) -> String {
     let mut parts = Vec::new();
@@ -161,20 +180,34 @@ fn urgency(conflict: bool, ci: &str, review: &str, unresolved: i64) -> u8 {
     }
 }
 
-/// Checks, then reviews, in one column.
-fn needs_text(conflict: bool, ci: &str, pr: &Value, unresolved: i64) -> String {
-    let checks = checks_text(conflict, ci);
-    let mut reviews = needs_action(&pr["review_status"], unresolved);
-    if reviews.is_empty() && pr["review_status"]["status"] == "approved" {
-        reviews = "✔ approved".into();
+pub(crate) fn tag(text: impl Into<String>, tone: &str) -> Value {
+    json!({ "text": text.into(), "tone": tone })
+}
+
+/// Checks, then reviews, each a tag of one column.
+fn needs(conflict: bool, ci: &str, pr: &Value, unresolved: i64) -> Vec<Value> {
+    let mut out = Vec::new();
+    if conflict {
+        out.push(tag("conflict", "danger"));
     }
-    if reviews.is_empty() {
-        checks
-    } else if checks == "–" {
-        reviews
-    } else {
-        format!("{checks} · {reviews}")
+    match ci {
+        "failure" => out.push(tag("✘ CI", "danger")),
+        "pending" => out.push(tag("● CI", "warning")),
+        "success" => out.push(tag("✔ CI", "success")),
+        _ => {}
     }
+    let review = &pr["review_status"];
+    let changes = needs_action(review, 0);
+    if !changes.is_empty() {
+        out.push(tag(changes, "warning"));
+    }
+    if unresolved > 0 {
+        out.push(tag(format!("✎ {unresolved}"), "info"));
+    }
+    if review["status"] == "approved" && unresolved == 0 {
+        out.push(tag("✔ approved", "success"));
+    }
+    out
 }
 
 /// The failing checks, one per line, and the first one's link.
@@ -212,7 +245,7 @@ pub(crate) fn row(pr: &Value, names: &HashMap<String, Value>, mine: bool) -> Val
     let counts = &pr["ci_status"];
     let ci = counts["state"].as_str().unwrap_or("none");
     let conflict = pr["mergeable"] == "conflicting";
-    let review = &pr["review_status"]["status"];
+    let review = &review_state(&pr["review_status"]);
     let unresolved = pr["unresolved_threads"].as_i64().unwrap_or(0);
     let (failed, failed_url) = failed_text(counts);
     let or_zero = |v: &Value| if v.is_null() { json!(0) } else { v.clone() };
@@ -242,7 +275,7 @@ pub(crate) fn row(pr: &Value, names: &HashMap<String, Value>, mine: bool) -> Val
         "changes_by": tags(&pr["review_status"]["changes_requested_by"]),
         "unresolved": unresolved,
         "reviews": needs_action(&pr["review_status"], unresolved),
-        "needs": needs_text(conflict, ci, pr, unresolved),
+        "needs": tags(&json!(needs(conflict, ci, pr, unresolved))),
         "urgency": urgency(conflict, ci, string(review), unresolved),
         "updated": pr["updated_at"],
         "url": pr["url"],
@@ -255,7 +288,7 @@ pub(crate) fn items(list: &Value) -> &[Value] {
 
 /// Yours first (only they carry unresolved threads), then everyone else's open PRs in the
 /// registered projects.
-pub(crate) fn source(host: &Host) -> Result<Vec<Value>, Error> {
+pub(crate) fn source(host: &Host, notes: &Notes) -> Result<Vec<Value>, Error> {
     // `owner/name` to project name, for the `project` field frontends focus on.
     let projects = host.primitive("project.list", json!({}))?;
     let names: HashMap<String, Value> = projects
@@ -266,7 +299,7 @@ pub(crate) fn source(host: &Host) -> Result<Vec<Value>, Error> {
         .collect();
     let mine = host.primitive(
         "pr.list",
-        json!({ "scope": "all", "state": "open", "mine": true, "limit": 500 }),
+        json!({ "scope": "all", "state": "open", "mine": true, "limit": LIMIT }),
     )?;
     let mut seen = HashSet::new();
     let mut rows = Vec::new();
@@ -276,7 +309,7 @@ pub(crate) fn source(host: &Host) -> Result<Vec<Value>, Error> {
     }
     let all = host.primitive(
         "pr.list",
-        json!({ "scope": "all", "state": "open", "limit": 500 }),
+        json!({ "scope": "all", "state": "open", "limit": LIMIT }),
     )?;
     rows.extend(
         items(&all)
@@ -284,6 +317,13 @@ pub(crate) fn source(host: &Host) -> Result<Vec<Value>, Error> {
             .filter(|pr| !seen.contains(&id_of(pr)))
             .map(|pr| row(pr, &names, false)),
     );
+    let mut missing = Vec::new();
+    warn(&mut missing, "pull requests", &mine);
+    warn(&mut missing, "pull requests", &all);
+    if items(&all).len() >= LIMIT {
+        missing.push(format!("only {LIMIT} open pull requests are listed"));
+    }
+    notes.set(missing);
     Ok(rows)
 }
 
@@ -317,21 +357,6 @@ fn label_args(a: &Value) -> (Value, Value) {
     (add, remove)
 }
 
-/// A count typed into a form; anything that is not a number is dropped.
-fn number(v: &Value) -> Value {
-    match v {
-        Value::String(s) => {
-            let s = s.trim();
-            s.parse::<i64>()
-                .map(Value::from)
-                .ok()
-                .or_else(|| s.parse::<f64>().ok().map(Value::from))
-                .unwrap_or(Value::Null)
-        }
-        other => other.clone(),
-    }
-}
-
 fn project_of(r: &Value) -> Value {
     if r["project"].is_null() {
         r["repo"].clone()
@@ -347,10 +372,8 @@ fn each(
     primitive: &str,
     args: impl Fn(&Value) -> Value,
 ) -> Result<Value, Error> {
-    rows.iter()
-        .map(|r| host.primitive(primitive, prune(args(r))))
-        .collect::<Result<Vec<_>, _>>()
-        .map(Value::Array)
+    let name = |r: &Value| format!("{}#{}", s(&r["repo"]), r["number"]);
+    vett_ui::each(rows, name, |r| host.primitive(primitive, prune(args(r))))
 }
 
 fn first<'a>(rows: &'a [Value], action: &str) -> Result<&'a Value, Error> {
@@ -407,7 +430,7 @@ pub(crate) fn action(
                     "model": a["model"],
                     "priority": a["priority"],
                     "profile": a["profile"],
-                    "agents": number(&a["agents"]),
+                    "agents": typed_number("agents", &a["agents"])?,
                     "force_over_cap": a["force_over_cap"],
                 }),
             )
@@ -437,7 +460,7 @@ pub(crate) fn action(
             host,
             rows,
             "forge.set_milestone",
-            |r| json!({ "repo": r["repo"], "number": r["number"], "kind": "pr", "milestone": raw["milestone"] }),
+            |r| json!({ "repo": r["repo"], "number": r["number"], "kind": "pr", "milestone": a["milestone"] }),
         ),
         "labels" => {
             let (add, remove) = label_args(&a);

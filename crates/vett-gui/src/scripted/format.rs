@@ -18,6 +18,8 @@ pub struct Cell {
     pub badge: bool,
     /// The badge's tone.
     pub tone: Option<Tone>,
+    /// Several badges, drawn side by side; `text` has all of them.
+    pub tags: Vec<(String, Option<Tone>)>,
 }
 
 /// Formats `v`; timestamps read as ages relative to `now`.
@@ -30,20 +32,26 @@ pub fn cell(v: &Value, now: jiff::Timestamp) -> Cell {
         Value::Bool(b) => text(if *b { "yes" } else { "no" }.into()),
         Value::Int(n) => text(n.to_string()),
         Value::Float(f) => text(format!("{f}")),
-        Value::String(s) => text(s.clone()),
+        Value::String(s) => text(vett_view::tilde(s).into_owned()),
         Value::Timestamp(t) => Cell {
             text: vett_view::format_age(*t, now),
             hover: Some(t.to_string()),
             ..Cell::default()
         },
         Value::DurationMs(ms) => text(duration(*ms)),
-        Value::List(items) => text(
-            items
-                .iter()
-                .map(|i| cell(i, now).text)
-                .collect::<Vec<_>>()
-                .join(", "),
-        ),
+        Value::List(items) => {
+            let cells: Vec<Cell> = items.iter().map(|i| cell(i, now)).collect();
+            let texts: Vec<&str> = cells.iter().map(|c| c.text.as_str()).collect();
+            let all = text(texts.join(", "));
+            if cells.is_empty() || !cells.iter().all(|c| c.badge) {
+                return all;
+            }
+            Cell {
+                hover: Some(all.text.clone()),
+                tags: cells.into_iter().map(|c| (c.text, c.tone)).collect(),
+                ..all
+            }
+        }
         Value::Map(m) => {
             let mut s = String::new();
             for (k, v) in m {
@@ -125,6 +133,19 @@ mod tests {
         assert_eq!(cell(&Value::Null, now()).text, "");
         let l = Value::List(vec![Value::Int(1), "a".into()]);
         assert_eq!(cell(&l, now()).text, "1, a");
+        assert_eq!(cell(&l, now()).tags, []);
+        let tag = |t: &str, tone| Value::Badge {
+            text: t.into(),
+            tone,
+        };
+        let l = Value::List(vec![
+            tag("conflict", vett_protocol::Tone::Danger),
+            tag("✎ 2", vett_protocol::Tone::Info),
+        ]);
+        let c = cell(&l, now());
+        assert_eq!(c.text, "conflict, ✎ 2");
+        assert_eq!(c.tags[0], ("conflict".to_owned(), Some(Tone::Danger)));
+        assert_eq!(c.tags.len(), 2);
         let m = Value::Map(BTreeMap::from([("k".to_owned(), Value::Int(1))]));
         assert_eq!(cell(&m, now()).text, "k=1");
     }

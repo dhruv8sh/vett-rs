@@ -226,11 +226,13 @@ impl TaskService {
             Some(number) => Some(self.adoptable(&project, number, &mut new).await?),
             None => None,
         };
+        let mut labels = Vec::new();
         if let Some(number) = new.issue {
             let issue = self.forge.issue(project.require_repo()?, number).await?;
             if new.name.trim().is_empty() {
                 new.name = issue.title;
             }
+            labels = issue.labels;
         }
         let slug = slugify(&new.name)?;
         let _guard = self.write_lock.lock().await;
@@ -243,7 +245,7 @@ impl TaskService {
         }
         let now = self.clock.now();
         let mut base = new.base.unwrap_or_else(|| project.default_branch.clone());
-        let mut branch = branch_for(&slug);
+        let mut branch = branch_for(&new.name, &labels)?;
         let mut status = TaskStatus::Planned;
         let mut start_point = match new.pr {
             Some(number) => Some(
@@ -442,18 +444,22 @@ impl TaskService {
             })
     }
 
-    /// `key` is a task id or a slug. A slug must be unique in `project` (or everywhere).
+    /// `key` is a task id, a slug, or else the branch of a task that is not finished. It must be
+    /// unique in `project` (or everywhere).
     pub async fn resolve(&self, project: Option<ProjectId>, key: &str) -> CoreResult<Task> {
         if let Ok(id) = key.parse::<TaskId>() {
             return self.get(id).await;
         }
-        let matches: Vec<Task> = self
+        let (mut matches, others): (Vec<Task>, Vec<Task>) = self
             .tasks
             .list_tasks(project)
             .await?
             .into_iter()
-            .filter(|t| t.slug == key)
-            .collect();
+            .partition(|t| t.slug == key);
+        if matches.is_empty() {
+            let on_branch = |t: &Task| t.branch == key && !t.status.is_terminal();
+            matches = others.into_iter().filter(on_branch).collect();
+        }
         match matches.len() {
             0 => Err(CoreError::NotFound {
                 what: format!("task `{key}`"),
@@ -517,7 +523,9 @@ impl TaskService {
     /// `Conflict` if an active agent is running or it has local changes, unless `force`);
     /// with `delete_branch`, checks that no kept worktree has the branch checked out and
     /// refuses unmerged branches unless `force`, then deletes the local branch after removing
-    /// the task. Reports whether the branch was deleted. Emits `worktree.removed` (if
+    /// the task. A branch whose worktree is removed and that has no commits of its own goes
+    /// too: it would only stop the task from being created again. Reports whether the branch
+    /// was deleted. Emits `worktree.removed` (if
     /// removed) and `task.deleted`.
     pub async fn delete(
         &self,
@@ -571,6 +579,17 @@ impl TaskService {
                 Ok(()) => (true, None),
                 Err(e) => (false, Some(e.to_string())),
             },
+            // Best effort: nobody asked for it, so a failure only keeps the branch.
+            (Some(project), false) if remove_worktree => {
+                let own = self.vcs.has_own_commits(&project.root, &task.branch);
+                let gone = matches!(own.await, Ok(false))
+                    && self
+                        .vcs
+                        .delete_branch(&project.root, &task.branch)
+                        .await
+                        .is_ok();
+                (gone, None)
+            }
             _ => (false, None),
         };
         Ok(DeletedTask {

@@ -1,4 +1,4 @@
-//! Launching an interactive Claude Code session for a vett task in a new terminal window.
+//! Launching an interactive agent session for a vett task in a new terminal window.
 //!
 //! This runs on the client side (the CLI or TUI process has the desktop session's
 //! environment; the daemon may not). The daemon only records the launch.
@@ -7,7 +7,8 @@
 //! - [`refs`]: `@path` references in prompts, attached files.
 //! - [`files`]: a worktree's files for `@` autocompletion.
 //! - [`terminal`]: choosing a terminal and its argv.
-//! - [`plan`] and [`spawn`]: the command, and opening the window detached.
+//! - [`launchers`]: each agent's command line, and editors.
+//! - [`spawn`]: opening the window detached.
 
 pub mod apps;
 pub mod clipboard;
@@ -27,7 +28,7 @@ pub use mode::{BYPASS_FLAG, Confirmations, EFFORTS, Mode, confirmations, parse_e
 pub use refs::Attached;
 pub use terminal::{Kind, Terminal, TerminalError};
 
-/// The longest prompt passed to Claude Code. The prompt is one argument of the command, and
+/// The longest prompt passed to an agent. The prompt is one argument of the command, and
 /// Linux refuses an argument over 128 KiB (`MAX_ARG_STRLEN`); this leaves room for the rest.
 pub const MAX_PROMPT_BYTES: usize = 120 * 1024;
 
@@ -54,118 +55,68 @@ impl std::error::Error for PromptTooLong {}
 /// The environment variable that names the task a launched session belongs to.
 pub const TASK_VAR: &str = "VETT_TASK";
 
-/// What to launch.
+/// A command for a frontend's own terminal, instead of a window of another program.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Request {
-    /// The task's slug (for the window title).
-    pub task: String,
-    /// Where the session runs.
-    pub worktree: PathBuf,
-    /// The user's prompt; may contain `@path` references already.
-    pub prompt: String,
-    /// Files attached besides the prompt's own references.
-    pub attached: Vec<Attached>,
-    pub mode: Mode,
-    pub effort: Option<String>,
-    /// The model (`--model`); `None`: claude's default.
-    pub model: Option<String>,
-    /// The persona's text: goes first in the prompt, under `## Persona`.
-    pub persona: Option<String>,
-    /// The Claude Code program (default `claude`).
-    pub claude: PathBuf,
+pub struct Embedded {
+    pub title: String,
+    pub cwd: PathBuf,
+    /// The program and its arguments.
+    pub argv: Vec<OsString>,
+    /// An interactive shell, which has nothing to lose at its prompt.
+    pub shell: bool,
 }
 
-impl Request {
-    /// The prompt Claude Code receives: the persona first, if any, then the prompt with the
-    /// attached files appended as `@` references.
-    pub fn full_prompt(&self) -> String {
-        let body = refs::prompt_with(&self.prompt, &self.attached);
-        match &self.persona {
-            Some(persona) => format!("## Persona\n\n{persona}\n\n{body}"),
-            None => body,
+impl Embedded {
+    /// The shell `argv` in `dir`.
+    pub fn shell(dir: PathBuf, argv: Vec<OsString>) -> Self {
+        let name = dir.file_name().unwrap_or(dir.as_os_str());
+        Self {
+            title: name.to_string_lossy().into_owned(),
+            argv,
+            shell: true,
+            cwd: dir,
         }
     }
-
-    /// The window title.
-    pub fn title(&self) -> String {
-        format!("vett: {}", self.task)
-    }
-}
-
-/// `claude [mode flags] [--effort E] [--model M] [--add-dir D]... -- PROMPT`: an interactive session
-/// (never `-p`). The prompt goes after `--` so `--add-dir` (which takes several values) cannot
-/// swallow it and a prompt starting with `-` is not an option.
-pub fn claude_argv(req: &Request) -> Vec<OsString> {
-    let mut argv: Vec<OsString> = vec![req.claude.clone().into_os_string()];
-    argv.extend(req.mode.claude_args().into_iter().map(OsString::from));
-    if let Some(effort) = &req.effort {
-        argv.push("--effort".into());
-        argv.push(effort.into());
-    }
-    if let Some(model) = &req.model {
-        argv.push("--model".into());
-        argv.push(model.into());
-    }
-    let mut dirs: Vec<&Path> = Vec::new();
-    for dir in req.attached.iter().filter_map(|a| a.add_dir.as_deref()) {
-        if !dirs.contains(&dir) {
-            dirs.push(dir);
-        }
-    }
-    for dir in dirs {
-        argv.push("--add-dir".into());
-        argv.push(dir.as_os_str().to_owned());
-    }
-    let prompt = req.full_prompt();
-    if !prompt.is_empty() {
-        argv.push("--".into());
-        argv.push(prompt.into());
-    }
-    argv
 }
 
 /// Exactly what [`spawn`] runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     pub terminal: Terminal,
+    /// The window's title.
+    pub title: String,
     /// The terminal's arguments.
     pub args: Vec<OsString>,
     /// The terminal process's working directory (the worktree).
     pub cwd: PathBuf,
-    /// The claude command run in the window.
-    pub claude: Vec<OsString>,
+    /// The agent's command run in the window; empty for a shell.
+    pub agent: Vec<OsString>,
+    /// All that runs in the window: the agent's command with its environment, or the shell.
+    pub command: Vec<OsString>,
+    /// Text for the agent's input, not sent: whoever runs the agent pastes it.
+    pub paste: Option<String>,
 }
 
-/// The terminal invocation for `req`, or why there is none: a prompt over
-/// [`MAX_PROMPT_BYTES`]. No shell is involved: every argument reaches the program as is.
-pub fn plan(req: &Request, terminal: &Terminal) -> Result<Plan, PromptTooLong> {
-    let size = req.full_prompt().len();
-    if size > MAX_PROMPT_BYTES {
-        return Err(PromptTooLong { size });
+impl Plan {
+    /// The same window, running `command` in place of the agent's own.
+    #[must_use]
+    pub fn showing(&self, command: &[OsString]) -> Self {
+        let agent = self.agent.clone();
+        build_plan(&self.cwd, &self.title, command, agent, &self.terminal)
     }
-    let claude = claude_argv(req);
-    // `env` sets VETT_TASK so the daemon can tell which task a running session belongs to.
-    let mut tagged: Vec<OsString> = vec!["env".into(), format!("{TASK_VAR}={}", req.task).into()];
-    tagged.extend(claude.iter().cloned());
-    Ok(build_plan(
-        &req.worktree,
-        &req.title(),
-        &tagged,
-        claude,
-        terminal,
-    ))
+
+    /// The terminal's command line, to be read.
+    pub fn window(&self) -> Vec<String> {
+        let program = std::iter::once(self.terminal.program.as_os_str());
+        let words = program.chain(self.args.iter().map(OsString::as_os_str));
+        words.map(|a| a.to_string_lossy().into_owned()).collect()
+    }
 }
 
-/// The terminal invocation opening `shell` (the user's `$SHELL`, else `/bin/sh`) in `dir`,
-/// titled `vett: <title>`. Built like [`plan`]; `Plan::claude` is empty.
-pub fn shell_plan(dir: &Path, title: &str, shell: &Path, terminal: &Terminal) -> Plan {
-    build_plan(
-        dir,
-        &format!("vett: {title}"),
-        &[shell.as_os_str().to_owned()],
-        Vec::new(),
-        terminal,
-    )
+/// The terminal invocation opening `shell` (see [`apps::shell_here`]) in `dir`,
+/// titled `vett: <title>`. `Plan::agent` is empty.
+pub fn shell_plan(dir: &Path, title: &str, shell: &[OsString], terminal: &Terminal) -> Plan {
+    build_plan(dir, &format!("vett: {title}"), shell, Vec::new(), terminal)
 }
 
 /// `command` in a window titled `title` in `dir`. Terminals that take no directory (xterm)
@@ -175,14 +126,17 @@ pub(crate) fn build_plan(
     dir: &Path,
     title: &str,
     command: &[OsString],
-    claude: Vec<OsString>,
+    agent: Vec<OsString>,
     terminal: &Terminal,
 ) -> Plan {
     Plan {
         args: terminal.kind.args(dir, title, command),
+        title: title.to_owned(),
         terminal: terminal.clone(),
         cwd: dir.to_path_buf(),
-        claude,
+        agent,
+        command: command.to_vec(),
+        paste: None,
     }
 }
 
@@ -208,9 +162,19 @@ pub fn spawn(plan: &Plan) -> std::io::Result<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::launcher::{LaunchEnv, LaunchInput};
+    use crate::launchers::CLAUDE;
 
-    fn req() -> Request {
-        Request {
+    fn command(input: &LaunchInput) -> Vec<String> {
+        strs(&CLAUDE.command(input).argv)
+    }
+
+    fn plan(input: &LaunchInput, terminal: &Terminal) -> Result<Plan, PromptTooLong> {
+        CLAUDE.plan(input, terminal).map(|(plan, _)| plan)
+    }
+
+    fn req() -> LaunchInput {
+        LaunchInput {
             task: "fix-login".into(),
             worktree: PathBuf::from("/wt/fix login"),
             prompt: "-rf; fix @src/a.rs $(whoami) 'q'".into(),
@@ -230,9 +194,7 @@ mod tests {
             ],
             mode: Mode::AcceptEdits,
             effort: Some("high".into()),
-            model: None,
-            persona: None,
-            claude: PathBuf::from("claude"),
+            ..LaunchInput::default()
         }
     }
 
@@ -246,11 +208,11 @@ mod tests {
         req.persona = Some("Be terse.".into());
         assert!(req.full_prompt().starts_with("## Persona\n\nBe terse.\n\n"));
         assert!(req.full_prompt().contains("-rf; fix @src/a.rs"));
-        let argv = strs(&claude_argv(&req));
+        let argv = command(&req);
         assert_eq!(argv.last().unwrap(), &req.full_prompt());
         assert_eq!(
             argv[argv.len() - 2],
-            "--",
+            "--prefill",
             "the persona is part of the prompt"
         );
         req.prompt.clear();
@@ -278,8 +240,8 @@ mod tests {
     }
 
     #[test]
-    fn claude_command_is_interactive_with_flags_dirs_and_prompt_last() {
-        let argv = strs(&claude_argv(&req()));
+    fn claude_is_interactive_with_its_flags_and_the_prompt_filled_in_last() {
+        let argv = command(&req());
         assert_eq!(
             argv,
             [
@@ -290,23 +252,27 @@ mod tests {
                 "high",
                 "--add-dir",
                 "/etc",
-                "--",
+                "--prefill",
                 "-rf; fix @src/a.rs $(whoami) 'q'\n\n@src/b.rs @/etc/x.conf @/etc/y.conf",
             ]
         );
         assert!(!argv.contains(&"-p".to_string()));
         let mut with_model = req();
         with_model.model = Some("opus".into());
-        let argv = strs(&claude_argv(&with_model));
+        let argv = command(&with_model);
         let at = argv.iter().position(|a| a == "--model").unwrap();
         assert_eq!(argv[at + 1], "opus");
-        assert!(at < argv.iter().position(|a| a == "--").unwrap());
         let mut bare = req();
         bare.prompt.clear();
         bare.attached.clear();
         bare.effort = None;
         bare.mode = Mode::Default;
-        assert_eq!(strs(&claude_argv(&bare)), ["claude"]);
+        assert_eq!(command(&bare), ["claude"]);
+        bare.note = Some("a vett task".into());
+        assert_eq!(
+            command(&bare),
+            ["claude", "--append-system-prompt", "a vett task"]
+        );
     }
 
     #[test]
@@ -328,7 +294,7 @@ mod tests {
             ]
         );
         let mut tagged = vec!["env".to_string(), "VETT_TASK=fix-login".to_string()];
-        tagged.extend(strs(&p.claude));
+        tagged.extend(strs(&p.agent));
         assert_eq!(args[5..], tagged[..]);
         assert_eq!(p.cwd, PathBuf::from("/wt/fix login"));
     }
@@ -342,12 +308,16 @@ mod tests {
         };
         let mut r = req();
         // Not UTF-8: must reach the terminal byte for byte, not lossily re-encoded.
-        r.claude = PathBuf::from(std::ffi::OsStr::from_bytes(b"/opt/cl\xffaude"));
+        let program = PathBuf::from(std::ffi::OsStr::from_bytes(b"/opt/cl\xffaude"));
+        r.env = LaunchEnv {
+            programs: [("claude".to_owned(), program)].into(),
+            ..LaunchEnv::default()
+        };
         let p = plan(&r, &t).unwrap();
         assert_eq!(p.cwd, PathBuf::from("/wt/fix login"));
         assert_eq!(strs(&p.args[..3]), ["-T", "vett: fix-login", "-e"]);
         let mut tagged: Vec<OsString> = vec!["env".into(), "VETT_TASK=fix-login".into()];
-        tagged.extend(p.claude.iter().cloned());
+        tagged.extend(p.agent.iter().cloned());
         assert_eq!(p.args[3..], tagged[..]);
         assert_eq!(p.args[5].as_bytes(), b"/opt/cl\xffaude");
     }
@@ -358,8 +328,8 @@ mod tests {
             kind: Kind::Kitty,
             program: "kitty".into(),
         };
-        let p = shell_plan(Path::new("/wt/a"), "a", Path::new("/bin/zsh"), &kitty);
-        assert_eq!(p.claude, Vec::<OsString>::new());
+        let p = shell_plan(Path::new("/wt/a"), "a", &["/bin/zsh".into()], &kitty);
+        assert_eq!(p.agent, Vec::<OsString>::new());
         assert_eq!(p.cwd, PathBuf::from("/wt/a"));
         assert_eq!(
             strs(&p.args),
@@ -376,7 +346,7 @@ mod tests {
             kind: Kind::Xterm,
             program: "xterm".into(),
         };
-        let p = shell_plan(Path::new("/wt/a"), "a", Path::new("/bin/zsh"), &xterm);
+        let p = shell_plan(Path::new("/wt/a"), "a", &["/bin/zsh".into()], &xterm);
         assert_eq!(p.cwd, PathBuf::from("/wt/a"));
         assert_eq!(strs(&p.args), ["-T", "vett: a", "-e", "/bin/zsh"]);
     }
@@ -389,7 +359,7 @@ mod tests {
         std::fs::write(
             &fake,
             format!(
-                "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$@\" > '{}'\n",
+                "#!/bin/sh\nprintf '%s\\n' \"$PWD\" \"$@\" > '{0}.part'\nmv '{0}.part' '{0}'\n",
                 record.display()
             ),
         )
@@ -417,7 +387,8 @@ mod tests {
             }
         }
         for _ in 0..200 {
-            if record.exists() && std::fs::read_to_string(&record).unwrap().ends_with('\n') {
+            // Whole once it is there: it is renamed into place.
+            if record.exists() {
                 break;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));

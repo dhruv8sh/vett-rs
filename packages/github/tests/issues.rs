@@ -70,6 +70,13 @@ fn answer(name: &str, args: &Value) -> Result<Value, Error> {
             issue("o/api", 7, "Paging"),
         ], "warnings": [] }),
         "issue.graph" => graph(),
+        "issue.get" => json!({
+            "repo": args["repo"], "number": args["number"], "body": "It **hangs** on submit.",
+            "comments": [
+                { "author": "bob", "body": "Since v2." },
+                { "author": "eve", "body": "Same here." },
+            ],
+        }),
         "issue.draft" => json!({ "title": "Drafted", "body": "Body" }),
         _ => json!({ "ran": name }),
     })
@@ -91,7 +98,7 @@ fn rows_join_the_list_and_the_graph() {
         rows[0],
         json!({
             "id": LOGIN, "project": "web", "repo": "o/web", "kind": "issue", "number": 10,
-            "title": "Login page", "author": "ann", "assignees": ["me", "bob"], "mine": true,
+            "ref": "#10", "title": "Login page", "author": "ann", "assignees": ["me", "bob"], "mine": true,
             "work": "blocked", "milestone": "v1.0", "labels": ["bug", "p1"], "status": "Todo",
             "parent": 20, "parent_text": "#20 Accounts",
             // One of another repository keeps its name.
@@ -126,6 +133,7 @@ fn rows_join_the_list_and_the_graph() {
                 json!({ "scope": "all", "state": "open", "mine": true, "limit": 500 })
             ),
             ("issue.graph".to_owned(), json!({ "scope": "all" })),
+            ("task.list".to_owned(), json!({})),
         ]
     );
 }
@@ -278,7 +286,7 @@ fn the_view_on_both_surfaces() {
         text.contains("Login page") && text.contains("Issue o/web#11"),
         "{text}"
     );
-    tui.press(&mut host, "enter");
+    tui.press(&mut host, "esc");
     let text = tui.text(&mut host);
     for w in ["Login page", "web", "#11, o/api"] {
         assert!(text.contains(w), "`{w}`:\n{text}");
@@ -302,6 +310,19 @@ fn the_view_on_both_surfaces() {
     ] {
         assert!(tree.contains(w), "`{w}`: {tree}");
     }
+}
+
+/// The button of `tree` labelled `label`.
+fn widget<'a>(tree: &'a Value, label: &str) -> &'a Value {
+    fn find<'a>(v: &'a Value, label: &str) -> Option<&'a Value> {
+        match v {
+            Value::Object(o) if v["label"] == label && o.contains_key("effect") => Some(v),
+            Value::Object(o) => o.values().find_map(|v| find(v, label)),
+            Value::Array(a) => a.iter().find_map(|v| find(v, label)),
+            _ => None,
+        }
+    }
+    find(tree, label).unwrap_or_else(|| panic!("`{label}`: {tree}"))
 }
 
 #[test]
@@ -331,8 +352,16 @@ fn quick_filters_change_the_query() {
     let tree = host.render(view.clone()).to_string();
     assert!(tree.contains("nothing here is ready to start"), "{tree}");
     view.surface = Surface::Gui;
-    let tree = host.render(view).to_string();
-    assert!(tree.contains("✔ Ready to start"), "{tree}");
+    let tree = host.render(view);
+    // A check box: ticked while it filters, empty while it does not.
+    for (label, on) in [
+        ("Ready to start", true),
+        ("Mine", false),
+        ("Blocked", false),
+    ] {
+        let found = widget(&tree, label);
+        assert_eq!(found["checked"], on, "{label}: {found}");
+    }
 }
 
 #[test]
@@ -367,7 +396,7 @@ fn keys_open_copy_and_prefill() {
         s.select(&[LOGIN, TOKENS]);
         s.press(&mut host, "L");
         let tree = s.render(&mut host).to_string();
-        assert!(tree.contains("\"Labels of 2 issues\""), "{tree}");
+        assert!(tree.contains("\"Labels of 2 selected issues\""), "{tree}");
         for key in ["c", "B"] {
             let effects = s.press(&mut host, key);
             let why = effects["notify"].as_str().expect("a notice");
@@ -531,4 +560,380 @@ fn a_drafted_issue_is_confirmed_before_it_is_opened() {
 #[test]
 fn every_state_draws_on_both_surfaces() {
     check_every_state(&mut host(), "issues");
+}
+
+#[test]
+fn enter_opens_the_issue_and_closes_it() {
+    let mut host = host();
+    for surface in SURFACES {
+        // The desktop's pane is open from the start: `enter` fills it and does not close it.
+        let mut s = Screen::open(&mut host, "issues", surface);
+        host.take_calls();
+        s.press(&mut host, "enter");
+        assert_eq!(
+            host.take_calls(),
+            [(
+                "issue.get".to_owned(),
+                json!({ "repo": "o/web", "number": 10 })
+            )]
+        );
+        let tree = s.render(&mut host).to_string();
+        for w in ["It **hangs** on submit.", "bob", "Since v2.", "Same here."] {
+            assert!(tree.contains(w), "{surface:?} `{w}`: {tree}");
+        }
+        // Another issue does not show this one's text.
+        s.focus(TOKENS);
+        let tree = s.render(&mut host).to_string();
+        // (The desktop's buttons carry the state, so only what is drawn counts.)
+        assert!(
+            !tree.contains(r#""type":"markdown""#) && tree.contains("Issue o/web#11"),
+            "{surface:?}: {tree}"
+        );
+        s.focus(LOGIN);
+        s.press(&mut host, "enter");
+        assert_eq!(s.state["detail"], false);
+        assert_eq!(host.take_calls(), [], "closing asks for nothing");
+        // Opened again, it is as it is now.
+        s.press(&mut host, "enter");
+        assert_eq!(host.take_calls().len(), 1);
+        s.press(&mut host, "esc");
+        assert_eq!(s.state["detail"], false);
+    }
+    let mut s = Screen::open(&mut host, "issues", Surface::Tui);
+    s.press(&mut host, "enter");
+    let text = s.text(&mut host);
+    for w in ["blocked by", "Description", "on submit.", "Since v2."] {
+        assert!(text.contains(w), "`{w}`:\n{text}");
+    }
+}
+
+#[test]
+fn the_desktop_opens_the_issue_with_a_button() {
+    let mut host = host();
+    let mut s = Screen::open(&mut host, "issues", Surface::Gui);
+    assert!(s.render(&mut host).to_string().contains("Show description"));
+    let rows = s.action_input(&[LOGIN.to_owned()]);
+    let value = host.action("issues", "details", rows, Value::Null).unwrap();
+    let result = json!({ "action": "details", "ok": true, "dry_run": false, "value": value });
+    let effects = host.action_result(s.view(), result);
+    s.apply(&effects);
+    let tree = s.render(&mut host).to_string();
+    assert!(tree.contains("on submit.") && !tree.contains("Show description"));
+}
+
+#[test]
+fn an_issue_that_cannot_be_read_says_why() {
+    let mut host = host();
+    let mut s = Screen::open(&mut host, "issues", Surface::Tui);
+    host.set_primitives(|_, _| Err(down("GitHub is down")));
+    s.press(&mut host, "enter");
+    let text = s.text(&mut host);
+    assert!(
+        text.contains("could not read the issue") && text.contains("Login page"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_long_issue_keeps_its_latest_comments_in_a_small_state() {
+    let mut host = host();
+    let mut s = Screen::open(&mut host, "issues", Surface::Tui);
+    host.set_primitives(|_, _| {
+        let comments: Vec<Value> = (0..40)
+            .map(|i| json!({ "author": format!("user{i}"), "body": "é".repeat(5000) }))
+            .collect();
+        Ok(json!({ "body": "é".repeat(50_000), "comments": comments }))
+    });
+    s.press(&mut host, "enter");
+    assert!(s.state.to_string().chars().count() < 14_000);
+    let tree = s.render(&mut host).to_string();
+    assert!(tree.contains("user39") && !tree.contains("user0\""));
+    assert!(tree.contains("earlier: o opens the issue") && tree.contains("Long text is cut"));
+}
+
+/// The drop-down of `tree` labelled `label`.
+fn menu<'a>(tree: &'a Value, label: &str) -> Option<&'a Value> {
+    match tree {
+        Value::Object(o) if tree["type"] == "menu" && tree["label"] == label => {
+            o.contains_key("items").then_some(tree)
+        }
+        Value::Object(o) => o.values().find_map(|v| menu(v, label)),
+        Value::Array(a) => a.iter().find_map(|v| menu(v, label)),
+        _ => None,
+    }
+}
+
+/// What picking `item` of the drop-down `label` does.
+fn pick(tree: &Value, label: &str, item: &str) -> Value {
+    let menu = menu(tree, label).unwrap_or_else(|| panic!("no `{label}` in {tree}"));
+    let items = menu["items"].as_array().unwrap();
+    let found = items.iter().find(|i| i["label"] == item);
+    found.unwrap_or_else(|| panic!("no `{item}` in {menu}"))["effect"].clone()
+}
+
+#[test]
+fn drop_downs_filter_and_group() {
+    let mut h = host();
+    let mut s = Screen::open(&mut h, "issues", Surface::Gui);
+    let used = s.extras["filters"].clone();
+    for (label, field, word) in [
+        ("Assignee", "assignees", "assignee"),
+        ("Author", "author", "author"),
+        ("Label", "labels", "label"),
+        ("Milestone", "milestone", "milestone"),
+        ("Status", "status", "status"),
+    ] {
+        let tree = s.render(&mut h);
+        let Some(first) = used[field][0].as_str() else {
+            assert!(menu(&tree, label).is_none(), "nothing to choose: {label}");
+            continue;
+        };
+        let query = pick(&tree, label, first)["query"].to_string();
+        assert!(query.contains(&format!("{word}:")), "{label}: {query}");
+    }
+    assert!(used["labels"][0].is_string(), "{used}");
+    assert_eq!(
+        pick(&s.render(&mut h), "Group by", "Work")["query"],
+        "group:work"
+    );
+    assert_eq!(
+        pick(&s.render(&mut h), "Sort", "Recently updated")["query"],
+        "sort:updated-desc"
+    );
+    s.query = "is:ready by:ann".into();
+    assert_eq!(
+        pick(&s.render(&mut h), "Author", "Any")["query"],
+        "is:ready"
+    );
+}
+
+#[test]
+fn every_order_and_grouping_offered_is_one_of_the_page() {
+    let mut h = host();
+    let spec = h.declaration().tabs["issues"].clone();
+    let fields = spec["fields"].as_array().unwrap();
+    let s = Screen::open(&mut h, "issues", Surface::Gui);
+    let tree = s.render(&mut h);
+    for (label, word) in [("Sort", "sort:"), ("Group by", "group:")] {
+        for item in &menu(&tree, label).unwrap()["items"].as_array().unwrap()[1..] {
+            let query = item["effect"]["query"].as_str().unwrap();
+            let key = query.split(word).nth(1).unwrap();
+            let key = key.trim_end_matches("-asc").trim_end_matches("-desc");
+            let field = fields.iter().find(|f| f["key"] == key);
+            let field = field.unwrap_or_else(|| panic!("no field `{key}`"));
+            assert!(word != "sort:" || field["sortable"] != false, "{key}");
+        }
+    }
+}
+
+/// What a tap on the card of `id` does.
+fn tap_card(s: &mut Screen, host: &mut FakeHost, id: &str) {
+    s.focus(id);
+    s.press(host, "enter");
+}
+
+#[test]
+fn a_phone_opens_an_issue_and_goes_back() {
+    let mut host = host();
+    let mut s = Screen::open(&mut host, "issues", Surface::Mobile);
+    let list = s.render(&mut host).to_string();
+    assert!(
+        list.contains(r#""type":"cards""#) && list.contains(r#""ref""#),
+        "{list}"
+    );
+    assert!(!list.contains("Issue o/web#10"), "{list}");
+    tap_card(&mut s, &mut host, LOGIN);
+    let detail = s.render(&mut host).to_string();
+    for w in ["Issue o/web#10", "#11 Tokens", "on submit.", "Since v2."] {
+        assert!(detail.contains(w), "`{w}`: {detail}");
+    }
+    assert!(!detail.contains(r#""type":"cards""#), "{detail}");
+    let url = "https://github.com/o/web/issues/10";
+    assert_eq!(s.tap(&mut host, "Copy URL"), json!({ "copy": url }));
+    s.tap(&mut host, "Back");
+    assert!(
+        s.render(&mut host)
+            .to_string()
+            .contains(r#""type":"cards""#)
+    );
+    // The same card opens again: a tap never closes.
+    for _ in 0..2 {
+        tap_card(&mut s, &mut host, LOGIN);
+        assert_eq!(s.state["detail"], true);
+    }
+}
+
+#[test]
+fn a_phone_filters_and_says_what_to_untick() {
+    let mut host = host();
+    let mut s = Screen::open(&mut host, "issues", Surface::Mobile);
+    for (label, query) in [
+        ("Mine", "is:mine"),
+        ("Ready to start", "is:ready"),
+        ("Blocked", "is:blocked"),
+        ("Recently updated", "sort:updated-desc"),
+        ("bug", "label:bug"),
+    ] {
+        assert_eq!(s.tap(&mut host, label)["query"], query, "{label}");
+    }
+    s.query = "is:mine by:nobody".into();
+    let tree = s.render(&mut host).to_string();
+    assert!(tree.contains("untick Mine for everyone's"), "{tree}");
+}
+
+#[test]
+fn a_phone_makes_and_comments_with_the_same_actions() {
+    let mut host = host();
+    let mut s = Screen::open(&mut host, "issues", Surface::Mobile);
+    s.tap(&mut host, "New issue…");
+    let sent = s.submit(&mut host, "new", json!({ "description": "login breaks" }));
+    let rows = s.action_input(&sent.rows);
+    host.take_calls();
+    let value = host.action("issues", "new", rows, sent.args).unwrap();
+    assert_eq!(host.take_calls()[0].0, "issue.draft");
+    let result = json!({ "action": "new", "ok": true, "value": value });
+    let effects = host.action_result(s.view(), result);
+    s.apply(&effects);
+    let tree = s.render(&mut host).to_string();
+    assert!(tree.contains("The drafted issue") && tree.contains("Body"));
+    assert!(!tree.contains("fill\":2"), "it scrolls as a whole: {tree}");
+    let sent = s.submit(&mut host, "new_confirm", json!({}));
+    assert_eq!(
+        (sent.action.as_str(), &sent.args["body"]),
+        ("new", &json!("Body"))
+    );
+    s.tap(&mut host, "Back");
+
+    tap_card(&mut s, &mut host, LOGIN);
+    s.tap(&mut host, "Comment…");
+    let sent = s.submit(&mut host, "comment", json!({ "body": "On it" }));
+    assert_eq!(
+        (sent.action.as_str(), &sent.rows[..]),
+        ("comment", &[LOGIN.to_owned()][..])
+    );
+    s.tap(&mut host, "Back");
+    assert_eq!(s.state["detail"], true, "back to the issue");
+    for (label, heading) in [
+        ("Assign…", "Assign o/web#10"),
+        ("Set milestone…", "Milestone of o/web#10"),
+        ("Edit labels…", "Labels of o/web#10"),
+        ("Set parent…", "Parent of o/web#10"),
+        ("Edit blockers…", "Blockers of o/web#10"),
+    ] {
+        s.tap(&mut host, label);
+        let tree = s.render(&mut host).to_string();
+        assert!(tree.contains(heading), "{label}: {tree}");
+        s.tap(&mut host, "Back");
+    }
+}
+
+#[test]
+fn a_phone_never_acts_on_an_issue_that_does_not_show() {
+    let mut host = host();
+    let mut s = Screen::open(&mut host, "issues", Surface::Mobile);
+    // Its issue was closed elsewhere: the highlight is on the next one, the page on the list.
+    tap_card(&mut s, &mut host, LOGIN);
+    s.tap(&mut host, "Comment…");
+    s.focus(TOKENS);
+    let tree = s.render(&mut host).to_string();
+    assert!(
+        tree.contains(r#""type":"cards""#) && !tree.contains("Comment on"),
+        "{tree}"
+    );
+    tap_card(&mut s, &mut host, TOKENS);
+    let tree = s.render(&mut host).to_string();
+    assert!(
+        tree.contains("Issue o/web#11") && !tree.contains("Comment on"),
+        "{tree}"
+    );
+
+    // Forms go to the selection, so they are over the list and not in another's detail.
+    s.select(&[LOGIN, PAGES]);
+    let tree = s.render(&mut host).to_string();
+    assert!(
+        tree.contains("2 selected in the list") && !tree.contains("Edit labels…"),
+        "{tree}"
+    );
+    s.tap(&mut host, "Back");
+    s.tap(&mut host, "Labels of 2…");
+    assert!(
+        s.render(&mut host)
+            .to_string()
+            .contains("Labels of 2 selected issues")
+    );
+    assert_eq!(
+        s.submit(&mut host, "labels", json!({ "edit": "+x" }))
+            .rows
+            .len(),
+        2
+    );
+}
+
+/// The text came after they had gone back: the list stays.
+#[test]
+fn late_text_does_not_reopen_an_issue_on_a_phone() {
+    let mut host = host();
+    let mut s = Screen::open(&mut host, "issues", Surface::Mobile);
+    s.focus(LOGIN);
+    let value = json!({ "id": LOGIN, "body": "late" });
+    let result = json!({ "action": "details", "ok": true, "value": value });
+    let effects = host.action_result(s.view(), result);
+    s.apply(&effects);
+    assert!(
+        s.render(&mut host)
+            .to_string()
+            .contains(r#""type":"cards""#)
+    );
+}
+
+#[test]
+fn an_issue_leads_to_its_tasks() {
+    let mut host = FakeHost::start(Issues::default(), |name, args| match name {
+        "task.list" => Ok(json!([
+            { "slug": "login", "repo": "o/web", "issue": 10 },
+            { "slug": "login-again", "repo": "o/web", "issue": 10 },
+            { "slug": "paging", "repo": "o/api", "issue": 7 },
+            { "slug": "other", "repo": "o/web", "issue": null },
+        ])),
+        _ => answer(name, args),
+    });
+    let rows = host.source("issues");
+    assert_eq!(rows[0]["task"], json!(["login", "login-again"]));
+    assert!(rows[1].get("task").is_none());
+    let jump = |query: &str| json!({ "tab": "page:tasks:tasks", "query": query });
+    for surface in SURFACES {
+        let mut s = Screen::open(&mut host, "issues", surface);
+        s.focus(TOKENS);
+        let none = s.press(&mut host, "V");
+        assert!(none["notify"].as_str().unwrap().contains("no task"));
+        s.focus(LOGIN);
+        let to = s.press(&mut host, "V");
+        assert_eq!(to["open_tab"], jump("repo:o/web issue:10"));
+        if surface == Surface::Gui {
+            let to = s.tap(&mut host, "Go to 2 tasks");
+            assert_eq!(to["open_tab"], jump("repo:o/web issue:10"));
+            s.focus(PAGES);
+            let to = s.tap(&mut host, "Go to task");
+            assert_eq!(to["open_tab"], jump("repo:o/api issue:7"));
+        }
+    }
+}
+
+#[test]
+fn a_closed_issue_that_was_asked_for_can_be_opened_on_github() {
+    let mut host = host();
+    let url = "https://github.com/o/web/issues/5";
+    for surface in SURFACES {
+        let mut s = Screen::open(&mut host, "issues", surface);
+        s.query = "repo:o/web number:5".into();
+        let tree = s.render(&mut host).to_string();
+        assert!(
+            tree.contains("o/web#5 is not among the open issues"),
+            "{tree}"
+        );
+        assert_eq!(s.press(&mut host, "o")["open_url"], url);
+        assert_eq!(tree.contains(url), surface == Surface::Gui);
+        s.query = "repo:o/web number:10".into();
+        assert!(!s.render(&mut host).to_string().contains("not among"));
+    }
 }

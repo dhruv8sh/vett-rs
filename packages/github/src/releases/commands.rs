@@ -3,13 +3,14 @@
 use serde_json::{Value, json};
 use vett_sdk::protocol::{Command, ViewContext};
 use vett_ui::{
-    Model, ViewState, command, copy, detail_open, dismiss, merge, notify, on_row, open_tab_at,
-    open_url, s,
+    Model, ViewState, command, copy, detail_open, dismiss, merge, notify, on_phone, on_row,
+    open_tab_at, open_url, s,
 };
 
 use super::TAB;
 use super::actions::{discard_form, has_notes, notes_form, release_form, target};
 use super::rows::count;
+use crate::issues::mobile::opened;
 
 pub(crate) fn declared() -> Vec<Command> {
     let c = |name, key, short, help, on_item| command(TAB, name, key, short, help, on_item);
@@ -73,6 +74,11 @@ pub(crate) fn declared() -> Vec<Command> {
     ]
 }
 
+/// What opens the notes there are: a key, or a phone's button.
+pub(crate) fn edit_button(view: &ViewContext) -> &'static str {
+    if on_phone(view) { "Edit release" } else { "e" }
+}
+
 /// Opens the form that asks for notes.
 pub(crate) fn ask_notes(view: &ViewContext, r: &Value) -> Value {
     let (id, name) = (s(&r["id"]), s(&r["title"]));
@@ -124,6 +130,7 @@ pub(crate) fn show_items(r: &Value) -> Value {
 pub(crate) fn run(view: &ViewContext, name: &str) -> Option<Value> {
     let row = |f: &dyn Fn(&Value) -> Value| on_row(view, "milestone", f);
     Some(match name {
+        "inspect" if on_phone(view) => opened(view, json!({})),
         "inspect" => ViewState::of(view).set(json!({ "detail": !detail_open(view) })),
         "esc" => esc(view),
         "notes" => row(&|r| ask_notes(view, r)),
@@ -151,7 +158,8 @@ fn esc(view: &ViewContext) -> Value {
         Some(name) => merge(
             closed,
             notify(format!(
-                "the notes of {name} are kept until vett closes: e opens them"
+                "the notes of {name} are kept until vett closes: {} opens them",
+                edit_button(view)
             )),
         ),
         None => closed,

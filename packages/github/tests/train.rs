@@ -54,7 +54,8 @@ fn host(dir: &Path, forge: &Forge) -> FakeHost {
             let forge = forge.lock().unwrap();
             Ok(match name {
                 "project.list" => json!([
-                    { "repo": "o/a", "name": "a" }, { "repo": "o/b", "name": "b" },
+                    { "repo": "o/a", "name": "a", "default_branch": "main" },
+                    { "repo": "o/b", "name": "b", "default_branch": "main" },
                 ]),
                 "pr.list" => match args["projects"].as_str() {
                     Some(repo) => match forge[repo]["error"].as_str() {
@@ -66,6 +67,9 @@ fn host(dir: &Path, forge: &Forge) -> FakeHost {
                     }
                 },
                 "pr.merge" => forge["merge"].clone(),
+                "setting.list" => json!({ "settings": [
+                    { "key": "pr.merge_method", "value": forge["method"] },
+                ] }),
                 other => panic!("unexpected primitive {other}"),
             })
         },
@@ -433,10 +437,16 @@ fn merging_takes_the_first_only_and_the_next_moves_up() {
         .unwrap();
     assert_eq!(
         h.take_calls(),
-        [(
-            "pr.merge".to_owned(),
-            json!({ "repo": "o/a", "number": 1, "stack": false, "force": false })
-        )]
+        [
+            ("setting.list".to_owned(), json!({ "project": "a" })),
+            (
+                "pr.merge".to_owned(),
+                json!({
+                    "repo": "o/a", "number": 1, "method": "squash", "stack": false,
+                    "force": false,
+                })
+            )
+        ]
     );
     // GitHub may still list it for a moment; what is next shows as GitHub reports it.
     f.lock().unwrap()["o/a"]["items"][1]["mergeable"] = json!("unknown");
@@ -585,4 +595,97 @@ fn every_state_draws_on_both_surfaces() {
     check_every_state(&mut h, "train");
     f.lock().unwrap()["o/a"] = json!({ "error": "HTTP 502" });
     check_every_state(&mut h, "train");
+}
+
+#[test]
+fn a_phone_orders_the_train_and_asks_before_merging() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut h = host(dir.path(), &forge());
+    let s = Screen::open(&mut h, "train", Surface::Mobile);
+    let empty = s.render(&mut h).to_string();
+    assert!(
+        empty.contains("train is empty") && !empty.contains("T on"),
+        "{empty}"
+    );
+    add(&mut h, &ALL);
+    let mut s = Screen::open(&mut h, "train", Surface::Mobile);
+    let list = s.render(&mut h).to_string();
+    assert!(list.contains("o/a#1 is ready to merge into main"), "{list}");
+    let jump = s.tap(&mut h, "Add pull requests…");
+    assert_eq!(jump["open_tab"], "page:github:prs");
+
+    s.focus("o/a#2");
+    s.press(&mut h, "enter");
+    let detail = s.render(&mut h).to_string();
+    for w in ["o/a#2", "Change 2", "2 of 3", "checks are running"] {
+        assert!(detail.contains(w), "`{w}` in {detail}");
+    }
+    h.take_calls();
+    // Only asks: the action is always confirmed.
+    assert_eq!(
+        s.tap(&mut h, "Merge #1…"),
+        json!({ "action": "merge", "rows": ["o/a#1"] })
+    );
+    assert_eq!(h.take_calls(), []);
+    // The open one, whatever is selected.
+    s.select(&["o/a#1"]);
+    for (label, action) in [
+        ("Move up", "up"),
+        ("Move down", "down"),
+        ("Remove from the train", "remove"),
+    ] {
+        let sent = s.tap(&mut h, label);
+        assert_eq!(sent, json!({ "action": action, "rows": ["o/a#2"] }));
+    }
+    assert_eq!(
+        s.tap(&mut h, "Copy URL")["copy"],
+        "https://github.com/o/a/pull/2"
+    );
+    s.tap(&mut h, "Back");
+    assert_eq!(
+        s.tap(&mut h, "Remove from the train (1)"),
+        json!({ "action": "remove" })
+    );
+    s.select(&[]);
+    assert_eq!(s.render(&mut h).to_string(), list);
+}
+
+/// A release pull request (`main` into `production`) is not under everything that goes into
+/// `main`.
+#[test]
+fn an_open_release_pull_request_blocks_nothing() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = forge();
+    let mut h = host(dir.path(), &f);
+    add(&mut h, &ALL);
+    let release = pr(
+        "o/a",
+        9,
+        json!({ "head_ref": "main", "base_ref": "production" }),
+    );
+    let mut state = f.lock().unwrap();
+    state["o/a"]["items"].as_array_mut().unwrap().push(release);
+    drop(state);
+    let rows = h.source("train");
+    assert_eq!(rows[0]["id"], "o/a#1");
+    assert_eq!(
+        (&rows[0]["ready"], &rows[0]["misplaced"]),
+        (&json!(true), &json!(false))
+    );
+}
+
+#[test]
+fn the_train_merges_as_the_project_is_set_to() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = forge();
+    let mut h = host(dir.path(), &f);
+    add(&mut h, &ALL);
+    f.lock().unwrap()["method"] = json!("rebase");
+    let rows = h.source("train");
+    h.take_calls();
+    h.action("train", "merge", rows[..1].to_vec(), json!({}))
+        .unwrap();
+    let calls = h.take_calls();
+    let merge = calls.iter().find(|(name, _)| name == "pr.merge").unwrap();
+    assert_eq!(merge.1["method"], "rebase");
 }

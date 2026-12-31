@@ -33,6 +33,7 @@ pub(crate) fn tab() -> Value {
     json!({
         "title": "Costs",
         "position": 11,
+        "surfaces": vett_ui::EVERYWHERE,
         "key": "id",
         "fields": [
             one_of("by", json!(GROUPS)),
@@ -84,6 +85,23 @@ pub(crate) fn percent(part: f64, whole: f64) -> String {
     }
 }
 
+pub(crate) fn digits(n: u64) -> String {
+    let plain = n.to_string();
+    let mut out = String::new();
+    for (i, c) in plain.chars().enumerate() {
+        if i > 0 && (plain.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// `1 call`, `1,200 calls`.
+pub(crate) fn calls(n: u64) -> String {
+    format!("{} {}", digits(n), if n == 1 { "call" } else { "calls" })
+}
+
 fn each(v: &Value) -> &[Value] {
     v.as_array().map_or(&[], Vec::as_slice)
 }
@@ -120,6 +138,8 @@ fn rows_of(report: &Value, by: &str, since: &str, project: Option<&str>) -> Vec<
                 "scope": scope,
                 "project": project,
                 "calls": r["calls"],
+                // For a card, which has no heading to say what a number is.
+                "count": calls(r["calls"].as_u64().unwrap_or(0)),
                 "cost": money(usd),
                 "usd": usd,
                 "share": percent(usd, whole),

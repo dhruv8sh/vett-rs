@@ -308,7 +308,92 @@ pub fn issue_prompt(issue: &ForgeItem, comments: &[IssueComment]) -> String {
     text
 }
 
-/// The branch a task without a ticket works on.
-pub fn branch_for(slug: &str) -> String {
-    format!("vett/{slug}")
+/// What a session is told about being `task`'s. It may become part of a system prompt: nothing
+/// a stranger can write freely, such as an issue's title, belongs in it.
+pub fn task_note(task: &Task) -> String {
+    let slug = &task.slug;
+    let mut text = format!(
+        "You are working on the vett task `{slug}`. vett gives each task a branch and a git \
+         worktree of its own: this one's are `{}` (from `{}`) and {}. Work only there. \
+         `vett task show {slug}` shows the task. ",
+        task.branch,
+        task.base,
+        task.worktree.display()
+    );
+    let _ = match task.pr_number {
+        Some(pr) => write!(text, "Its pull request is #{pr}."),
+        None => write!(
+            text,
+            "When asked to open its pull request, use `vett pr create {slug}`."
+        ),
+    };
+    text
+}
+
+/// The types of conventional commits, which start the branches vett makes.
+const BRANCH_TYPES: [&str; 11] = [
+    "feat", "fix", "docs", "refactor", "test", "perf", "ci", "build", "chore", "style", "revert",
+];
+
+/// The branch of a new task, `<type>/<slug>`, named as conventional commits are: the type is
+/// the one its name starts with (`fix(cli): …`), else what a label of its issue says, else
+/// what its first word does, else `feat`.
+pub fn branch_for(name: &str, labels: &[String]) -> CoreResult<String> {
+    let name = name.trim();
+    if let Some((kind, rest)) = conventional(name) {
+        return Ok(format!("{kind}/{}", slugify(rest)?));
+    }
+    // `Fix login` and `fix-login` alike.
+    let (first, rest) = name
+        .split_once(|c: char| !c.is_alphanumeric())
+        .unwrap_or((name, ""));
+    let kind = labels
+        .iter()
+        // `kind/bug`, `type: bug`
+        .find_map(|l| branch_type(l.rsplit(['/', ':']).next().unwrap_or(l)))
+        .or_else(|| branch_type(first))
+        .unwrap_or("feat");
+    // `fix/login`, not `fix/fix-login`.
+    let slug = match slugify(rest) {
+        Ok(slug) if first.eq_ignore_ascii_case(kind) => slug,
+        _ => slugify(name)?,
+    };
+    Ok(format!("{kind}/{slug}"))
+}
+
+/// `fix(cli)!: the login` → `fix` and `the login`.
+fn conventional(name: &str) -> Option<(&'static str, &str)> {
+    let (head, rest) = name.split_once(':')?;
+    let head = head.trim_end_matches('!');
+    let kind = match head.split_once('(') {
+        Some((kind, scope)) => scope.ends_with(')').then_some(kind)?,
+        None => head,
+    };
+    let known = BRANCH_TYPES
+        .into_iter()
+        .find(|t| t.eq_ignore_ascii_case(kind.trim()))?;
+    slugify(rest).is_ok().then_some((known, rest))
+}
+
+/// The type a word stands for: a label, or the verb a task's name starts with.
+fn branch_type(word: &str) -> Option<&'static str> {
+    let word = word.trim().to_ascii_lowercase();
+    Some(match word.as_str() {
+        "bug" | "bugfix" | "regression" | "fix" | "fixes" | "correct" | "resolve" | "repair" => {
+            "fix"
+        }
+        "feature" | "enhancement" | "feat" | "add" | "implement" | "support" => "feat",
+        "doc" | "docs" | "documentation" | "document" => "docs",
+        "refactor" | "refactoring" | "restructure" | "rename" | "simplify" | "extract" | "move" => {
+            "refactor"
+        }
+        "test" | "tests" | "testing" => "test",
+        "perf" | "performance" | "optimize" | "optimise" => "perf",
+        "ci" => "ci",
+        "build" | "dependencies" | "bump" | "upgrade" => "build",
+        "chore" | "review" | "triage" | "cleanup" | "remove" | "delete" => "chore",
+        "style" | "format" => "style",
+        "revert" => "revert",
+        _ => return None,
+    })
 }

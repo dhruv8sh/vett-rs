@@ -223,7 +223,7 @@ impl Env {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        let _ = self.vett().args(["daemon", "stop"]).output();
+        let _ = self.vett().args(["daemon", "stop", "--force"]).output();
     }
 }
 
@@ -1211,7 +1211,7 @@ fn task_new_creates_branch_and_worktree() {
     assert!(wt.starts_with(std::fs::canonicalize(env.home.path()).unwrap()));
     assert_eq!(
         git_stdout(&wt, &["rev-parse", "--abbrev-ref", "HEAD"]).trim(),
-        "vett/fix-login"
+        "fix/login"
     );
 
     let (_, listed) = env.json(&["list", "worktrees"]);
@@ -1293,14 +1293,14 @@ fn task_prune_removes_worktrees_of_abandoned_tasks() {
     let (code, doc) = env.json(&["task", "prune"]);
     assert_eq!((code, doc["results"].as_array().unwrap().len()), (0, 0));
     // Branches are kept.
-    let branches = git_stdout(&env.repo, &["branch", "--list", "vett/*"]);
+    let branches = git_stdout(&env.repo, &["branch", "--list", "*/*"]);
     assert_eq!(branches.lines().count(), 3, "{branches}");
 }
 
 #[test]
 fn duplicate_task_is_refused_and_leaves_nothing() {
     let env = Env::new();
-    git(&env.repo, &["branch", "vett/taken"]);
+    git(&env.repo, &["branch", "feat/taken"]);
     let (code, body) = env.json(&["task", "new", "taken"]);
     assert_eq!(code, 4, "{body}");
     assert_eq!(body["error"]["code"], "conflict");
@@ -1316,7 +1316,7 @@ fn duplicate_task_is_refused_and_leaves_nothing() {
     // Exactly one task row, one task branch besides the pre-existing one, one extra worktree.
     let (_, tasks) = env.json(&["task", "list"]);
     assert_eq!(tasks.as_array().unwrap().len(), 1, "{tasks}");
-    let branches = git_stdout(&env.repo, &["branch", "--list", "vett/*"]);
+    let branches = git_stdout(&env.repo, &["branch", "--list", "*/*"]);
     assert_eq!(branches.lines().count(), 2, "{branches}");
     let worktrees = git_stdout(&env.repo, &["worktree", "list", "--porcelain"]);
     assert_eq!(worktrees.matches("worktree ").count(), 2, "{worktrees}");
@@ -1343,7 +1343,7 @@ fn abandon_can_remove_the_worktree_but_keeps_the_branch() {
     assert_eq!(code, 0, "{done}");
     assert_eq!(done["status"], "abandoned");
     assert!(!wt.exists());
-    assert!(git_stdout(&env.repo, &["branch", "--list", "vett/scratch"]).contains("vett/scratch"));
+    assert!(git_stdout(&env.repo, &["branch", "--list", "feat/scratch"]).contains("feat/scratch"));
 }
 
 #[test]
@@ -1644,6 +1644,8 @@ fn fake_terminal(env: &Env) -> PathBuf {
     )
     .unwrap();
     std::fs::set_permissions(&kitty, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The window never runs it, but it must be there to open one.
+    write_executable(&env.bin.join("claude"), "#!/bin/sh\n");
     let config = env.home.path().join("config");
     std::fs::create_dir_all(&config).unwrap();
     std::fs::write(
@@ -1654,7 +1656,9 @@ fn fake_terminal(env: &Env) -> PathBuf {
     record
 }
 
-fn recorded_argv(record: &Path) -> Vec<String> {
+/// The command the fake terminal was given. An agent's window shows its session in the daemon:
+/// the agent's own command then stands for that.
+fn recorded_argv(env: &Env, record: &Path) -> Vec<String> {
     let deadline = Instant::now() + Duration::from_secs(10);
     while !record.exists() {
         assert!(Instant::now() < deadline, "the fake terminal never ran");
@@ -1662,11 +1666,29 @@ fn recorded_argv(record: &Path) -> Vec<String> {
     }
     let bytes = std::fs::read(record).unwrap();
     std::fs::remove_file(record).unwrap();
-    bytes
+    let mut argv: Vec<String> = bytes
         .split(|b| *b == 0)
         .filter(|a| !a.is_empty())
         .map(|a| String::from_utf8_lossy(a).into_owned())
-        .collect()
+        .collect();
+    let Some(at) = argv.windows(2).position(|w| w == ["session", "attach"]) else {
+        return argv;
+    };
+    let (code, sessions) = env.json(&["session", "list"]);
+    assert_eq!(code, 0, "{sessions}");
+    let shown = |s: &&Value| s["id"] == argv[at + 2].as_str();
+    let session = sessions.as_array().unwrap().iter().find(shown).unwrap();
+    let command = session["command"].as_array().unwrap().iter();
+    let command: Vec<String> = command.map(|a| a.as_str().unwrap().into()).collect();
+    argv.splice(at - 1.., command);
+    // Every task's session is told so; the tests compare the rest.
+    if let Some(at) = argv.iter().position(|a| a == "--append-system-prompt") {
+        let note: Vec<String> = argv.drain(at..at + 2).collect();
+        let task = argv.iter().find_map(|a| a.strip_prefix("VETT_TASK="));
+        let named = format!("the vett task `{}`", task.unwrap());
+        assert!(note[1].contains(&named), "{note:?}");
+    }
+    argv
 }
 
 #[test]
@@ -1702,7 +1724,7 @@ fn task_launch_opens_claude_in_the_configured_terminal() {
     assert!(warnings.contains("@nope.rs"), "{warnings}");
     assert!(!warnings.contains("README"), "{warnings}");
 
-    let argv = recorded_argv(&record);
+    let argv = recorded_argv(&env, &record);
     assert_eq!(argv[0], worktree, "the terminal runs in the worktree");
     let expected_prompt = format!("{hostile}\n\n@{}", env.repo.join("README.md").display());
     assert_eq!(
@@ -1722,7 +1744,7 @@ fn task_launch_opens_claude_in_the_configured_terminal() {
             "high",
             "--add-dir",
             &env.repo.display().to_string(),
-            "--",
+            "--prefill",
             &expected_prompt,
         ]
     );
@@ -1760,7 +1782,7 @@ fn task_launch_opens_claude_in_the_configured_terminal() {
         "--i-understand-bypass",
     ]);
     assert_eq!(code, 0, "{ok}");
-    let argv = recorded_argv(&record);
+    let argv = recorded_argv(&env, &record);
     assert_eq!(
         argv[6..],
         [
@@ -1770,6 +1792,107 @@ fn task_launch_opens_claude_in_the_configured_terminal() {
             "--dangerously-skip-permissions"
         ]
     );
+}
+
+/// `vett session attach` in a terminal of its own.
+struct Attached {
+    master: Box<dyn portable_pty::MasterPty + Send>,
+    child: Box<dyn portable_pty::Child + Send + Sync>,
+    seen: std::sync::Arc<std::sync::Mutex<String>>,
+}
+
+impl Attached {
+    fn to(env: &Env, id: &str) -> Self {
+        use std::io::Read;
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .unwrap();
+        let mut cmd = portable_pty::CommandBuilder::new(env.vett().get_program());
+        cmd.args(["session", "attach", id]);
+        for (k, v) in env.vett().get_envs() {
+            match v {
+                Some(v) => cmd.env(k, v),
+                None => cmd.env_remove(k),
+            }
+        }
+        let child = pair.slave.spawn_command(cmd).unwrap();
+        let mut from = pair.master.try_clone_reader().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let to = seen.clone();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = from.read(&mut buf) {
+                let text = String::from_utf8_lossy(&buf[..n]);
+                to.lock().unwrap().push_str(&text);
+            }
+        });
+        Self {
+            master: pair.master,
+            child,
+            seen,
+        }
+    }
+
+    fn until(&self, text: &str) {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !self.seen.lock().unwrap().contains(text) {
+            let seen = self.seen.lock().unwrap().clone();
+            assert!(Instant::now() < deadline, "no {text:?} in {seen:?}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}
+
+#[test]
+fn an_agent_goes_on_in_the_daemon_when_its_window_closes() {
+    use std::io::Write;
+    let env = Env::new();
+    fake_terminal(&env);
+    let script =
+        "#!/bin/sh\necho \"at work on $VETT_TASK\"\nwhile read l; do echo \"got $l\"; done\n";
+    write_executable(&env.bin.join("claude"), script);
+    let (code, launched) = env.json(&["task", "new", "Fix login", "--launch", "--yes"]);
+    assert_eq!(code, 0, "{launched}");
+    let id = launched["launch"]["session"].as_str().unwrap();
+
+    let mut first = Attached::to(&env, id);
+    first.until("at work on fix-login");
+    // Its window closes: the terminal hangs up on it, which is what `kill` sends.
+    first.child.kill().unwrap();
+    let sessions = || env.json(&["session", "list"]).1;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while sessions()[0]["attached"] != 0 {
+        assert!(Instant::now() < deadline, "{}", sessions());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(sessions()[0]["state"], "running");
+
+    // It would end with the daemon, which therefore stays.
+    for stop in [&["daemon", "stop"][..], &["daemon", "restart"], &["stop"]] {
+        let (code, err) = env.json(stop);
+        assert_ne!(code, 0, "{err}");
+        let why = err["error"]["message"].as_str().unwrap();
+        assert!(why.contains("fix-login"), "{why}");
+    }
+
+    let mut again = Attached::to(&env, "fix-login");
+    again.until("at work on fix-login");
+    let mut keys = again.master.take_writer().unwrap();
+    keys.write_all(b"hello\r").unwrap();
+    again.until("got hello");
+    keys.write_all(b"\x1c").unwrap();
+    again.until("fix-login goes on");
+    assert!(again.child.wait().unwrap().success());
+
+    let (code, stopped) = env.json(&["session", "stop", id]);
+    assert_eq!(code, 0, "{stopped}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while sessions()[0]["state"] == "running" {
+        assert!(Instant::now() < deadline, "{}", sessions());
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let (code, out) = env.json(&["daemon", "stop"]);
+    assert_eq!(code, 0, "{out}");
 }
 
 #[test]
@@ -1785,9 +1908,12 @@ fn task_new_launch_and_terminal_errors() {
     assert_eq!(launched["launch"]["task"], "quick-fix");
     assert!(launched["launch"]["pid"].is_u64(), "{launched}");
     assert_eq!(launched["launch"]["worktree"], launched["worktree"]);
-    let argv = recorded_argv(&record);
+    let argv = recorded_argv(&env, &record);
     assert_eq!(argv.last().unwrap(), "go");
-    assert_eq!(argv[argv.len() - 3..argv.len() - 1], ["claude", "--"]);
+    assert_eq!(
+        argv[argv.len() - 3..argv.len() - 1],
+        ["claude", "--prefill"]
+    );
 
     let (code, err) = env.json(&["task", "new", "other", "-p", "go"]);
     assert_eq!(code, 2, "{err}");
@@ -1942,7 +2068,7 @@ fn task_launch_uses_the_launch_profile_and_context_files_and_flags_win() {
         (&json!("plan"), &json!("high"), &json!("opus"))
     );
     assert_eq!(launched["files"], json!(["@README.md"]));
-    let argv = recorded_argv(&record);
+    let argv = recorded_argv(&env, &record);
     let claude = argv.iter().position(|a| a == "claude").unwrap();
     assert_eq!(
         argv[claude..],
@@ -1954,7 +2080,7 @@ fn task_launch_uses_the_launch_profile_and_context_files_and_flags_win() {
             "high",
             "--model",
             "opus",
-            "--",
+            "--prefill",
             "go\n\n@README.md",
         ]
     );
@@ -1977,11 +2103,19 @@ fn task_launch_uses_the_launch_profile_and_context_files_and_flags_win() {
     ]);
     assert_eq!(code, 0, "{launched}");
     assert_eq!(launched["files"], json!([]));
-    let argv = recorded_argv(&record);
+    let argv = recorded_argv(&env, &record);
     let claude = argv.iter().position(|a| a == "claude").unwrap();
     assert_eq!(
         argv[claude..],
-        ["claude", "--effort", "low", "--model", "sonnet", "--", "go"]
+        [
+            "claude",
+            "--effort",
+            "low",
+            "--model",
+            "sonnet",
+            "--prefill",
+            "go"
+        ]
     );
 }
 
@@ -2040,7 +2174,7 @@ fn task_launch_runs_as_the_task_profile_with_its_persona_and_context() {
     let (code, launched) = env.json(&["task", "launch", "fix-login", "-p", "go", "--yes"]);
     assert_eq!(code, 0, "{launched}");
     assert_eq!(launched["mode"], "plan");
-    let argv = recorded_argv(&record);
+    let argv = recorded_argv(&env, &record);
     let claude = argv.iter().position(|a| a == "claude").unwrap();
     assert_eq!(
         argv[claude..],
@@ -2052,7 +2186,7 @@ fn task_launch_runs_as_the_task_profile_with_its_persona_and_context() {
             "low",
             "--model",
             "haiku",
-            "--",
+            "--prefill",
             "## Persona\n\nBe terse.\n\ngo\n\n@README.md",
         ]
     );
@@ -2081,7 +2215,7 @@ fn task_launch_runs_as_the_task_profile_with_its_persona_and_context() {
         "--yes",
     ]);
     assert_eq!(code, 0, "{launched}");
-    let argv = recorded_argv(&record);
+    let argv = recorded_argv(&env, &record);
     let claude = argv.iter().position(|a| a == "claude").unwrap();
     assert_eq!(argv[claude + 6], "opus");
     assert_eq!(
@@ -2142,7 +2276,10 @@ fn pr_create_refuses_a_branch_without_commits_then_pushes_and_opens_it() {
     std::fs::write(worktree.join("a.txt"), "a\n").unwrap();
     git(&worktree, &["add", "."]);
     git(&worktree, &["commit", "-q", "-m", "Add a"]);
-    let (code, created) = env.json(&["pr", "create", "fix-login", "--draft", "--yes"]);
+    // Its branch names it too, slash and all.
+    let branch = task["branch"].as_str().unwrap();
+    assert!(branch.contains('/'), "{branch}");
+    let (code, created) = env.json(&["pr", "create", branch, "--draft", "--yes"]);
     assert_eq!(code, 0, "{created}");
     assert_eq!(created["number"], 7);
     assert_eq!(created["draft"], true);
@@ -2156,7 +2293,7 @@ fn pr_create_refuses_a_branch_without_commits_then_pushes_and_opens_it() {
     let pushed = StdCommand::new("git")
         .arg("-C")
         .arg(&bare)
-        .args(["rev-parse", "--verify", "refs/heads/vett/fix-login"])
+        .args(["rev-parse", "--verify", "refs/heads/fix/login"])
         .output()
         .unwrap();
     assert!(pushed.status.success());
@@ -2641,7 +2778,7 @@ fn worktree_suggested_prune_works_completely_offline() {
     std::fs::write(wt_merged.join("merged.txt"), "done\n").unwrap();
     git(&wt_merged, &["add", "."]);
     git(&wt_merged, &["commit", "-q", "-m", "Merged work"]);
-    git(&local, &["merge", "--squash", "-q", "vett/merged-feature"]);
+    git(&local, &["merge", "--squash", "-q", "feat/merged-feature"]);
     git(&local, &["commit", "-q", "-m", "Squash merged feature"]);
 
     std::fs::write(wt_wip.join("wip.txt"), "wip\n").unwrap();
@@ -2718,7 +2855,7 @@ fn worktree_suggested_prune_works_completely_offline() {
     );
     assert_eq!(
         done["branches_deleted"],
-        serde_json::json!(["vett/merged-feature"]),
+        serde_json::json!(["feat/merged-feature"]),
         "{done}"
     );
     assert_eq!(
@@ -2729,9 +2866,9 @@ fn worktree_suggested_prune_works_completely_offline() {
     assert!(!wt_merged.exists());
     assert!(wt_wip.exists());
 
-    let branches = git_stdout(&local, &["branch", "--list", "vett/*"]);
-    assert!(!branches.contains("vett/merged-feature"), "{branches}");
-    assert!(branches.contains("vett/wip-feature"), "{branches}");
+    let branches = git_stdout(&local, &["branch", "--list", "*/*"]);
+    assert!(!branches.contains("feat/merged-feature"), "{branches}");
+    assert!(branches.contains("feat/wip-feature"), "{branches}");
 
     let (_, task_after) = {
         let out = env
@@ -2782,6 +2919,7 @@ fn write_executable(path: &Path, body: &str) {
 }
 
 #[test]
+#[allow(clippy::too_many_lines, reason = "one launch after another")]
 fn task_launch_via_codex_and_vscode_codex() {
     let env = Env::new();
     let record = fake_terminal(&env);
@@ -2791,7 +2929,14 @@ fn task_launch_via_codex_and_vscode_codex() {
 
     let term_dir = env.home.path().join("term");
     let fake_codex = term_dir.join("codex");
-    write_executable(&fake_codex, "#!/bin/sh\n");
+    let typed = term_dir.join("typed");
+    write_executable(
+        &fake_codex,
+        &format!(
+            "#!/bin/sh\nstty raw -echo\nprintf '\\033[?2004h'\nexec cat > '{}'\n",
+            typed.display()
+        ),
+    );
 
     let code_record = term_dir.join("code_argv");
     let fake_code = term_dir.join("code");
@@ -2816,7 +2961,9 @@ fn task_launch_via_codex_and_vscode_codex() {
     // The daemon migrated config.toml to config.ron.
     let cfg_path = env.home.path().join("config/config.ron");
     let mut cfg = vett_daemon::config::Config::load(&cfg_path).unwrap();
-    cfg.agents.codex = Some(fake_codex.clone());
+    cfg.agents
+        .programs
+        .insert("codex".into(), fake_codex.clone());
     cfg.save(&cfg_path).unwrap();
 
     let (code, launched) = env.json(&[
@@ -2836,8 +2983,8 @@ fn task_launch_via_codex_and_vscode_codex() {
     assert_eq!(code, 0, "{launched}");
     assert_eq!(launched["launcher"], "codex");
     assert_eq!(launched["mode"], "auto");
-    assert_eq!(launched["prompt_delivery"], "cli_arg");
-    let argv = recorded_argv(&record);
+    assert_eq!(launched["prompt_delivery"], "paste");
+    let argv = recorded_argv(&env, &record);
     assert_eq!(argv[0], worktree);
     assert_eq!(
         argv[6..],
@@ -2845,13 +2992,29 @@ fn task_launch_via_codex_and_vscode_codex() {
             "env",
             "VETT_TASK=add-codex",
             fake_codex.to_str().unwrap(),
-            "--full-auto",
+            "--ask-for-approval",
+            "on-request",
+            "--sandbox",
+            "workspace-write",
             "-c",
             "model_reasoning_effort=high",
-            "--",
-            "ship it",
         ]
     );
+    // The prompt is in its input, after what the task is, and not sent.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let pasted = loop {
+        let typed = std::fs::read_to_string(&typed).unwrap_or_default();
+        if typed.ends_with("\x1b[201~") {
+            break typed;
+        }
+        assert!(Instant::now() < deadline, "not pasted: {typed:?}");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(
+        pasted.starts_with("\x1b[200~You are working on the vett task `add-codex`"),
+        "{pasted:?}"
+    );
+    assert!(pasted.ends_with("\n\nship it\x1b[201~"), "{pasted:?}");
 
     let (c1, _) = env.json(&["config", "set", "apps.vscode", fake_code.to_str().unwrap()]);
     let (c2, _) = env.json(&["config", "set", "apps.browser", fake_open.to_str().unwrap()]);
@@ -2875,7 +3038,7 @@ fn task_launch_via_codex_and_vscode_codex() {
     assert_eq!(launched["pid"], serde_json::Value::Null);
     assert_eq!(launched["target"], "vscode (openai.chatgpt)");
     assert_eq!(
-        recorded_argv(&code_record),
+        recorded_argv(&env, &code_record),
         [
             "add-codex",
             &worktree,
@@ -2888,7 +3051,11 @@ fn task_launch_via_codex_and_vscode_codex() {
         "apps.browser must not receive vscode:// URIs"
     );
     let copied = std::fs::read_to_string(env.bin.join("clipboard")).unwrap();
-    assert_eq!(copied, "hello vscode codex");
+    assert!(
+        copied.starts_with("You are working on the vett task `add-codex`"),
+        "{copied}"
+    );
+    assert!(copied.ends_with("\n\nhello vscode codex"), "{copied}");
     let warnings = launched["warnings"].to_string();
     assert!(warnings.contains("mode=plan"), "{warnings}");
 }
@@ -2900,7 +3067,7 @@ fn task_new_from_issue_names_the_task_and_starts_the_prompt_with_the_issue() {
     let (code, task) = env.json(&["task", "new", "--from-issue", "#42"]);
     assert_eq!(code, 0, "{task}");
     assert_eq!(task["slug"], "login-fails-on-safari");
-    assert_eq!(task["branch"], "vett/login-fails-on-safari");
+    assert_eq!(task["branch"], "fix/login-fails-on-safari");
     assert_eq!(task["issue"], 42);
 
     let (code, launched) = env.json(&[
@@ -2915,7 +3082,7 @@ fn task_new_from_issue_names_the_task_and_starts_the_prompt_with_the_issue() {
         "--yes",
     ]);
     assert_eq!(code, 0, "{launched}");
-    let prompt = recorded_argv(&record).last().unwrap().clone();
+    let prompt = recorded_argv(&env, &record).last().unwrap().clone();
     assert!(
         prompt.starts_with("This task is for issue #42 of acme/widget: Login fails on Safari"),
         "{prompt}"
@@ -2929,6 +3096,152 @@ fn task_new_from_issue_names_the_task_and_starts_the_prompt_with_the_issue() {
     assert_eq!(code, 2, "{err}");
     let (code, err) = env.json(&["task", "new", "--from-issue", "acme/other#4"]);
     assert_eq!(code, 2, "{err}");
+}
+
+/// The apps launch as the CLI does: with the issue, the settings and the config's programs.
+#[test]
+#[allow(clippy::too_many_lines, reason = "one launch after another")]
+fn the_apps_launch_an_agent_as_the_cli_does() {
+    use vett_view::{AgentLaunch, NotLaunched, Programs, open_agent, open_agent_in};
+    let env = Env::new();
+    let record = fake_terminal(&env);
+    let claude = env.home.path().join("term/claude");
+    let cfg_path = env.home.path().join("config/config.ron");
+    let (code, task) = env.json(&["task", "new", "--from-issue", "#42"]);
+    assert_eq!(code, 0, "{task}");
+    let mut cfg = vett_daemon::config::Config::load(&cfg_path).unwrap();
+    cfg.agents.programs.insert("claude".into(), claude.clone());
+    cfg.save(&cfg_path).unwrap();
+    // The daemon reads its config when it starts.
+    assert!(
+        env.vett()
+            .args(["daemon", "restart"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+    for (key, value) in [("permission_mode", "acceptEdits"), ("effort", "low")] {
+        let (code, out) = env.json(&["config", "set", &format!("agent.launch.{key}"), value]);
+        assert_eq!(code, 0, "{out}");
+    }
+
+    let paths = vett_paths::Paths::from_home(env.home.path());
+    let client = vett_client::Client::new(paths.socket());
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let launch = |l: AgentLaunch| {
+        rt.block_on(open_agent(
+            &client,
+            l,
+            &Programs::default(),
+            env.home.path(),
+        ))
+    };
+    let worktree = task["worktree"].as_str().unwrap();
+    let agent = AgentLaunch {
+        path: worktree.into(),
+        task: Some("login-fails-on-safari".into()),
+        project: Some("widget".into()),
+        prompt: Some("go".into()),
+        files: vec!["README.md".into()],
+        ..AgentLaunch::default()
+    };
+    let launched = || {
+        let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+        let sql = "SELECT count(*) FROM events WHERE kind = 'task.launched'";
+        db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap()
+    };
+
+    // Without the program there is no window, and nothing is recorded.
+    let Err(NotLaunched::Failed(why)) = launch(agent.clone()) else {
+        panic!("claude is missing")
+    };
+    assert!(why.contains("does not exist"), "{why}");
+    assert!(!record.exists());
+    assert_eq!(launched(), 0);
+
+    write_executable(&claude, "#!/bin/sh\n");
+    let done = launch(agent.clone()).unwrap();
+    assert!(
+        done.starts_with("launched claude for login-fails-on-safari in kitty"),
+        "{done}"
+    );
+    let argv = recorded_argv(&env, &record);
+    assert_eq!(
+        argv[6..argv.len() - 1],
+        [
+            "env",
+            "VETT_TASK=login-fails-on-safari",
+            claude.to_str().unwrap(),
+            "--permission-mode",
+            "acceptEdits",
+            "--effort",
+            "low",
+            "--prefill",
+        ]
+    );
+    let prompt = argv.last().unwrap();
+    assert!(prompt.starts_with("This task is for issue #42"), "{prompt}");
+    assert!(prompt.ends_with("\n\ngo\n\n@README.md"), "{prompt}");
+    assert_eq!(launched(), 1);
+
+    // An app with a terminal of its own opens no window, unless another one is named.
+    let own = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let to = own.clone();
+    let embed = move |e| to.lock().unwrap().push(e);
+    let inside = |l: AgentLaunch| {
+        let (programs, home) = (Programs::default(), env.home.path());
+        rt.block_on(open_agent_in(&client, l, &programs, home, Some(&embed)))
+            .unwrap()
+    };
+    let done = inside(agent.clone());
+    let said = "launched claude for login-fails-on-safari in vett";
+    assert!(done.starts_with(said), "{done}");
+    assert!(!record.exists());
+    let Some(vett_view::Embedding::Agent(e)) = own.lock().unwrap().pop() else {
+        panic!("the agent is not shown")
+    };
+    assert_eq!(e.title, "login-fails-on-safari");
+    assert_eq!(e.cwd, std::path::Path::new(worktree));
+    let started: Vec<_> = e.command[..3].iter().map(String::as_str).collect();
+    assert_eq!(started, argv[6..9]);
+    assert_eq!(launched(), 2, "recorded like any other");
+    inside(AgentLaunch {
+        terminal: Some(env.home.path().join("term/kitty").display().to_string()),
+        ..agent.clone()
+    });
+    assert_eq!(recorded_argv(&env, &record)[6..9], argv[6..9]);
+    assert!(own.lock().unwrap().is_empty());
+
+    // No permission checks: only once the person agreed.
+    let bypass = AgentLaunch {
+        mode: Some("bypassPermissions".into()),
+        ..agent.clone()
+    };
+    let Err(NotLaunched::AskBypass(mut asked)) = launch(bypass) else {
+        panic!("not asked")
+    };
+    assert!(!record.exists());
+    asked.understood = true;
+    launch(*asked).unwrap();
+    assert!(recorded_argv(&env, &record).contains(&"--dangerously-skip-permissions".to_owned()));
+
+    // A file that is not there, and the project's other launcher.
+    let missing = AgentLaunch {
+        files: vec!["nope.rs".into()],
+        ..agent.clone()
+    };
+    assert!(matches!(launch(missing), Err(NotLaunched::Failed(e)) if e.contains("nope.rs")));
+    let (code, out) = env.json(&["config", "set", "agent.launch.launcher", "codex"]);
+    assert_eq!(code, 0, "{out}");
+    write_executable(&env.home.path().join("term/codex"), "#!/bin/sh\n");
+    let programs = Programs {
+        agents: [("codex".to_owned(), env.home.path().join("term/codex"))].into(),
+        ..Programs::default()
+    };
+    let done = rt.block_on(open_agent(&client, agent, &programs, env.home.path()));
+    assert!(done.unwrap().starts_with("launched codex"));
+    assert!(recorded_argv(&env, &record)[8].ends_with("codex"));
 }
 
 #[test]
@@ -2954,4 +3267,296 @@ fn milestone_list_next_and_usage_errors() {
     assert_eq!(code, 2, "{body}");
     let (code, body) = env.json(&["milestone", "roll", "v2.1", "v1.0", "--project", "nope"]);
     assert_eq!(code, 3, "{body}");
+}
+
+/// A claude that plans, works, judges and says so as `claude -p` does. What it writes is only
+/// right once a verifier rejected it. `slow` in the note makes it work until it is stopped.
+const FAKE_STEP_CLAUDE: &str = r#"#!/bin/sh
+here="$(dirname "$0")"
+prompt="$(cat)"
+printf '%s\n' "$*" >> "$here/steps.argv"
+say() {
+  printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"at work"}]}}'
+  printf '{"type":"result","is_error":false,"total_cost_usd":0.25,"structured_output":%s}\n' "$1"
+}
+case "$prompt" in
+  *"Make a workflow"*linger*) sleep 60 ;;
+  *"Plan the work of the task"* | *"Make a workflow"*) say "$(cat "$here/plan.json")" ;;
+  *"Verify the work another agent did"*)
+    if grep -q good fixed.txt; then say '{"approved":true,"findings":[]}'
+    else say '{"approved":false,"findings":["fixed.txt:1 is bad"]}'; fi ;;
+  *slow*) sleep 60 ;;
+  *"fixed.txt:1 is bad"*) echo good > fixed.txt; say '{"status":"done","summary":"now good","question":null}' ;;
+  *) echo bad > fixed.txt; say '{"status":"done","summary":"wrote it","question":null}' ;;
+esac
+"#;
+
+impl Env {
+    fn run_reaches(&self, id: &str, state: &str) -> Value {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let (code, run) = self.json(&["workflow", "status", id]);
+            assert_eq!(code, 0, "{run}");
+            if run["state"] == state {
+                return run;
+            }
+            assert!(Instant::now() < deadline, "never {state}: {run}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+#[test]
+fn a_task_goes_through_a_suggested_workflow() {
+    let env = Env::new();
+    write_executable(&env.bin.join("claude"), FAKE_STEP_CLAUDE);
+    let by = json!({"agent": "claude", "model": "sonnet", "effort": "low", "profile": null,
+        "why": "it is mechanical"});
+    let step = |id: &str, kind: &str, needs: Value| {
+        json!({"id": id, "title": format!("Do {id}"), "kind": kind, "goal": "write it",
+            "needs": needs, "run_by": null, "verify_by": null, "writes": false, "paths": [],
+            "command": null, "done_when": []})
+    };
+    let mut write = step("write", "agent", json!([]));
+    write["run_by"] = by.clone();
+    write["verify_by"] = by;
+    write["writes"] = json!(true);
+    let mut check = step("check", "check", json!(["write"]));
+    check["command"] = json!("grep good fixed.txt");
+    let plan = json!({"why": "One file.", "nodes": [write, check]});
+    std::fs::write(env.bin.join("plan.json"), plan.to_string()).unwrap();
+
+    let (code, task) = env.json(&["task", "new", "Fix login"]);
+    assert_eq!(code, 0, "{task}");
+    let (code, run) = env.json(&["workflow", "run", "fix-login", "--wish", "small"]);
+    assert_eq!(code, 0, "{run}");
+    assert_eq!(run["state"], "planning");
+    let id = run["id"].as_str().unwrap().to_owned();
+    let run = env.run_reaches(&id, "draft");
+    assert_eq!(run["why"], "One file.");
+    let worktree = PathBuf::from(task["worktree"].as_str().unwrap());
+    assert!(
+        !worktree.join("fixed.txt").exists(),
+        "nothing before it is approved"
+    );
+
+    // The task names its newest run.
+    let (code, run) = env.json(&["workflow", "approve", "fix-login", "--cap", "5"]);
+    assert_eq!(code, 0, "{run}");
+    let run = env.run_reaches(&id, "done");
+    let attempts = run["nodes"]["write"]["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 2, "{run}");
+    assert_eq!(attempts[0]["findings"], json!(["fixed.txt:1 is bad"]));
+    assert_eq!(attempts[1]["summary"], "now good");
+    assert!(attempts[0]["session"].is_string() && attempts[0]["verifier_session"].is_string());
+    assert_eq!(run["nodes"]["check"]["attempts"][0]["summary"], "good");
+    // A plan, two attempts and two verdicts.
+    assert_eq!(run["cost_usd"], 1.25);
+    assert_eq!(run["reason"], Value::Null);
+    let (_, cost) = env.json(&["cost"]);
+    assert!(cost.to_string().contains("1.25"), "{cost}");
+    let argv = std::fs::read_to_string(env.bin.join("steps.argv")).unwrap();
+    let calls: Vec<&str> = argv.lines().collect();
+    assert_eq!(calls.len(), 5, "{argv}");
+    assert!(
+        calls[1].contains("--permission-mode acceptEdits"),
+        "{}",
+        calls[1]
+    );
+    assert!(calls[1].contains("--model sonnet") && calls[1].contains("--effort low"));
+    assert!(calls[2].contains("--tools Read,Grep,Glob"), "{}", calls[2]);
+    assert!(!argv.contains("bypassPermissions"));
+    let left = std::fs::read_dir(env.home.path().join("data/workflow-steps"));
+    assert_eq!(
+        left.map_or(0, Iterator::count),
+        0,
+        "nothing is left of the calls"
+    );
+
+    // Its steps can be kept, and used for another task.
+    let (code, saved) = env.json(&["workflow", "save", "small fix", "--from", &id]);
+    assert_eq!(code, 0, "{saved}");
+    let (code, _) = env.json(&["workflow", "save", "small fix", "--from", &id]);
+    assert_ne!(code, 0, "only with --replace");
+    let (_, list) = env.json(&["workflow", "list"]);
+    assert_eq!(list[0]["name"], "small fix");
+    let text = env.vett().args(["workflow", "show", "small fix"]).output();
+    let text = String::from_utf8(text.unwrap().stdout).unwrap();
+    assert!(
+        text.contains("claude sonnet low") && text.contains("grep good"),
+        "{text}"
+    );
+    env.json(&["task", "new", "Other"]);
+    let (_, run) = env.json(&["workflow", "run", "other", "--workflow", "small fix"]);
+    assert_eq!(run["state"], "draft");
+    assert_eq!(run["workflow"], saved["id"]);
+    let (code, _) = env.json(&["workflow", "delete", "small fix"]);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn a_failed_check_sends_the_work_back_until_it_is_right() {
+    let env = Env::new();
+    write_executable(&env.bin.join("claude"), FAKE_STEP_CLAUDE);
+    env.json(&["task", "new", "Fix login"]);
+    let command = "grep good fixed.txt || { echo 'fixed.txt:1 is bad'; exit 1; }";
+    let steps = json!({"nodes": [
+        {"id": "look", "title": "Look", "goal": "look", "writes": true},
+        {"id": "write", "title": "Write", "goal": "write it", "writes": true, "needs": ["look"]},
+        {"id": "test", "title": "Test", "kind": "check", "command": command, "needs": ["write"],
+         "redo": {"step": "look", "times": 2}},
+    ]});
+    let file = env.home.path().join("steps.json");
+    std::fs::write(&file, steps.to_string()).unwrap();
+    let (code, saved) = env.json(&["workflow", "save", "loop", "--file", file.to_str().unwrap()]);
+    assert_eq!(code, 0, "{saved}");
+    let (_, run) = env.json(&["workflow", "run", "fix-login", "--workflow", "loop"]);
+    let id = run["id"].as_str().unwrap().to_owned();
+    env.json(&["workflow", "approve", &id]);
+    // `write` is not told what was wrong and spoils it again: so both rounds are used up.
+    let run = env.run_reaches(&id, "waiting");
+    assert_eq!(run["nodes"]["test"]["rounds"], 2, "{run}");
+    assert_eq!(run["nodes"]["look"]["attempts"][1]["summary"], "now good");
+    assert_eq!(
+        run["nodes"]["write"]["attempts"].as_array().unwrap().len(),
+        3
+    );
+    let reason = run["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("2 times") && reason.contains("is bad"),
+        "{reason}"
+    );
+
+    // Straight back to who can put it right.
+    let steps = steps
+        .to_string()
+        .replace(r#""step":"look""#, r#""step":"write""#);
+    std::fs::write(&file, steps).unwrap();
+    env.json(&["workflow", "cancel", &id]);
+    let file = file.to_str().unwrap();
+    env.json(&["workflow", "save", "loop", "--replace", "--file", file]);
+    let (_, run) = env.json(&["workflow", "run", "fix-login", "--workflow", "loop"]);
+    let id = run["id"].as_str().unwrap().to_owned();
+    env.json(&["workflow", "approve", &id]);
+    let run = env.run_reaches(&id, "done");
+    assert_eq!(run["nodes"]["test"]["rounds"], 1, "{run}");
+    let text = env.vett().args(["workflow", "status", &id]).output();
+    let text = String::from_utf8(text.unwrap().stdout).unwrap();
+    assert!(text.contains("to write, 1 of 2"), "{text}");
+}
+
+#[test]
+fn a_workflow_is_suggested_from_a_prompt_alone() {
+    let env = Env::new();
+    write_executable(&env.bin.join("claude"), FAKE_STEP_CLAUDE);
+    let by = json!({"agent": "claude", "model": "sonnet", "effort": "low", "profile": null,
+        "why": "it is mechanical"});
+    let node = json!({"id": "look", "title": "Look", "kind": "agent", "goal": "look", "needs": [],
+        "run_by": by, "verify_by": null, "writes": false, "paths": [], "command": null,
+        "done_when": [], "redo": null});
+    let plan = json!({"name": "Look around", "why": "Short.", "nodes": [node]});
+    std::fs::write(env.bin.join("plan.json"), plan.to_string()).unwrap();
+    let (code, found) = env.json(&["workflow", "suggest", "look around"]);
+    assert_eq!(code, 0, "{found}");
+    assert_eq!(
+        (&found["name"], &found["cost_usd"]),
+        (&json!("Look around"), &json!(0.25))
+    );
+    let (_, list) = env.json(&["workflow", "list"]);
+    assert_eq!(list, json!([]), "a person saves it");
+    let (code, saved) = env.json(&["workflow", "suggest", "look", "--save", "mine"]);
+    assert_eq!((code, &saved["name"]), (0, &json!("mine")));
+    let better = [
+        "workflow", "suggest", "more", "--from", "mine", "--save", "mine",
+    ];
+    let (code, again) = env.json(&better);
+    assert_eq!((code, &again["id"]), (0, &saved["id"]), "{again}");
+
+    // Whoever stops waiting stops the agent.
+    let running = |n: usize| {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        loop {
+            let (_, list) = env.json(&["session", "list"]);
+            let list = list.as_array().unwrap().clone();
+            if list.iter().filter(|s| s["state"] == "running").count() == n {
+                return;
+            }
+            assert!(Instant::now() < deadline, "not {n}: {list:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let program = env.vett().get_program().to_owned();
+    let mut asks = std::process::Command::new(program);
+    for (key, value) in env.vett().get_envs() {
+        match value {
+            Some(value) => asks.env(key, value),
+            None => asks.env_remove(key),
+        };
+    }
+    asks.args(["workflow", "suggest", "linger"]);
+    asks.stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let mut asks = asks.spawn().unwrap();
+    running(1);
+    asks.kill().unwrap();
+    asks.wait().unwrap();
+    running(0);
+}
+
+#[test]
+fn a_stopped_step_and_a_killed_daemon_leave_the_run_to_a_person() {
+    let env = Env::new();
+    write_executable(&env.bin.join("claude"), FAKE_STEP_CLAUDE);
+    env.json(&["task", "new", "Fix login"]);
+    let steps = json!({"nodes": [{"id": "a", "title": "Go", "goal": "slow", "writes": true},
+        {"id": "b", "title": "Then", "goal": "more", "needs": ["a"]}]});
+    let file = env.home.path().join("steps.json");
+    std::fs::write(&file, steps.to_string()).unwrap();
+    let file = file.to_str().unwrap();
+    env.json(&["workflow", "save", "slow", "--file", file]);
+    let (_, run) = env.json(&["workflow", "run", "fix-login", "--workflow", "slow"]);
+    let id = run["id"].as_str().unwrap().to_owned();
+    let (code, _) = env.json(&["workflow", "approve", &id]);
+    assert_eq!(code, 0);
+    let session = || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let (_, list) = env.json(&["session", "list"]);
+            let list = list.as_array().unwrap().clone();
+            if let Some(s) = list.iter().find(|s| s["state"] == "running") {
+                return s.clone();
+            }
+            assert!(Instant::now() < deadline, "no session runs: {list:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let first = session();
+    assert_eq!(first["title"], "fix-login: Go");
+    env.json(&["session", "stop", first["id"].as_str().unwrap()]);
+    let run = env.run_reaches(&id, "waiting");
+    let reason = run["nodes"]["a"]["reason"].as_str().unwrap();
+    assert!(reason.contains("session was stopped"), "{reason}");
+    assert!(run["reason"].as_str().unwrap().contains("not fully known"));
+
+    let (code, run) = env.json(&["workflow", "retry", &id, "a"]);
+    assert_eq!((code, &run["state"]), (0, &json!("running")));
+    session();
+    for pid in env.daemon_pids() {
+        let pid = pid.to_string();
+        let killed = StdCommand::new("kill").args(["-9", &pid]).status();
+        assert!(killed.unwrap().success());
+        // Until the kernel has released its lock, the next command cannot start another.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while alive(&pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+    let run = env.run_reaches(&id, "waiting");
+    let reason = run["nodes"]["a"]["reason"].as_str().unwrap();
+    assert!(reason.contains("daemon stopped"), "{reason}");
+    assert_eq!(run["nodes"]["a"]["attempts"].as_array().unwrap().len(), 2);
+    let (_, run) = env.json(&["workflow", "skip", &id, "a"]);
+    assert_eq!(run["state"], "running", "what follows goes on");
+    let run = env.run_reaches(&id, "done");
+    assert_eq!(run["nodes"]["a"]["state"], "skipped");
 }

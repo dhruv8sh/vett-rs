@@ -18,7 +18,7 @@ It is built for two kinds of user:
   you name). Each review produces a draft: a verdict, a summary and inline comments anchored to
   the diff. Edit it, then post it. A project's own review guide (for example
   `.claude/agents/pr-reviewer.md`) decides how the agent reviews and how the review reads.
-- **Tasks.** One task is one branch (`vett/<slug>`) and one worktree. Launch an interactive
+- **Tasks.** One task is one branch (`fix/login`, named as conventional commits are) and one worktree. Launch an interactive
   session (`claude`, `codex`, `vscode-claude`, `vscode-codex`; see [docs/launchers.md](docs/launchers.md))
   for a task with `--via <launcher>`, then open its pull request, with an agent drafting the title
   and body. A task follows its pull request: `in_review` once it is open, `done` once it merged.
@@ -95,10 +95,24 @@ run's **Artifacts** on the [bins workflow](https://github.com/dhruv8sh/vett-rs/a
 page (signed in to GitHub; kept 14 days). On macOS, clear the quarantine flag of a downloaded
 binary first: `xattr -d com.apple.quarantine vett`.
 
+### On a phone
+
+An Android app shows the same pages, over the local network. It is off until you turn it on:
+
+```sh
+sh packaging/android/build-apk.sh --release    # build the app, then install the APK
+vett device enable                             # listen for paired phones (TLS, port 7643)
+vett device pair                               # a link and a one-time code; the phone may only read
+vett device pair --write                       # ... or also change things
+vett device list                               # and `vett device revoke <id>`
+```
+
+`mobile.ron` in the config directory sets which tabs it has, in what order (docs/packages.md).
+
 ### Updating
 
 The daemon checks for a new release tag on start and every `updates.check_hours` (24), shows
-it in `vett status` and the TUI's status line, and notifies once per release
+it in `vett status`, the TUI's status line and the desktop app's header, and notifies once per release
 (`notifications.update`). `vett update` updates vett the way it was installed:
 
 - **release binary** (the shell installer): downloads the release archive for this machine,
@@ -114,7 +128,7 @@ vett update --to v0.4.1    # a specific release (also an older one)
 vett update --rollback     # restore the version the last update replaced
 ```
 
-The daemon restarts on the new binary once no builds, reviews or agent calls are running;
+The daemon restarts on the new binary once no builds, reviews, agent calls or agent sessions are running;
 running TUIs reconnect. With `updates.auto = install` vett updates itself at the next idle
 moment and notifies afterwards. A failed download, checksum or build leaves the installed
 vett as it was. After a downgrade or rollback the daemon keeps running until you run
@@ -146,8 +160,8 @@ vett review open <id>                 # its pull request in the browser
 vett review checkout 123              # PR #123's head in a worktree, to review it by hand
 
 # Tasks
-vett task new "Fix login"             # branch vett/fix-login + worktree
-vett task new --from-issue 42 --launch  # named after issue #42; its PR closes it, the session starts with the issue
+vett task new "Fix login"             # branch fix/login + worktree
+vett task new --from-issue 42 --launch  # named after issue #42; its PR closes it, the issue is in the session's input
 vett task new --pr 21                 # work on open PR #21 on its own branch: `git push` in the worktree updates it
 vett task launch fix-login            # Claude Code session in a new terminal
 cd "$(vett task path fix-login)"      # into its worktree
@@ -212,6 +226,9 @@ vett update                           # update vett to the newest release (see U
 vett gh limits                        # GitHub REST and GraphQL budgets left, reset times
 vett daemon restart                   # e.g. after installing a new vett
 vett stop                             # stop the daemon (same as `vett daemon stop`)
+vett session list                     # the agents running in it (docs/launchers.md)
+vett workflow run fix-login           # an agent suggests steps for the task; approve them and agents do them (docs/workflows.md)
+vett device enable                    # let paired phones connect; then `vett device pair`
 vett daemon logs -f                   # follow the daemon log
 vett cost                             # what agent calls cost
 vett config list                      # every setting, its value and where it comes from
@@ -233,7 +250,7 @@ vett completions fish > ~/.config/fish/completions/vett.fish
 
 ## Terminal UI
 
-`vett` with no arguments opens the TUI. Switch screens with `ctrl+1`–`9` or `tab`, refresh with `r`,
+`vett` with no arguments opens the TUI. Switch screens with `[` and `]` or `ctrl+1`–`9`, refresh with `r`,
 and press `?` for every key.
 
 - **Project focus.** Press `P` or `F` on any screen to pick the projects you are working on
@@ -259,18 +276,19 @@ and press `?` for every key.
   is ever merged by itself.
 - **Issues.** Every open issue, in a milestone or not (the 500 changed last), with what blocks
   it. `s` shows those that can start now, `b` the blocked ones and `a` yours; queries take
-  `is:ready`, `is:blocked`, `is:in_progress`, `is:epic` and `is:mine`. `n` opens or drafts one;
+  `is:ready`, `is:blocked`, `is:in_progress`, `is:epic` and `is:mine`. `enter` opens the
+  issue beside the list, here and on the Board: its description and comments. `n` opens or drafts one;
   `L` labels, `m` milestone, `A` assign, `c` comment, `B` blocker, `P` parent (`F` picks the
-  focus here), `l` start a task.
+  focus here), `l` start a task, `V` goes to the task it has. On the Tasks page `I` goes to a
+  task's issue and `V` to its pull request.
 - **Releases** (with Milestones). How far each milestone is and what is still open. `n` has an
   agent draft the notes, `e` edits them and creates the draft release on GitHub (asks first),
   `x` throws them away. Notes are kept until vett closes.
 - **Costs** (with Projects). What agents cost by project, action, day or model: `h` and `l`
   change the grouping, `p` the period, `V` goes to the setting with the daily cap.
-- **Loading.** Pull requests and review requests appear repository by repository as they
-  arrive, small batches first, and a background refresh only replaces the list once it is
-  complete. The title says `streaming…` while loading and `capped` when a repository had more
-  than the screen loads.
+- **Loading.** A page says it is loading until everything on it was fetched after you opened
+  vett; rows from an earlier session are not listed meanwhile. After that its rows stay on
+  screen, and a background refresh replaces them once it is complete.
 
 ## Review guides
 
@@ -390,7 +408,7 @@ Prune removes idle worktrees and is careful:
 vett branch prune [--dry-run] [--yes] [--force] [--all] [--current]   # --json for scripts
 ```
 
-Deletes local `vett/*` branches (every local branch with `--all`; never the default one)
+Deletes the local branches of tasks (every local branch with `--all`; never the default one)
 that are safe to delete: their pull request merged or closed, no commits beyond the
 default branch, or every commit already on a remote. Each kept branch is listed with why:
 
@@ -471,7 +489,7 @@ failed `gh` call as "unknown", never as "nothing open" or "done".
 | What | Linux | macOS |
 |---|---|---|
 | Database, logs, review and task worktrees | `~/.local/share/vett` | `~/Library/Application Support/vett` |
-| `vett.ron`, `config.ron`, `keymaps.ron`, `theme.ron`, `packages/` | `~/.config/vett` | `~/Library/Application Support/vett` |
+| `vett.ron`, `config.ron`, `keymaps.ron`, `theme.ron`, `mobile.ron`, `packages/` | `~/.config/vett` | `~/Library/Application Support/vett` |
 | Daemon socket and pid file | `$XDG_RUNTIME_DIR/vett` | `$TMPDIR/vett-<uid>` |
 
 An older `config.toml` is converted to `config.ron` when the daemon starts, and kept as

@@ -5,10 +5,11 @@ use std::pin::Pin;
 use futures::Stream;
 use vett_api::{
     BoardViewsDto, CiJobsDto, CiJobsParams, CiLogDto, CiLogParams, CiRerunReq, CiRunsParams,
-    CreateLabelReq, EditLabelsReq, ForgeItemDto, ForgeMetaParams, IssueDto, ItemKindDto,
-    ItemUpdateDto, LabelDto, ListDto, ListParams, MilestoneDto, MilestoneItemsParams,
-    PullRequestDto, SetBlockedByReq, SetDraftReq, SetMilestoneReq, SetParentReq, SetStatusReq,
-    StreamFrameDto, ViewItemsDto, ViewItemsParams, WorkflowRunDto, routes,
+    CreateLabelReq, EditLabelsReq, ForgeItemDto, ForgeMetaParams, IssueDto, IssueShowDto,
+    IssueShowParams, ItemKindDto, ItemUpdateDto, LabelDto, ListDto, ListParams, MilestoneDto,
+    MilestoneItemsParams, PullRequestDto, SetBlockedByReq, SetDraftReq, SetMilestoneReq,
+    SetParentReq, SetStatusReq, StreamFrameDto, ViewItemsDto, ViewItemsParams, WorkflowRunDto,
+    routes,
 };
 
 use crate::{Client, ClientError};
@@ -105,6 +106,11 @@ impl Client {
             number,
         };
         self.get_query(routes::FORGE_MILESTONE_ITEMS, &params).await
+    }
+
+    /// `GET /v1/forge/issues/show`: one issue with its description and comments.
+    pub async fn issue(&self, params: &IssueShowParams) -> Result<IssueShowDto, ClientError> {
+        self.get_query(routes::FORGE_ISSUE_SHOW, params).await
     }
 
     /// `GET /v1/forge/project-views`: the boards of the repos in scope with their table views.

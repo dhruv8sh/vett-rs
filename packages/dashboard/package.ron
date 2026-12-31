@@ -2,7 +2,9 @@
     name: "dashboard",
     version: "1.0.0",
     binary: "vett-pkg-dashboard",
-    permissions: ["store_read", "store_write", "forge_read"],
+    permissions: ["store_read", "store_write", "vcs_read", "forge_read", "agent"],
+    // An agent picking the base branch of a new task is given two minutes.
+    timeout_secs: 180,
     exports: ["register_project", "remove_project"],
     // What `tabs` in vett.ron places, as "page:dashboard:id".
     pages: [

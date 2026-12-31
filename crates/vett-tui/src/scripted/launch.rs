@@ -1,12 +1,14 @@
-//! Runs a view's `launch` effect: a terminal window, the editor, or an agent session.
+//! Runs a view's `launch` effect: a terminal window or the editor. Agent sessions are
+//! [`vett_view::open_agent`]'s.
 //!
-//! Terminals and agent sessions open in a new terminal window ([`vett_launch::spawn`]). The
+//! Terminals open in a new terminal window ([`vett_launch::spawn`]). The
 //! editor takes over this terminal: the TUI is suspended, the editor runs, the TUI comes
 //! back. Nothing goes through a shell: every argument reaches the program as is.
 //!
 //! The process work goes through [`Spawner`] and the terminal hand-off through [`Screen`],
 //! so tests run the whole path with fakes.
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -18,8 +20,20 @@ use vett_view::Launch;
 pub struct Options {
     /// `[terminal] command`; `None`: `$TERMINAL`, else the first known terminal found.
     pub terminal: Option<String>,
-    /// `[agents] claude`; `None`: `claude`.
-    pub claude: Option<PathBuf>,
+    /// `[agents]`: programs by agent name.
+    pub agents: BTreeMap<String, PathBuf>,
+    /// Where a prompt goes that cannot be handed over in any other way.
+    pub scratch: PathBuf,
+}
+
+impl Options {
+    pub fn programs(&self) -> vett_view::Programs {
+        vett_view::Programs {
+            read: true,
+            terminal: self.terminal.clone(),
+            agents: self.agents.clone(),
+        }
+    }
 }
 
 /// The `apps.*` settings a launch reads, fetched from the daemon by the runtime.
@@ -29,6 +43,8 @@ pub struct Apps {
     pub editor: Option<String>,
     /// `apps.terminal`; unset: [`Options::terminal`], `$TERMINAL`, detection.
     pub terminal: Option<String>,
+    /// `apps.shell`; unset: `$SHELL`, else the account's.
+    pub shell: Option<String>,
 }
 
 /// Starts processes. The real one is [`System`]; tests use a fake.
@@ -90,17 +106,6 @@ fn dir_name(path: &str) -> String {
         .map_or_else(|| path.to_owned(), |n| n.to_string_lossy().into_owned())
 }
 
-/// A view's mode name as a Claude Code mode: `plan`, `edit` and `auto` (the launcher's
-/// words), or any of Claude Code's own names. Unset: Claude Code's default.
-pub fn mode(m: Option<&str>) -> Result<vett_launch::Mode, String> {
-    match m.map(str::trim).filter(|m| !m.is_empty()) {
-        None => Ok(vett_launch::Mode::Default),
-        Some("edit") => Ok(vett_launch::Mode::AcceptEdits),
-        Some(m) => vett_launch::Mode::parse(m)
-            .ok_or_else(|| format!("unknown mode `{m}`; use plan, edit or auto")),
-    }
-}
-
 /// Runs `launch`. Returns the notice to show on success, or the error. The editor runs with
 /// `screen` suspended; it is resumed even when the editor fails. An `Err` from resuming the
 /// screen is the outer error (the TUI cannot go on).
@@ -134,43 +139,12 @@ pub fn run(
         }
         Launch::Terminal { path } => (|| {
             let t = terminal()?;
-            let shell = std::env::var_os("SHELL")
-                .filter(|s| !s.is_empty())
-                .map_or_else(|| PathBuf::from("/bin/sh"), PathBuf::from);
+            let shell = vett_launch::apps::shell_here(apps.shell.as_deref())?;
             let plan = vett_launch::shell_plan(Path::new(path), &dir_name(path), &shell, &t);
             spawner.window(&plan)?;
             Ok(format!("opened {} in {}", t.kind.name(), dir_name(path)))
         })(),
-        Launch::Agent {
-            path,
-            task,
-            prompt,
-            mode: m,
-            effort,
-            model,
-        } => (|| {
-            if !Path::new(path).is_dir() {
-                return Err(format!("the worktree is missing on disk: {path}"));
-            }
-            let req = vett_launch::Request {
-                task: task.clone().unwrap_or_else(|| dir_name(path)),
-                worktree: PathBuf::from(path),
-                prompt: prompt.clone().unwrap_or_default(),
-                attached: Vec::new(),
-                mode: mode(m.as_deref())?,
-                effort: effort.clone().filter(|e| !e.is_empty()),
-                model: model.clone().filter(|m| !m.is_empty()),
-                persona: None,
-                claude: options
-                    .claude
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from("claude")),
-            };
-            let t = terminal()?;
-            let plan = vett_launch::plan(&req, &t).map_err(|e| e.to_string())?;
-            spawner.window(&plan)?;
-            Ok(format!("launched {} in {}", req.task, t.kind.name()))
-        })(),
+        Launch::Agent(_) => Err("an agent session is not opened here".into()),
     })
 }
 
@@ -250,7 +224,7 @@ mod tests {
             apps,
             &Options {
                 terminal: Some("alacritty".into()),
-                claude: Some(PathBuf::from("/bin/claude")),
+                ..Options::default()
             },
             &FakeSpawner { log: &log, fail },
             &mut FakeScreen(&log),
@@ -263,7 +237,7 @@ mod tests {
     fn editor_suspends_runs_and_resumes() {
         let apps = Apps {
             editor: Some("nvim -p".into()),
-            terminal: None,
+            ..Apps::default()
         };
         let (r, log) = go(
             &Launch::Editor {
@@ -280,7 +254,7 @@ mod tests {
     fn a_failing_editor_still_resumes() {
         let apps = Apps {
             editor: Some("ed".into()),
-            terminal: None,
+            ..Apps::default()
         };
         let (r, log) = go(&Launch::Editor { path: "/f".into() }, &apps, true);
         assert!(r.unwrap_err().contains("exited"));
@@ -288,7 +262,7 @@ mod tests {
         // A badly quoted command never suspends.
         let apps = Apps {
             editor: Some("\"vi".into()),
-            terminal: None,
+            ..Apps::default()
         };
         let (r, log) = go(&Launch::Editor { path: "/f".into() }, &apps, false);
         assert!(r.unwrap_err().contains("badly quoted"));
@@ -300,6 +274,7 @@ mod tests {
         let apps = Apps {
             editor: None,
             terminal: Some("foot --hold".into()),
+            shell: Some("fish -l".into()),
         };
         let (r, log) = go(
             &Launch::Terminal {
@@ -314,6 +289,7 @@ mod tests {
             log[1].starts_with("window --title vett: t --directory /w/t"),
             "{log:?}"
         );
+        assert!(log[1].ends_with("fish -l"), "{log:?}");
         // Unset: the config file's terminal.
         let (_, log) = go(
             &Launch::Terminal { path: "/w".into() },
@@ -321,53 +297,5 @@ mod tests {
             false,
         );
         assert_eq!(log[0], "terminal Some(\"alacritty\")");
-    }
-
-    #[test]
-    fn agent_opens_claude_in_a_window() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().to_string_lossy().into_owned();
-        let l = Launch::Agent {
-            path: path.clone(),
-            task: Some("fix-it".into()),
-            prompt: Some("do it".into()),
-            mode: Some("edit".into()),
-            effort: Some("high".into()),
-            model: None,
-        };
-        let (r, log) = go(&l, &Apps::default(), false);
-        assert_eq!(r.unwrap(), "launched fix-it in kitty");
-        let w = &log[1];
-        assert!(w.contains("vett: fix-it"), "{w}");
-        assert!(w.contains("VETT_TASK=fix-it /bin/claude"), "{w}");
-        assert!(w.contains("--permission-mode acceptEdits"), "{w}");
-        assert!(w.contains("--effort high -- do it"), "{w}");
-        // A spawn failure is the result.
-        let (r, _) = go(&l, &Apps::default(), true);
-        assert_eq!(r.unwrap_err(), "no");
-        // A missing worktree never spawns.
-        let (r, log) = go(
-            &Launch::Agent {
-                path: "/nonexistent/x".into(),
-                task: None,
-                prompt: None,
-                mode: None,
-                effort: None,
-                model: None,
-            },
-            &Apps::default(),
-            false,
-        );
-        assert!(r.unwrap_err().contains("missing"));
-        assert_eq!(log, Vec::<String>::new());
-    }
-
-    #[test]
-    fn modes() {
-        assert_eq!(mode(None).unwrap(), vett_launch::Mode::Default);
-        assert_eq!(mode(Some("plan")).unwrap(), vett_launch::Mode::Plan);
-        assert_eq!(mode(Some("edit")).unwrap(), vett_launch::Mode::AcceptEdits);
-        assert_eq!(mode(Some("auto")).unwrap(), vett_launch::Mode::Auto);
-        assert!(mode(Some("yolo")).is_err());
     }
 }

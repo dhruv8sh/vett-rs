@@ -8,7 +8,7 @@ use vett_ui as ui;
 use crate::TAB;
 
 /// `section` of a setting, and its title, in order.
-const SECTIONS: [(&str, &str); 8] = [
+pub(crate) const SECTIONS: [(&str, &str); 8] = [
     ("context", "Context files"),
     ("agents", "Agents"),
     ("apps", "Apps"),
@@ -41,7 +41,7 @@ pub(crate) fn commands() -> Vec<Command> {
             "edit the setting: a toggle flips, a choice opens a picker, text and files an input",
             true,
         ),
-        c("about", "i", "about", "show what the setting does", true),
+        c("about", "i", "about", "show what the setting does", true).clicked(),
         c(
             "reset",
             "x",
@@ -82,15 +82,16 @@ fn scope(view: &ViewContext) -> String {
         .to_owned()
 }
 
-/// The query showing section `i` of `scope`.
-fn query(i: usize, scope: &str) -> String {
+/// The query showing section `i` of `scope`. It ends in a space: what is typed after it is a
+/// word of its own.
+pub(crate) fn query(i: usize, scope: &str) -> String {
     match i.checked_sub(1).and_then(|i| SECTIONS.get(i)) {
-        Some((id, _)) => format!("section:{id} scope:{scope}"),
-        None => format!("scope:{scope}"),
+        Some((id, _)) => format!("section:{id} scope:{scope} "),
+        None => format!("scope:{scope} "),
     }
 }
 
-fn scope_label(scope: &str) -> String {
+pub(crate) fn scope_label(scope: &str) -> String {
     if scope == "global" {
         "Global".into()
     } else {
@@ -142,7 +143,7 @@ fn next_scope(view: &ViewContext) -> Value {
 }
 
 /// A value as a person reads it.
-fn shown(r: &Value) -> String {
+pub(crate) fn shown(r: &Value) -> String {
     let v = ui::s(&r["value"]);
     match v.as_str() {
         "" => match ui::s(&r["kind"]).as_str() {
@@ -164,48 +165,53 @@ fn source_tone(s: &str) -> &'static str {
     }
 }
 
-fn detail(r: Option<&Value>) -> Value {
-    let Some(r) = r else {
-        return ui::block(Some("Setting"), ui::nothing("no setting selected"), None);
-    };
+/// Everything known of a setting but what it does.
+pub(crate) fn facts(r: &Value) -> Value {
     let s = |k: &str| ui::s(&r[k]);
     let plain = |label, key: &str| ui::pair(label, s(key), None);
     let src = s("source");
     let from = if src.is_empty() { "default" } else { &src };
-    let description = ui::merge(
-        ui::text(s("description"), Some("muted")),
+    ui::kv(vec![
+        ui::pair(
+            "value",
+            shown(r),
+            ui::truthy(&r["changed"]).then_some("info"),
+        ),
+        ui::pair("from", from, Some(source_tone(&src))),
+        plain("section", "section"),
+        plain("kind", "kind"),
+        plain("choices", "choices"),
+        plain("inherited", "inherited"),
+        plain("inherited from", "inherited_source"),
+        plain("default", "default"),
+        ui::pair("scope", scope_label(&s("scope")), None),
+    ])
+}
+
+pub(crate) fn description(r: &Value) -> Value {
+    ui::merge(
+        ui::text(ui::s(&r["description"]), Some("muted")),
         json!({ "wrap": true }),
-    );
+    )
+}
+
+fn detail(r: Option<&Value>) -> Value {
+    let Some(r) = r else {
+        return ui::block(Some("Setting"), ui::nothing("no setting selected"), None);
+    };
     ui::block(
-        Some(&s("key")),
+        Some(&ui::s(&r["key"])),
         ui::col(
-            vec![
-                ui::kv(vec![
-                    ui::pair(
-                        "value",
-                        shown(r),
-                        ui::truthy(&r["changed"]).then_some("info"),
-                    ),
-                    ui::pair("from", from, Some(source_tone(&src))),
-                    plain("section", "section"),
-                    plain("kind", "kind"),
-                    plain("choices", "choices"),
-                    plain("inherited", "inherited"),
-                    plain("inherited from", "inherited_source"),
-                    plain("default", "default"),
-                    ui::pair("scope", scope_label(&s("scope")), None),
-                ]),
-                description,
-            ],
+            vec![facts(r), description(r)],
             vec![ui::len(10), ui::fill(1)],
         ),
         None,
     )
 }
 
-/// The editor for the highlighted setting, by its kind.
-fn wizard(view: &ViewContext) -> Option<Value> {
-    let r = ui::Model::of(view).focused()?;
+/// The editor for the setting the form acts on, by its kind.
+pub(crate) fn wizard(view: &ViewContext) -> Option<Value> {
+    let r = ui::Model::of(view).target()?;
     if ui::ViewState::of(view).mode() != Some("edit") {
         return None;
     }
@@ -221,7 +227,9 @@ fn wizard(view: &ViewContext) -> Option<Value> {
             (key.clone(), "select", Some(choices))
         }
         "files" | "names" => (
-            format!("{key} (in order, comma separated; @ prefixes are dropped)"),
+            format!(
+                "{key} (in order, comma separated, quote one with spaces; @ prefixes are dropped)"
+            ),
             "text",
             None,
         ),
@@ -241,22 +249,46 @@ fn wizard(view: &ViewContext) -> Option<Value> {
     ))
 }
 
-/// What the highlighted setting can do (desktop buttons).
-fn actions(view: &ViewContext) -> Option<Value> {
-    let r = ui::Model::of(view).focused()?;
-    let edit = ui::open(view, "edit", json!({ "value": ui::s(&r["value"]) }));
-    let reset = if ui::s(&r["scope"]) == "global" {
+pub(crate) fn edit(view: &ViewContext, r: &Value) -> Value {
+    ui::open(view, "edit", json!({ "value": ui::s(&r["value"]) }))
+}
+
+/// Sets `r`, whatever is selected.
+pub(crate) fn set(r: &Value, value: &str) -> Value {
+    json!({ "action": "set", "rows": [r["id"]], "args": { "value": value } })
+}
+
+/// Turns a toggle on, or off when it is.
+pub(crate) fn flip(r: &Value) -> Value {
+    let on = ui::s(&r["value"]) == "true";
+    set(r, if on { "false" } else { "true" })
+}
+
+pub(crate) fn reset(r: &Value) -> Value {
+    let label = if ui::s(&r["scope"]) == "global" {
         "Reset to default"
     } else {
         "Reset to inherited"
     };
+    ui::button(label, json!({ "action": "reset", "rows": [r["id"]] }))
+}
+
+/// What the highlighted setting can do (desktop buttons).
+fn actions(view: &ViewContext) -> Option<Value> {
+    let r = ui::Model::of(view).focused()?;
     ui::toolbar(vec![
-        ui::merge(ui::button("Edit…", edit), json!({ "variant": "primary" })),
-        ui::button(reset, json!({ "action": "reset", "rows": [r["id"]] })),
+        ui::merge(
+            ui::button("Edit…", ui::on_one(view, "setting", |r| edit(view, r))),
+            json!({ "variant": "primary" }),
+        ),
+        reset(r),
     ])
 }
 
 pub(crate) fn render(view: &ViewContext) -> Value {
+    if ui::on_phone(view) {
+        return crate::mobile::render(view);
+    }
     let model = ui::Model::of(view);
     let gui = view.surface == Surface::Gui;
     let (at, scope) = (section(view), scope(view));
@@ -277,7 +309,7 @@ pub(crate) fn render(view: &ViewContext) -> Value {
         .checked_sub(1)
         .map_or("Settings", |i| SECTIONS[i].1)
         .to_owned();
-    if !model.query().is_empty() && model.query() != query(at, &scope) {
+    if !model.query().is_empty() && model.query().trim() != query(at, &scope).trim() {
         title = format!("Settings · {}", model.query());
     }
     let table = ui::table(
@@ -302,7 +334,7 @@ pub(crate) fn render(view: &ViewContext) -> Value {
     );
     let page = ui::page(ui::Page {
         item_hints: (!gui).then(|| model.focused().is_some()),
-        header: Some(ui::counts(model, &[("changed", "Changed", "info")])),
+        header: Some(ui::counts_noted(model, &[("changed", "Changed", "info")])),
         main,
         actions: gui.then(|| actions(view)).flatten(),
         detail: ui::detail_open(view).then(|| detail(model.focused())),
@@ -325,14 +357,9 @@ pub(crate) fn command(name: &str, view: &ViewContext) -> Result<Value, Error> {
         "next" => go(view, (section(view) + 1) % count),
         "edit" => ui::on_row(view, "setting", |r| {
             if ui::s(&r["kind"]) == "bool" {
-                let value = if ui::s(&r["value"]) == "true" {
-                    "false"
-                } else {
-                    "true"
-                };
-                json!({ "action": "set", "rows": [r["id"]], "args": { "value": value } })
+                flip(r)
             } else {
-                ui::open(view, "edit", json!({ "value": ui::s(&r["value"]) }))
+                ui::on_one(view, "setting", |r| edit(view, r))
             }
         }),
         "about" => ui::ViewState::of(view).set(json!({ "detail": !ui::detail_open(view) })),

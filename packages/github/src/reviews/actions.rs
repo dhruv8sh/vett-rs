@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use serde_json::{Map, Value, json};
 use vett_sdk::Host;
 use vett_sdk::protocol::Error;
-use vett_ui::{prune, words};
+use vett_ui::{prune, s, typed_number, words};
 
 use super::rows::comment_line;
 use super::{DRAFTS, REQUESTS, RUNS, unknown};
@@ -26,16 +26,14 @@ const START_OPTIONS: [&str; 11] = [
 ];
 
 /// Form values arrive as text: `""` is "not given", and `agents` is a number.
-fn given(args: &Value) -> Map<String, Value> {
+fn given(args: &Value) -> Result<Map<String, Value>, Error> {
     let mut out: Map<String, Value> = args.as_object().cloned().unwrap_or_default();
     out.retain(|_, v| v != "" && !v.is_null());
-    if let Some(Value::String(s)) = out.get("agents") {
-        match s.trim().parse::<u32>() {
-            Ok(n) => out.insert("agents".into(), n.into()),
-            Err(_) => out.remove("agents"),
-        };
+    if let Some(agents) = out.get("agents") {
+        let agents = typed_number("agents", agents)?;
+        out.insert("agents".into(), agents);
     }
-    out
+    Ok(out)
 }
 
 fn start_args(prs: &Value, a: &Map<String, Value>) -> Value {
@@ -63,10 +61,7 @@ fn word_list(v: &Value) -> Value {
 }
 
 fn each(rows: &[Value], f: impl FnMut(&Value) -> Result<Value, Error>) -> Result<Value, Error> {
-    rows.iter()
-        .map(f)
-        .collect::<Result<Vec<_>, _>>()
-        .map(Value::Array)
+    vett_ui::each(rows, |r| s(&r["pr"]), f)
 }
 
 /// Posts run `key` only as `row` showed its draft: the daemon refuses when the stored
@@ -103,7 +98,7 @@ fn post_requests(host: &Host, rows: &[Value], args: &Value) -> Result<Value, Err
 }
 
 fn edit_draft(host: &Host, key: &Value, args: &Value) -> Result<Value, Error> {
-    let a = given(args);
+    let a = given(args)?;
     if !key.is_string() {
         return Err(Error::failed("no review run"));
     }
@@ -173,7 +168,9 @@ pub(crate) fn run(
     args: &Value,
 ) -> Result<Value, Error> {
     match (tab, action) {
-        (REQUESTS, "start") => host.primitive("review.start", start_args(&prs(rows), &given(args))),
+        (REQUESTS, "start") => {
+            host.primitive("review.start", start_args(&prs(rows), &given(args)?))
+        }
         (REQUESTS, "post") => post_requests(host, rows, args),
         // The editor names its run: the cursor may have moved since it opened.
         (_, "edit_draft") => edit_draft(host, &args["for"], args),
@@ -209,7 +206,7 @@ pub(crate) fn run(
             host.primitive("review.delete", json!({ "key": r["id"] }))
         }),
         (RUNS, "retry") => {
-            let mut a = given(args);
+            let mut a = given(args)?;
             if !a.contains_key("effort")
                 && let Some(effort) = rows.first().map(|r| &r["effort"])
             {

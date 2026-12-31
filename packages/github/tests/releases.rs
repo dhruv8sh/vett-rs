@@ -104,11 +104,19 @@ fn rows_say_what_can_be_released() {
         rows[0],
         json!({
             "id": V1, "project": "demo", "repo": "o/demo", "number": 1, "title": "v1.0",
-            "state": "open", "open": 3, "closed": 1, "high": 2, "progress": 25,
+            "state": "open", "open": 3, "closed": 1, "progress": 25,
             "due": "2000-12-01T12:00:00Z", "ready": false,
+            "counts": "3 open, 1 closed", "due_day": "due 2000-12-01",
             "url": "https://github.com/o/demo/milestone/1",
+            "styles": { "due": "danger", "due_day": "danger" },
         })
     );
+    // A closed one is gray, whatever its columns.
+    let spec = host.declaration().tabs[PAGE].clone();
+    for column in spec["columns"].as_array().unwrap() {
+        let key = column["key"].as_str().unwrap();
+        assert_eq!(rows[2]["styles"][key], "muted", "{key}");
+    }
     // An empty milestone is not ready; one without a project shows its repository.
     let ready: Vec<_> = rows.iter().map(|r| r["ready"] == true).collect();
     assert_eq!(ready, [false, true, true, false, false]);
@@ -166,13 +174,7 @@ fn both_surfaces_show_what_is_still_open() {
     for size in [(160, 48), (80, 24)] {
         v.size = size;
         let screen = v.text(&mut host);
-        for wanted in [
-            "P0 PR #12",
-            "P1 #11",
-            "#10",
-            "3 still open, 2 P0/P1",
-            "1 of 4 (25%)",
-        ] {
+        for wanted in ["P0 PR #12", "P1 #11", "#10", "3 still open", "1 of 4 (25%)"] {
             assert!(screen.contains(wanted), "`{wanted}`:\n{screen}");
         }
     }
@@ -190,6 +192,14 @@ fn both_surfaces_show_what_is_still_open() {
     let tree = Screen::open(&mut host, PAGE, Surface::Gui)
         .render(&mut host)
         .to_string();
+    assert!(
+        tree.contains(r#""show_tags":false"#) && !tree.contains("P0/P1"),
+        "{tree}"
+    );
+    assert!(
+        tree.contains(r#"{"key":"due","tone":"danger","value":"2000-12-01"}"#),
+        "{tree}"
+    );
     for wanted in [
         "Stop the crash",
         "Draft notes…",
@@ -244,7 +254,7 @@ fn the_notes_are_edited_and_become_a_draft_release() {
         let mut v = Screen::open(&mut host, PAGE, surface);
         v.press(&mut host, "n");
         let tree = v.render(&mut host).to_string();
-        for wanted in ["It costs money", "3 items are still open, 2 of them P0/P1"] {
+        for wanted in ["It costs money", "3 items are still open"] {
             assert!(tree.contains(wanted), "`{wanted}`: {tree}");
         }
         send(&mut host, &mut v, &format!("notes:{V1}"), json!({}));
@@ -421,4 +431,63 @@ fn a_dry_run_drafts_and_releases_nothing() {
 #[test]
 fn every_state_draws_on_both_surfaces() {
     check_every_state(&mut host(), PAGE);
+}
+
+#[test]
+fn a_phone_drafts_edits_and_releases() {
+    let mut host = host();
+    let mut v = Screen::open(&mut host, PAGE, Surface::Mobile);
+    v.press(&mut host, "enter");
+    let tree = v.render(&mut host).to_string();
+    for wanted in ["o/demo · v1.0", "3 still open", "PR #12"] {
+        assert!(tree.contains(wanted), "`{wanted}`: {tree}");
+    }
+    let query = "repo:o/demo milestone:\"v1.0\"";
+    assert_eq!(
+        v.tap(&mut host, "Show items")["open_tab"]["query"],
+        json!(query)
+    );
+    v.tap(&mut host, "Draft notes…");
+    let tree = v.render(&mut host).to_string();
+    assert!(
+        tree.contains("It costs money") && !tree.contains("esc "),
+        "{tree}"
+    );
+    send(&mut host, &mut v, &format!("notes:{V1}"), json!({}));
+    assert_eq!(host.take_calls()[0].0, "release.draft_notes");
+    // Back from the editor keeps the text.
+    v.tap(&mut host, "Back");
+    v.tap(&mut host, "Edit release…");
+    let sent = v.submit(&mut host, &format!("release:{V1}"), json!({}));
+    assert_eq!(
+        (sent.action.as_str(), &sent.args["body"]),
+        ("release", &json!(NOTES))
+    );
+    send(&mut host, &mut v, &format!("release:{V1}"), json!({}));
+    let (name, args) = host.take_calls().remove(0);
+    assert_eq!(
+        (name.as_str(), &args["body"]),
+        ("milestone.draft_release", &json!(NOTES))
+    );
+    let tree = v.render(&mut host).to_string();
+    assert!(tree.contains("Open draft release"), "{tree}");
+    assert!(
+        tree.contains("https://github.com/o/demo/releases/9"),
+        "{tree}"
+    );
+    v.tap(&mut host, "Write notes…");
+    v.submit(
+        &mut host,
+        &format!("release:{V1}"),
+        json!({ "title": "t", "body": "x" }),
+    );
+    v.tap(&mut host, "Back");
+    v.tap(&mut host, "Discard notes…");
+    send(&mut host, &mut v, &format!("discard:{V1}"), json!({}));
+    v.tap(&mut host, "Back");
+    assert!(
+        v.render(&mut host)
+            .to_string()
+            .contains(r#""type":"cards""#)
+    );
 }

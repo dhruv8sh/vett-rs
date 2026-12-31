@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use serde_json::Value;
-use vett_engine::{Initiator, MAX_DEPTH};
+use vett_engine::{Initiator, MAX_DEPTH, Reach};
 use vett_sdk::protocol::Error;
 
 use crate::host::Caller;
@@ -91,6 +91,8 @@ pub struct Context {
     calls: Arc<AtomicU32>,
     /// What the packages further up the chain may do: a called package may do no more.
     ceiling: Option<Caller>,
+    /// What whoever asked may do at all, however much the packages may.
+    reach: Reach,
 }
 
 fn next_trace() -> u64 {
@@ -110,6 +112,7 @@ impl Context {
             trace: next_trace(),
             calls: Arc::new(AtomicU32::new(0)),
             ceiling: None,
+            reach: Reach::Everything,
         }
     }
 
@@ -144,6 +147,17 @@ impl Context {
     pub fn with_confirmed(mut self, confirmed: bool) -> Self {
         self.confirmed = confirmed;
         self
+    }
+
+    /// Limits this and everything it leads to, whatever the packages may do.
+    #[must_use]
+    pub fn with_reach(mut self, reach: Reach) -> Self {
+        self.reach = reach;
+        self
+    }
+
+    pub fn reach(&self) -> Reach {
+        self.reach
     }
 
     #[must_use]

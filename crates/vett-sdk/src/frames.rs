@@ -76,7 +76,7 @@ impl Frames {
             return Err(Error::new("no_view", "the page has to be sent again"));
         };
         let (picture, mut reply) = match req.surface {
-            Surface::Gui => on_desktop(package, host, &req, &view, &mut kept)?,
+            Surface::Gui | Surface::Mobile => on_desktop(package, host, &req, &view, &mut kept)?,
             Surface::Tui => in_terminal(package, host, &req, &view, &mut kept)?,
         };
         let text = picture.write().map_err(Error::failed)?;

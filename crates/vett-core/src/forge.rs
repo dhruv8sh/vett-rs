@@ -563,6 +563,33 @@ pub struct SubmittedReview {
     pub state: PrReviewState,
 }
 
+/// What reviewers wrote on a pull request, oldest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PrFeedback {
+    /// Those with a text.
+    pub reviews: Vec<ReviewText>,
+    pub unresolved: Vec<ReviewThread>,
+    /// There is more than was read.
+    pub more: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewText {
+    pub author: String,
+    /// GitHub's word: `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, ...
+    pub state: String,
+    pub body: String,
+}
+
+/// Comments on a line that nobody resolved.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewThread {
+    pub path: String,
+    /// `None` when the line is gone.
+    pub line: Option<u64>,
+    pub comments: Vec<IssueComment>,
+}
+
 /// Who a pull request still waits on and the reviews it got, oldest first.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrReviews {

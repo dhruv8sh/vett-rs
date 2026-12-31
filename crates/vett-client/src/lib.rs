@@ -1,4 +1,5 @@
-//! Typed client for the vett daemon's Unix-socket API.
+//! Typed client for the vett daemon's API: over its Unix socket, or (feature `remote`) over
+//! TLS from a paired device.
 
 mod authoring;
 mod error;
@@ -7,12 +8,15 @@ mod forge;
 mod milestones;
 pub mod models;
 mod packages;
+#[cfg(feature = "remote")]
+mod remote;
 mod reviews;
 mod scripts;
 mod selection;
 mod settings;
 mod sse;
 mod tasks;
+mod workflows;
 mod worktrees;
 
 use std::fs::OpenOptions;
@@ -34,6 +38,10 @@ use tokio::net::UnixStream;
 use vett_api::{ErrorBody, ErrorCode, ErrorEnvelope, VERSION, routes};
 
 pub use error::ClientError;
+#[cfg(feature = "remote")]
+pub use remote::{
+    PairError, RemoteEndpoint, fingerprint, fingerprint_hex, pair, pair_with, parse_fingerprint,
+};
 
 /// Variables that point git at a specific repository. The CLI may run from a git hook with
 /// these set; the long-lived daemon must not inherit them (nor the caller's cwd).
@@ -83,7 +91,10 @@ const STUCK_HINT: &str = "the daemon may be stuck; stop it with `vett daemon sto
 
 #[derive(Debug, Clone)]
 pub struct Client {
+    /// The daemon's socket, or for a paired device `vett+tls://host:port`, to say in errors.
     socket: PathBuf,
+    #[cfg(feature = "remote")]
+    remote: Option<std::sync::Arc<remote::Remote>>,
     autostart: Option<Autostart>,
     connect_timeout: Duration,
     response_timeout: Duration,
@@ -95,11 +106,24 @@ impl Client {
     pub fn new(socket: impl Into<PathBuf>) -> Self {
         Self {
             socket: socket.into(),
+            #[cfg(feature = "remote")]
+            remote: None,
             autostart: None,
             connect_timeout: CONNECT_TIMEOUT,
             response_timeout: RESPONSE_TIMEOUT,
             daemon_version: std::sync::Arc::default(),
             daemon_build: std::sync::Arc::default(),
+        }
+    }
+
+    /// A client of the daemon this device is paired with.
+    #[cfg(feature = "remote")]
+    pub fn remote(endpoint: RemoteEndpoint) -> Self {
+        Self {
+            socket: format!("vett+tls://{}", endpoint.addr).into(),
+            remote: Some(std::sync::Arc::new(remote::Remote::new(endpoint))),
+            connect_timeout: remote::CONNECT_TIMEOUT,
+            ..Self::new("")
         }
     }
 
@@ -116,6 +140,11 @@ impl Client {
     pub fn with_autostart(mut self, autostart: Autostart) -> Self {
         self.autostart = Some(autostart);
         self
+    }
+
+    /// The agent sessions of the same daemon. It starts none: ask it something first.
+    pub fn sessions(&self) -> vett_session::Client {
+        vett_session::Client::new(self.socket.with_file_name(vett_paths::SESSIONS_SOCKET))
     }
 
     pub async fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
@@ -292,6 +321,22 @@ impl Client {
         }
     }
 
+    /// The headers of every request.
+    fn request(&self) -> hyper::http::request::Builder {
+        let builder = Request::builder()
+            .header(HOST, "vett")
+            .header("x-vett-version", VERSION)
+            .header(
+                vett_api::build::BUILD_HEADER,
+                vett_api::build::fingerprint(),
+            );
+        #[cfg(feature = "remote")]
+        if let Some(remote) = &self.remote {
+            return builder.header(hyper::header::AUTHORIZATION, remote.authorization());
+        }
+        builder
+    }
+
     async fn send(
         &self,
         method: Method,
@@ -299,15 +344,7 @@ impl Client {
         body: Option<Vec<u8>>,
     ) -> Result<Response<Incoming>, ClientError> {
         let mut sender = self.connect().await?;
-        let mut builder = Request::builder()
-            .method(method)
-            .uri(path)
-            .header(HOST, "vett")
-            .header("x-vett-version", VERSION)
-            .header(
-                vett_api::build::BUILD_HEADER,
-                vett_api::build::fingerprint(),
-            );
+        let mut builder = self.request().method(method).uri(path);
         if body.is_some() {
             builder = builder.header(CONTENT_TYPE, "application/json");
         }
@@ -353,6 +390,10 @@ impl Client {
     }
 
     async fn connect(&self) -> Result<SendRequest<Full<Bytes>>, ClientError> {
+        #[cfg(feature = "remote")]
+        if let Some(remote) = &self.remote {
+            return self.handshake(self.dial(remote).await?).await;
+        }
         // Never talk to a socket in a directory another user could have planted it in.
         if let Some(dir) = self.socket.parent() {
             vett_paths::check_private_dir(dir).map_err(|e| {
@@ -372,13 +413,62 @@ impl Client {
                 None => return Err(self.unavailable(first)),
             },
         };
+        self.handshake(stream).await
+    }
+
+    async fn handshake<S>(&self, stream: S) -> Result<SendRequest<Full<Bytes>>, ClientError>
+    where
+        S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    {
         let (sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
             .await
             .map_err(|e| self.unavailable(e))?;
         tokio::spawn(async move {
-            let _ = conn.await;
+            let _ = conn.with_upgrades().await;
         });
         Ok(sender)
+    }
+
+    #[cfg(feature = "remote")]
+    async fn dial(
+        &self,
+        remote: &remote::Remote,
+    ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, ClientError> {
+        tokio::time::timeout(self.connect_timeout, remote.connect())
+            .await
+            .map_err(|_| self.not_responding(self.connect_timeout))?
+            .map_err(|e| self.unavailable(e))
+    }
+
+    /// The tab-model session of a paired device, on a connection of its own.
+    #[cfg(feature = "remote")]
+    pub async fn models(
+        &self,
+        client: vett_protocol::ClientInfo,
+    ) -> Result<models::ModelSession, models::ModelError> {
+        let refused = |e: ClientError| models::ModelError::Refused(e.to_string());
+        let request = self
+            .request()
+            .uri(routes::MODELS)
+            .header(hyper::header::CONNECTION, "upgrade")
+            .header(hyper::header::UPGRADE, routes::MODELS_PROTOCOL)
+            .body(Full::new(Bytes::new()))
+            .map_err(|e| models::ModelError::Protocol(e.to_string()))?;
+        let open = async {
+            let mut sender = self.connect().await.map_err(refused)?;
+            let answer = sender.send_request(request).await;
+            let answer = answer.map_err(|e| refused(self.unavailable(e)))?;
+            if answer.status() != StatusCode::SWITCHING_PROTOCOLS {
+                return Err(refused(error_from(answer).await));
+            }
+            let stream = hyper::upgrade::on(answer)
+                .await
+                .map_err(|e| models::ModelError::Protocol(e.to_string()))?;
+            models::open(TokioIo::new(stream), client).await
+        };
+        tokio::time::timeout(remote::SESSION_TIMEOUT, open)
+            .await
+            .map_err(|_| refused(self.not_responding(remote::SESSION_TIMEOUT)))?
     }
 
     async fn start_daemon(&self, autostart: &Autostart) -> Result<UnixStream, ClientError> {

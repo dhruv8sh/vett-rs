@@ -193,6 +193,8 @@ pub struct Action {
     pub help: String,
     /// Takes rows of its tab.
     pub on_item: bool,
+    /// A click on a row runs it.
+    pub on_click: bool,
     pub params: Vec<Param>,
     pub accepts: Vec<String>,
 }
@@ -328,6 +330,7 @@ impl Catalog {
                 short: c.short.clone(),
                 help: c.help.clone(),
                 on_item: c.on_item,
+                on_click: c.on_click,
                 params: c.params.clone(),
                 accepts: c.accepts.clone(),
             });
@@ -363,6 +366,7 @@ impl Catalog {
                     short: name.clone(),
                     help: label,
                     on_item,
+                    on_click: false,
                     params: Vec::new(),
                     accepts: Vec::new(),
                 });
@@ -511,6 +515,7 @@ impl Catalog {
                     short: String::new(),
                     help: String::new(),
                     on_item: false,
+                    on_click: false,
                     params: e.params.clone(),
                     accepts: e.accepts.clone(),
                 })
@@ -596,7 +601,6 @@ impl Catalog {
     /// package that is not running has pages nobody can name).
     fn outdated(&self, file: &KeyFile) -> Vec<String> {
         let mut now: BTreeMap<&str, String> = BTreeMap::new();
-        let mut ignored: Vec<&str> = Vec::new();
         for (group, entries) in &file.groups {
             match reference::place(group) {
                 Some(Place::Context { package, context }) => {
@@ -607,12 +611,11 @@ impl Catalog {
                 }
                 _ => {}
             }
-            for (key, b) in entries {
-                if group == "global" && is_earlier_scaffold(key, b) {
-                    ignored.push(key);
-                } else if reference::is_old(&b.action)
-                    || self.names_moved(&b.action)
-                    || self.went(&b.action, None).is_some()
+            for (_, b) in entries {
+                if !is_earlier_turn(b)
+                    && (reference::is_old(&b.action)
+                        || self.names_moved(&b.action)
+                        || self.went(&b.action, None).is_some())
                 {
                     now.insert(&b.action, self.renamed(&b.action));
                 }
@@ -632,11 +635,16 @@ impl Catalog {
                 names.join(", ")
             ));
         }
-        if !ignored.is_empty() {
+        let entries = file.groups.values().flatten();
+        let alt: Vec<&str> = entries
+            .filter(|(_, b)| is_earlier_turn(b))
+            .map(|(key, _)| key.as_str())
+            .collect();
+        if !alt.is_empty() {
             out.push(format!(
-                "`{}` now turn the pages of a tab, so vett's earlier lines for them are \
-                 ignored; delete them, or write \"shell:tab:next\" to have a key switch tabs",
-                ignored.join("` and `")
+                "`{}` no longer turn pages or switch tabs (`[` and `]` always do), so these lines \
+                 are ignored; delete them",
+                alt.join("` and `")
             ));
         }
         out
@@ -786,13 +794,15 @@ impl Catalog {
             not_added: self.nowhere(),
             ..Resolved::default()
         };
-        let file = &self.followed(file);
+        let mut file = self.followed(file);
+        for entries in file.groups.values_mut() {
+            entries.retain(|(_, b)| !is_earlier_turn(b));
+        }
         let global: Entries = file
             .groups
             .get("global")
             .into_iter()
             .flatten()
-            .filter(|(k, b)| !is_earlier_scaffold(k, b))
             .cloned()
             .collect();
 
@@ -821,6 +831,31 @@ impl Catalog {
                 into.insert((*name).to_owned(), keys);
             }
         }
+        // The keys that turn pages are vett's alone: what runs anything else on one is left out.
+        let mut page_keys: BTreeSet<String> = PAGE_KEYS.map(str::to_owned).into();
+        for name in ["next_page", "prev_page"] {
+            page_keys.extend(out.global[name].iter().cloned());
+        }
+        let mut dropped: BTreeSet<String> = BTreeSet::new();
+        for (group, entries) in &mut file.groups {
+            entries.retain(|(key, b)| {
+                let own = b.is_none() || matches!(reference::target(&b.action), Ok(Target::Own(_)));
+                let keep = !page_keys.contains(key) || (group == "global" && own);
+                if !keep {
+                    dropped.insert(format!("\"{group}\" `{key}`"));
+                }
+                keep
+            });
+        }
+        if !dropped.is_empty() {
+            let lines: Vec<String> = dropped.into_iter().collect();
+            out.outdated.push(format!(
+                "these keys only turn the pages of a tab, so the lines are ignored: {}",
+                lines.join(", ")
+            ));
+        }
+        let file = &file;
+
         // What the file binds, checked.
         let mut usable: BTreeMap<&str, Vec<(&String, &Bound)>> = BTreeMap::new();
         for (group, entries) in &file.groups {
@@ -958,6 +993,16 @@ impl Catalog {
                 for (key, b) in usable.get("global").into_iter().flatten() {
                     list.extend(self.binding(key, b, "global", false));
                 }
+                list.retain(|b| {
+                    let free = !page_keys.contains(&b.key);
+                    if !free {
+                        out.problems.push(format!(
+                            "`{}` cannot be on `{}`: it only turns the pages of a tab",
+                            b.action, b.key
+                        ));
+                    }
+                    free
+                });
                 out.tabs.insert(format!("{package}:{tab}"), list);
             }
         }
@@ -1083,6 +1128,7 @@ impl Catalog {
                 help: format!("go to {name}"),
                 short: name,
                 item: row,
+                on_click: false,
                 from: None,
             });
         }
@@ -1096,6 +1142,7 @@ impl Catalog {
             help: a.help.clone(),
             short: a.short.clone(),
             item: if context == "global" { a.on_item } else { row },
+            on_click: a.on_click,
             from: None,
         })
     }
@@ -1258,14 +1305,24 @@ impl Catalog {
     }
 }
 
-/// `[` and `]` as vett used to write them into every `keymaps.ron`. They turn a tab's pages
-/// now, which these lines, that nobody chose, would prevent.
-fn is_earlier_scaffold(key: &str, b: &Bound) -> bool {
+/// What vett used to write into every `keymaps.ron` for turning pages and going between tabs
+/// (`tab`, `{`, or `]` for the next tab). `[` and `]` do all of it now.
+fn is_earlier_turn(b: &Bound) -> bool {
     matches!(
-        (key, b.action.as_str()),
-        ("]", "vett:shell:next_tab") | ("[", "vett:shell:prev_tab")
+        b.action.as_str(),
+        "shell:switch_alt:next"
+            | "shell:switch_alt:prev"
+            | "vett:shell:next_page_alt"
+            | "vett:shell:prev_page_alt"
+            | "shell:tab:next"
+            | "shell:tab:prev"
+            | "vett:shell:next_tab"
+            | "vett:shell:prev_tab"
     )
 }
+
+/// The keys that turn a tab's pages whatever they are bound to: no package gets them.
+const PAGE_KEYS: [&str; 2] = ["[", "]"];
 
 /// The one pane keys can be bound in: the open detail.
 const DETAIL: &str = "detail";
@@ -1989,22 +2046,69 @@ mod tests {
     }
 
     #[test]
-    fn the_scaffolds_earlier_brackets_do_not_block_the_page_keys() {
-        let r = parsed(
+    fn earlier_lines_for_tabs_and_pages_are_ignored() {
+        for file in [
             r#"{ "global": {
                 "tab": "vett:shell:next_tab", "]": "vett:shell:next_tab",
                 "shift+tab": "vett:shell:prev_tab", "[": "vett:shell:prev_tab",
             } }"#,
+            r#"{ "global": { "tab": "shell:tab:next", "shift+tab": "shell:tab:prev",
+                "]": "shell:tab:next" } }"#,
+        ] {
+            let r = parsed(file);
+            assert_eq!(r.global["next_page"], ["]"]);
+            assert_eq!(r.global["prev_page"], ["["]);
+            assert!(!r.global.contains_key("next_tab"));
+            assert_eq!(r.problems, NONE_KEYS);
+            assert!(r.outdated[0].contains("`tab`"), "{:?}", r.outdated);
+        }
+    }
+
+    #[test]
+    fn no_package_gets_the_keys_that_turn_pages() {
+        let mut c = Catalog::default();
+        let declared = Declaration {
+            tabs: [("a".to_owned(), json!({}))].into_iter().collect(),
+            commands: vec![
+                command("a", "next", "}", false),
+                command("a", "stolen", "]", false),
+                command("a", "mine", ">", false),
+            ],
+            ..Declaration::default()
+        };
+        c.add("p", &declared, &[]);
+        let keys = |r: &Resolved| -> Vec<(String, String)> {
+            let all = r.tabs["p:a"].iter();
+            all.map(|b| (b.key.clone(), b.action.clone())).collect()
+        };
+        let bound = |k: &str, a: &str| (k.to_owned(), format!("action:p:a:{a}"));
+        let r = c.resolve(&KeyFile::default());
+        assert_eq!(keys(&r), [bound("}", "next"), bound(">", "mine")]);
+        assert!(r.problems[0].contains("`action:p:a:stolen` cannot be on `]`"));
+
+        // Neither does a `keymaps.ron`, such as one vett wrote when it had `]` there: the
+        // action has its default key.
+        let file = KeyFile::parse(
+            r#"{ "global": { "}": "shell:switch_alt:next", "[": "action:p:a:next",
+                    ">": "shell:switch:next" },
+                "page:p:a": { "]": "action:p:a:next" } }"#,
+        )
+        .unwrap();
+        let r = c.resolve(&file);
+        assert_eq!(
+            keys(&r),
+            [bound("}", "next")],
+            "nor a key put there instead"
         );
-        assert_eq!(r.global["next_tab"], ["tab"]);
-        assert_eq!(r.global["prev_tab"], ["shift+tab"]);
-        assert_eq!(r.global["next_page"], ["]"]);
-        assert_eq!(r.global["prev_page"], ["["]);
-        // Chosen on purpose, in today's spelling.
-        let r = parsed(r#"{ "global": { "]": "shell:tab:next" } }"#);
-        assert_eq!(r.global["next_tab"], ["]"]);
-        assert_eq!(r.global["next_page"], NONE_KEYS);
-        assert_eq!(r.global["next_page_alt"], ["}"]);
+        assert_eq!(r.global["next_page"], [">"]);
+        let said = r.outdated.join("\n");
+        for wanted in [
+            "`}` no longer turn pages",
+            "\"global\" `[`",
+            "\"page:p:a\" `]`",
+        ] {
+            assert!(said.contains(wanted), "{wanted}: {said}");
+        }
     }
 
     const NONE_KEYS: [&str; 0] = [];
@@ -2064,9 +2168,9 @@ mod tests {
             assert_eq!(outdated[0].matches(wanted).count(), 1, "{outdated:?}");
         }
         assert!(outdated[1].contains("`]`"), "{outdated:?}");
-        assert!(outdated[1].contains("shell:tab:next"), "{outdated:?}");
+        assert!(!outdated[0].contains("next_tab"), "{outdated:?}");
 
-        let today = r#"{ "global": { "n": "shell:list:down", "]": "shell:tab:next", "x": "none" },
+        let today = r#"{ "global": { "n": "shell:list:down", "]": "shell:switch:next", "x": "none" },
             "page:reviews:reviews": { "V": "page:tasks:tasks" } }"#;
         assert_eq!(parsed(today).outdated, Vec::<String>::new());
     }

@@ -92,6 +92,13 @@ fn column(rows: &[Value], key: &str) -> Vec<Value> {
     rows.iter().map(|r| r[key].clone()).collect()
 }
 
+/// The texts of a cell of tags.
+fn texts(tags: &Value) -> String {
+    let all = tags.as_array().into_iter().flatten();
+    let texts: Vec<&str> = all.filter_map(|t| t["text"].as_str()).collect();
+    texts.join(", ")
+}
+
 const ONE: &str = "o/vett#1";
 const TWO: &str = "o/vett#2";
 const THREE: &str = "o/vett#3";
@@ -105,13 +112,14 @@ fn stacks_come_bottom_up_with_what_holds_them() {
         column(&rows, "chain"),
         ["#1 Part 1", "└ #2 Part 2", "  └ #3 Part 3", "└ #4 Part 4"]
     );
+    let needs: Vec<String> = column(&rows, "needs").iter().map(texts).collect();
     assert_eq!(
-        column(&rows, "needs"),
+        needs,
         [
-            "✔ CI · ✔ approved",
-            "✘ CI",
-            "✔ CI · ? conflicts · review asked",
-            "conflict ✔ CI"
+            "✔ CI, ✔ approved",
+            "holds up, ✘ CI",
+            "waits, ✔ CI, ? conflicts, review asked",
+            "holds up, conflict, ✔ CI"
         ]
     );
     assert_eq!(column(&rows, "holds"), [false, true, false, true]);
@@ -322,7 +330,7 @@ fn a_narrow_terminal_shows_chain_needs_and_what_holds_it() {
     let mut s = Screen::open(&mut h, "stacks", Surface::Tui);
     s.size = (80, 24);
     let text = s.text(&mut h);
-    for w in ["└ #2 Part 2", "✘ CI", "Holds up", "Waits"] {
+    for w in ["└ #2 Part 2", "✘ CI", "holds up", "waits"] {
         assert!(text.contains(w), "`{w}`:\n{text}");
     }
     s.press(&mut h, "enter");
@@ -372,4 +380,52 @@ fn nothing_is_built_on_a_fork_s_branch_of_the_same_name() {
         host.source("stacks").len()
     };
     assert_eq!((rows(false), rows(true)), (2, 0));
+}
+
+#[test]
+fn a_phone_opens_a_pull_request_and_merges_it_with_those_below() {
+    let mut h = host();
+    let mut s = Screen::open(&mut h, "stacks", Surface::Mobile);
+    let list = s.render(&mut h).to_string();
+    assert!(list.contains(r#""title":"chain""#), "{list}");
+    s.focus(THREE);
+    s.press(&mut h, "enter");
+    let detail = s.render(&mut h).to_string();
+    for w in ["o/vett#3", "Part 3", "waits for", "above #1, #2"] {
+        assert!(detail.contains(w), "`{w}` in {detail}");
+    }
+    assert_eq!(
+        s.tap(&mut h, "Copy URL")["copy"],
+        "https://github.com/o/vett/pull/3"
+    );
+    assert_eq!(
+        s.tap(&mut h, "Go to pull request")["open_tab"]["query"],
+        "repo:o/vett number:3"
+    );
+    s.tap(&mut h, "Merge with those below…");
+    let form = s.render(&mut h).to_string();
+    assert!(
+        form.contains("Merge o/vett #1, #2, #3, in this order?"),
+        "{form}"
+    );
+    let done = s.submit(&mut h, "merge", json!({ "method": "rebase" }));
+    assert_eq!(
+        (done.action.as_str(), done.rows),
+        ("merge", vec![THREE.into()])
+    );
+    s.tap(&mut h, "Back");
+
+    // With another one selected the merge would be of that one.
+    s.select(&[ONE]);
+    let refused = s.tap(&mut h, "Merge with those below…");
+    assert!(refused["notify"].as_str().unwrap().contains("others"));
+    s.select(&[]);
+    s.tap(&mut h, "Back");
+    assert_eq!(s.render(&mut h).to_string(), list);
+
+    s.focus(FOUR);
+    s.press(&mut h, "enter");
+    let detail = s.render(&mut h).to_string();
+    assert!(!detail.contains("Merge with"), "it conflicts: {detail}");
+    assert!(detail.contains("rebase or merge the base first"));
 }

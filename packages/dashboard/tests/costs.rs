@@ -445,7 +445,7 @@ fn every_state_draws_on_both_surfaces() {
     let mut host = host();
     check_every_state(&mut host, "costs");
     // That is without a query; these are the tables.
-    for surface in [Surface::Tui, Surface::Gui] {
+    for surface in [Surface::Tui, Surface::Gui, Surface::Mobile] {
         for by in ["project", "action", "day", "model"] {
             let mut s = open(&mut host, surface, &format!("by:{by} since:30d scope:all"));
             for size in [(160, 48), (80, 24), (40, 10), (20, 5)] {
@@ -460,4 +460,73 @@ fn every_state_draws_on_both_surfaces() {
     s.query = START.into();
     s.loading = true;
     has(&s.text(&mut host), &["loading"]);
+}
+
+#[test]
+fn a_phone_picks_the_grouping_and_the_period() {
+    let mut host = host();
+    let mut s = open(&mut host, Surface::Mobile, START);
+    let tree = s.render(&mut host).to_string();
+    has(
+        &tree,
+        &[
+            "$3.50 for 4 calls, last 7 days",
+            "$3.00 of $10.00 used today",
+            r#""title":"action""#,
+            r#"["cost","share","count"]"#,
+        ],
+    );
+    let mut pick = |s: &mut Screen, label: &str| {
+        s.query = s.tap(&mut host, label)["query"].as_str().unwrap().into();
+        s.query.clone()
+    };
+    assert_eq!(
+        pick(&mut s, "Last 30 days"),
+        "by:action since:30d scope:all"
+    );
+    assert_eq!(pick(&mut s, "Today"), "by:action since:today scope:all");
+    assert_eq!(pick(&mut s, "model"), "by:model since:today scope:all");
+    let cap = s.tap(&mut host, "Daily cap…");
+    assert_eq!(cap["open_tab"]["tab"], "page:settings:settings");
+    has(
+        &s.render(&mut host).to_string(),
+        &["for 2 calls, today", r#""title":"model""#],
+    );
+
+    s.query = START.into();
+    s.focus("7d/action//review");
+    s.press(&mut host, "enter");
+    has(&s.render(&mut host).to_string(), &["Agent calls", "$1.50"]);
+    s.tap(&mut host, "Back");
+    assert!(!s.render(&mut host).to_string().contains("Agent calls"));
+}
+
+#[test]
+fn a_phone_draws_the_days_and_follows_the_focus() {
+    let mut host = host();
+    let mut s = open(&mut host, Surface::Mobile, START);
+    s.state = json!({ "page": 2 });
+    has(
+        &s.render(&mut host).to_string(),
+        &["Cost by day, last 7 days", r#""id":"days""#, NOTE],
+    );
+    s.query = "by:action since:30d scope:all".into();
+    let texts = s.texts(&mut host, "days");
+    assert!(texts.iter().any(|t| t.0 == "$4.00") && texts.iter().any(|t| t.0 == "12-19"));
+
+    s.state = json!({});
+    s.focus = vec!["vett".into(), "site".into()];
+    s.query = START.into();
+    let effects = s.click(&mut host, "follow", "loading…");
+    s.query = effects["query"].as_str().unwrap().into();
+    has(&s.render(&mut host).to_string(), &[r#"["project"]"#]);
+
+    s.focus.clear();
+    for (query, wanted) in [
+        ("", "pick what to group by"),
+        ("by:day since:7d scope:all zzz", "nothing matches"),
+    ] {
+        s.query = query.into();
+        has(&s.render(&mut host).to_string(), &[wanted]);
+    }
 }

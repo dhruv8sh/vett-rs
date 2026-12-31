@@ -245,6 +245,8 @@ fn fakes(repo: &str) -> Fakes {
     let ports = Ports {
         store: store.clone(),
         tasks: store.clone(),
+        workflows: store.clone(),
+        steps: None,
         builds: store.clone(),
         reviews: store.clone(),
         agent: Arc::new(FixedAgent(agent.clone())),
@@ -558,8 +560,9 @@ async fn an_open_ui_follows_vett_ron() {
     let together =
         r#"[(title: "Mine", key: "u", pages: ["page:builds:builds", "page:settings:settings"])]"#;
     write_tabs(&paths, &plain, together);
+    // A row near the top: the query and the second line of tabs take from the table.
     let screen = ui
-        .until(&["Mine ▾", "1 Builds", "2 Settings", "apps.editor"])
+        .until(&["Mine ▾", "Builds", "Settings", "agent.review.agent"])
         .await;
     assert!(screen.contains("switch page"), "{screen}");
     assert_eq!(
@@ -584,7 +587,7 @@ async fn an_open_ui_follows_vett_ron() {
         assert!(Instant::now() < deadline, "{:?}", now.diagnostics);
         ui.pump().await;
     }
-    ui.until(&["Mine ▾", "1 Builds", "2 Settings"]).await;
+    ui.until(&["Mine ▾", "Builds", "Settings"]).await;
 
     write_tabs(&paths, &plain, r#"["page:settings:settings"]"#);
     ui.until(&["1 Settings"]).await;
@@ -611,7 +614,7 @@ struct StopDaemon<'a>(&'a Path);
 impl Drop for StopDaemon<'_> {
     fn drop(&mut self) {
         let _ = std::process::Command::new(env!("CARGO_BIN_EXE_vett"))
-            .args(["daemon", "stop"])
+            .args(["daemon", "stop", "--force"])
             .env("VETT_HOME", self.0)
             .env_remove("VETT_RUNTIME_DIR")
             .output();
@@ -639,7 +642,7 @@ async fn an_open_ui_survives_a_daemon_restart() {
     ui.press(KeyCode::Enter).await;
     assert!(!ui.screen().await.contains("apps.browser"));
 
-    vett(&root, &["daemon", "stop"]);
+    vett(&root, &["daemon", "stop", "--force"]);
     while ui.session.messages.recv().await.is_some() {}
     ui.app.disconnect();
     let screen = ui.until(&["offline"]).await;

@@ -12,7 +12,7 @@ use assert_cmd::Command;
 use serde_json::{Value, json};
 use vett_api::routes;
 use vett_core::review::{DraftComment, ReviewDraft, ReviewOutcome, Severity, Side, Verdict};
-use vett_daemon::agent::{AgentLocator, FixedAgent, MissingAgent, missing_claude};
+use vett_daemon::agent::{AgentLocator, FixedAgent, MissingAgent, missing};
 use vett_daemon::config::Config;
 use vett_daemon::state::{AppState, Ports};
 use vett_paths::Paths;
@@ -66,6 +66,8 @@ fn fixture_with(locator: Option<Arc<dyn AgentLocator>>) -> Fixture {
     let ports = Ports {
         store: store.clone(),
         tasks: store.clone(),
+        workflows: store.clone(),
+        steps: None,
         builds: store.clone(),
         reviews: store.clone(),
         agent: locator,
@@ -304,7 +306,7 @@ fn start_usage_and_unknown_pr_exit_codes() {
 
 #[test]
 fn start_without_claude_exits_5() {
-    let f = fixture_with(Some(Arc::new(MissingAgent(missing_claude(None)))));
+    let f = fixture_with(Some(Arc::new(MissingAgent(missing("claude", None)))));
     let (code, doc) = f.json(&["review", "start", "acme/widget#7"]);
     assert_eq!(code, 5, "{doc}");
     assert_eq!(doc["error"]["code"], "dependency_missing");
@@ -1827,7 +1829,7 @@ fn checkout_creates_a_review_task_at_the_pr_head_once() {
     assert_eq!(task["slug"], "review-7");
     assert_eq!(task["kind"], "review");
     assert_eq!(task["pr_number"], 7);
-    assert_eq!(task["branch"], "vett/review-7");
+    assert_eq!(task["branch"], "chore/review-7");
 
     let again = f
         .vett()

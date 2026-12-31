@@ -113,8 +113,8 @@ pub fn keys(line: &Line<'_>, area: Rect, click: impl Fn(String) -> Click, out: &
                 .filter(|n| n.style != key_style() && !n.content.trim().is_empty())
                 .map_or(0, width);
             let r = Rect::new(x, area.y, w.saturating_add(label), 1).intersection(area);
-            // A range (`ctrl+1-9`) is no key to press.
-            if !name.contains("1-9") && !r.is_empty() {
+            // A range (`ctrl+1-9`) or a pair (`[ ]`) is no key to press.
+            if !name.contains("1-9") && !name.contains(' ') && !r.is_empty() {
                 out.push(Hit {
                     area: r,
                     click: click(name.to_owned()),

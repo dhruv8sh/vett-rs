@@ -1,7 +1,7 @@
 //! The pages' specifications.
 
 use serde_json::{Map, Value, json};
-use vett_ui::{column, declared_action, field, rule};
+use vett_ui::{EVERYWHERE, column, declared_action, field, rule};
 
 use super::{DRAFTS, REQUESTS, RUNS};
 
@@ -33,11 +33,13 @@ fn requests() -> Value {
         "shortcut": "r",
         "position": 30,
         "key": "id",
+        "surfaces": EVERYWHERE,
         "fields": [
             searched("pr"),
             searched("project"),
             text("repo"),
             field("number", "number", json!({})),
+            unsorted("ref"),
             searched("title"),
             field("author", "text", json!({ "text": true, "aliases": ["by"] })),
             field("stage", "enum", json!({ "values": ["draft", "ready"], "is": true })),
@@ -104,12 +106,14 @@ fn runs() -> Value {
         "icon": "agent",
         "position": 31,
         "key": "id",
+        "surfaces": EVERYWHERE,
         "fields": [
             text("short_id"),
             searched("pr"),
             searched("project"),
             text("repo"),
             field("number", "number", json!({})),
+            unsorted("ref"),
             searched("title"),
             field("author", "text", json!({ "aliases": ["by"] })),
             field("state", "enum", json!({ "values": RUN_STATES, "is": true })),
@@ -164,12 +168,14 @@ fn drafts() -> Value {
         "icon": "review",
         "position": 32,
         "key": "id",
+        "surfaces": EVERYWHERE,
         "fields": [
             text("short_id"),
             searched("pr"),
             searched("project"),
             text("repo"),
             field("number", "number", json!({})),
+            unsorted("ref"),
             searched("title"),
             field("author", "text", json!({ "aliases": ["by"] })),
             text("state"),

@@ -26,9 +26,10 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{PortError, PortErrorKind};
-use crate::ports::{BaseAdvisor, DraftWriter, ReviewAgent};
+use crate::ports::{BaseAdvisor, DraftWriter, ReviewAgent, StepAgent};
+use crate::workflow::step::Role;
 
-/// What an agent adapter supports. Every flag defaults to false.
+/// What vett can use an agent for. Every flag defaults to false.
 #[allow(clippy::struct_excessive_bools)] // independent capability flags, not a state machine
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AgentCapabilities {
@@ -45,13 +46,25 @@ pub struct AgentCapabilities {
     pub interactive: bool,
 }
 
+impl AgentCapabilities {
+    /// Whether it supports anything.
+    pub fn any(self) -> bool {
+        self != Self::default()
+    }
+}
+
 /// One coding agent vett can drive.
 pub trait AgentAdapter: Send + Sync {
     /// The agent's name in settings and on the command line (`agent.<class>.agent`).
     fn name(&self) -> &'static str;
 
-    /// What it supports. Must agree with the ports below.
-    fn capabilities(&self) -> AgentCapabilities;
+    /// What it supports: what the [catalog](crate::agents) says of it. Must agree with the
+    /// ports below.
+    fn capabilities(&self) -> AgentCapabilities {
+        crate::agents::find(self.name())
+            .map(|a| a.capabilities)
+            .unwrap_or_default()
+    }
 
     /// The review port; only called by [`review_agent`] for an adapter that declares
     /// [`AgentCapabilities::review`]. None by default.
@@ -68,6 +81,27 @@ pub trait AgentAdapter: Send + Sync {
     fn writer(&self) -> Option<Arc<dyn DraftWriter>> {
         None
     }
+
+    /// Does the steps of workflows. None by default.
+    fn steps(&self) -> Option<Arc<dyn StepAgent>> {
+        None
+    }
+}
+
+/// The adapter's port for a step in `role`. `Invalid` when it has none, or cannot be held to
+/// what the review contract asks of a verifier.
+pub fn step_agent(adapter: &dyn AgentAdapter, role: Role) -> Result<Arc<dyn StepAgent>, PortError> {
+    let hint = "give the step to another agent, e.g. `claude`";
+    if role == Role::Verifier && !adapter.capabilities().review {
+        return Err(unsupported(
+            adapter,
+            "verify (no safe read-only mode)",
+            hint,
+        ));
+    }
+    adapter
+        .steps()
+        .ok_or_else(|| unsupported(adapter, "do the steps of a workflow", hint))
 }
 
 fn unsupported(adapter: &dyn AgentAdapter, what: &str, hint: &str) -> PortError {

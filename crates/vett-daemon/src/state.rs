@@ -9,8 +9,9 @@ use vett_core::Timestamp;
 use vett_core::error::PortError;
 use vett_core::event::Event;
 use vett_core::ports::{
-    BuildRunner, BuildStore, Clock, CostStore, Forge, IdGen, Notifier, Processes, ReleaseSource,
-    RemoteBuildRunner, ReviewStore, SleepInhibitor, StateStore, Store, SystemLoad, TaskStore, Vcs,
+    BuildRunner, BuildStore, CheckRunner, Clock, CostStore, Forge, IdGen, Notifier, Processes,
+    ReleaseSource, RemoteBuildRunner, ReviewStore, SleepInhibitor, StateStore, StepRunner, Store,
+    SystemLoad, TaskStore, Vcs, WorkflowStore,
 };
 use vett_core::services::authoring::AuthoringService;
 use vett_core::services::base::BaseService;
@@ -32,6 +33,7 @@ use vett_core::services::selection::SelectionService;
 use vett_core::services::settings::SettingsService;
 use vett_core::services::tasks::TaskService;
 use vett_core::services::update::{Checked, UpdateService};
+use vett_core::services::workflows::{self, WorkflowService};
 use vett_core::services::worktrees::WorktreeService;
 use vett_paths::Paths;
 
@@ -86,6 +88,10 @@ pub struct Ports {
     pub remotes: RemoteFactory,
     /// vett's release tags, for `updates.*`.
     pub releases: Arc<dyn ReleaseSource>,
+    /// Saved workflows and their runs.
+    pub workflows: Arc<dyn WorkflowStore>,
+    /// Runs the steps of workflows; `None`: as sessions of this daemon.
+    pub steps: Option<Arc<dyn StepRunner>>,
 }
 
 /// Makes a remote build runner from its name and `[remote.NAME]` settings.
@@ -100,11 +106,11 @@ pub struct Inner {
     pub focus_groups: FocusGroupService,
     pub forge_query: ForgeQueryService,
     pub forge_meta: ForgeMetaService,
-    pub ci: CiService,
+    pub ci: Arc<CiService>,
     pub milestones: MilestoneService,
     pub project_views: ProjectViewsService,
     pub worktrees: WorktreeService,
-    pub tasks: TaskService,
+    pub tasks: Arc<TaskService>,
     pub base: BaseService,
     pub authoring: AuthoringService,
     pub builds: Arc<BuildService>,
@@ -115,6 +121,7 @@ pub struct Inner {
     pub notify: Arc<NotifyService>,
     pub update: Arc<UpdateService>,
     pub costs: Arc<CostService>,
+    pub workflows: Arc<WorkflowService>,
     pub agent: Arc<dyn AgentLocator>,
     /// Desktop notifications, for packages (`notify.send`).
     pub notifier: Arc<dyn vett_core::ports::Notifier>,
@@ -133,6 +140,8 @@ pub struct Inner {
     pub paths: Paths,
     pub started_at: Timestamp,
     pub shutdown: watch::Sender<bool>,
+    /// The interactive agent sessions, which run here whoever launched them.
+    pub sessions: Arc<vett_session::host::Host>,
     /// What `start_builds` and `start_reviews` recovered from a previous daemon.
     recovered: std::sync::Mutex<vett_api::RecoveredDto>,
     /// Serializes offline worktree suggestion evaluation across triggers.
@@ -448,23 +457,96 @@ fn update_service(
     )))
 }
 
+fn project_service(ports: &Ports, events: &Arc<EventLog>) -> ProjectService {
+    ProjectService::new(
+        ports.store.clone(),
+        ports.vcs.clone(),
+        ports.clock.clone(),
+        ports.ids.clone(),
+        events.clone(),
+    )
+}
+
+fn focus_group_service(ports: &Ports, events: &Arc<EventLog>) -> FocusGroupService {
+    FocusGroupService::new(
+        ports.state.clone(),
+        ports.store.clone(),
+        ports.ids.clone(),
+        events.clone(),
+    )
+}
+
+fn review_service(
+    ports: &Ports,
+    paths: &Paths,
+    config: &Config,
+    guides: Arc<crate::selection_fs::FsSelection>,
+    settings: &Arc<SettingsService>,
+    costs: &Arc<CostService>,
+    events: &Arc<EventLog>,
+) -> anyhow::Result<Arc<ReviewService>> {
+    let reviews = ReviewService::new(
+        ports.reviews.clone(),
+        ports.store.clone(),
+        guides,
+        ports.forge.clone(),
+        ports.vcs.clone(),
+        Arc::new(LocatedAgent(ports.agent.clone())),
+        ports.clock.clone(),
+        ports.ids.clone(),
+        events.clone(),
+        review_paths(paths),
+        config.agents.max_review(),
+    )
+    .with_board_prefs(config.board_prefs()?)
+    .with_settings(settings.clone())
+    .with_costs(costs.clone())
+    .with_limits(vett_core::services::reviews::AgentLimits(
+        config.agents.limits.clone(),
+    ));
+    Ok(Arc::new(reviews))
+}
+
+/// What runs the agents and the commands of workflows.
+fn workflow_runners(
+    ports: &Ports,
+    paths: &Paths,
+    sessions: &Arc<vett_session::host::Host>,
+    builds: &Arc<BuildService>,
+) -> (Arc<dyn StepRunner>, Arc<dyn CheckRunner>) {
+    let steps = ports.steps.clone().unwrap_or_else(|| {
+        let steps = crate::steps::SessionSteps {
+            host: sessions.clone(),
+            agents: ports.agent.clone(),
+            vett: std::env::current_exe().ok(),
+            dir: paths.data_dir.join("workflow-steps"),
+        };
+        steps.clean();
+        Arc::new(steps)
+    });
+    // Runners given from outside run no program of vett.
+    let vett = std::env::current_exe().ok();
+    let vett = vett.filter(|_| ports.steps.is_none());
+    let views = vett.map(|vett| crate::steps::Views {
+        host: sessions.clone(),
+        vett,
+        dir: paths.data_dir.join("workflow-steps"),
+    });
+    let checks = crate::steps::QueuedChecks {
+        views,
+        builds: builds.clone(),
+        beside: crate::steps::Beside::new(ports.runner.clone(), paths.log_dir().join("builds")),
+        logs: paths.log_dir().join("builds"),
+    };
+    (steps, Arc::new(checks))
+}
+
 impl AppState {
     /// Fails when the config's `[builds]` limits are invalid.
     pub fn new(ports: Ports, paths: Paths, config: Config) -> anyhow::Result<Self> {
         let (bus, last_seq, events) = event_log(&ports);
-        let projects = ProjectService::new(
-            ports.store.clone(),
-            ports.vcs.clone(),
-            ports.clock.clone(),
-            ports.ids.clone(),
-            events.clone(),
-        );
-        let focus_groups = FocusGroupService::new(
-            ports.state.clone(),
-            ports.store.clone(),
-            ports.ids.clone(),
-            events.clone(),
-        );
+        let projects = project_service(&ports, &events);
+        let focus_groups = focus_group_service(&ports, &events);
         let boards = config.board_prefs()?;
         let (forge_query, forge_meta, project_views) =
             forge_services(&ports, &events, &boards, &config)?;
@@ -474,7 +556,12 @@ impl AppState {
         ));
         let settings = settings_service(&ports, guides.clone(), &config)?;
         let worktree_root = worktree_root(&paths);
-        let tasks = task_service(&ports, &settings, worktree_root.clone(), &events);
+        let tasks = Arc::new(task_service(
+            &ports,
+            &settings,
+            worktree_root.clone(),
+            &events,
+        ));
         let worktrees = worktree_service(&ports, &paths, worktree_root, &events)
             .with_task_lock(tasks.write_lock());
 
@@ -484,31 +571,31 @@ impl AppState {
         let costs = cost_service(&ports, &settings, &events);
         let authoring = authoring_service(&ports, guides.clone(), &settings, &events, &boards);
         let selection = selection_service(&ports, &guides, &settings);
-        let reviews = Arc::new(
-            ReviewService::new(
-                ports.reviews.clone(),
-                ports.store.clone(),
-                guides,
-                ports.forge.clone(),
-                ports.vcs.clone(),
-                Arc::new(LocatedAgent(ports.agent.clone())),
-                ports.clock.clone(),
-                ports.ids.clone(),
-                events.clone(),
-                review_paths(&paths),
-                config.agents.max_review(),
-            )
-            .with_board_prefs(boards)
-            .with_settings(settings.clone())
-            .with_costs(costs.clone())
-            .with_limits(vett_core::services::reviews::AgentLimits(
-                config.agents.limits.clone(),
-            )),
-        );
+        let reviews = review_service(&ports, &paths, &config, guides, &settings, &costs, &events)?;
 
         let keep_awake = keep_awake_service(&ports, &settings, &events);
         let notify = notify_service(&ports, &settings, &events);
         let update = update_service(&ports, &settings, &events)?;
+
+        let sessions = vett_session::host::Host::new(std::env::current_exe().ok());
+        let ci = Arc::new(ci_service(&ports));
+        let (steps, checks) = workflow_runners(&ports, &paths, &sessions, &builds);
+        let workflows = WorkflowService::new(workflows::Deps {
+            store: ports.workflows.clone(),
+            projects: ports.store.clone(),
+            tasks: tasks.clone(),
+            steps,
+            checks,
+            ci: ci.clone(),
+            forge: ports.forge.clone(),
+            vcs: ports.vcs.clone(),
+            settings: settings.clone(),
+            selection: selection.clone(),
+            costs: costs.clone(),
+            events: events.clone(),
+            clock: ports.clock.clone(),
+            ids: ports.ids.clone(),
+        });
 
         let (shutdown, _) = watch::channel(false);
         Ok(Self(Arc::new(Inner {
@@ -516,7 +603,7 @@ impl AppState {
             focus_groups,
             forge_query,
             forge_meta,
-            ci: ci_service(&ports),
+            ci,
             milestones: milestone_service(&ports, &events, &settings),
             project_views,
             worktrees,
@@ -531,6 +618,7 @@ impl AppState {
             notify,
             update,
             costs,
+            workflows,
             agent: ports.agent,
             notifier: ports.notifier.clone(),
             packages: std::sync::OnceLock::new(),
@@ -545,6 +633,7 @@ impl AppState {
             config: RwLock::new(config),
             paths,
             shutdown,
+            sessions,
             recovered: std::sync::Mutex::default(),
             worktree_eval_lock: tokio::sync::Mutex::new(()),
             worktree_eval_pending: std::sync::atomic::AtomicBool::new(false),
@@ -690,6 +779,23 @@ impl AppState {
         Ok(leftover)
     }
 
+    /// Runs what a workflow started, and what that starts, to the end.
+    pub fn run_workflow(&self, jobs: Vec<workflows::Next>) {
+        for workflows::Next(job) in jobs {
+            let state = self.clone();
+            tokio::spawn(async move { state.run_workflow(job.await) });
+        }
+    }
+
+    /// What a previous daemon left running waits for a person.
+    pub async fn start_workflows(&self) -> anyhow::Result<()> {
+        let interrupted = self.workflows.recover().await?;
+        if interrupted > 0 {
+            tracing::info!(interrupted, "workflow runs wait after the restart");
+        }
+        Ok(())
+    }
+
     /// Stops builds and reviews together: both get the same `builds.stop_grace_secs`. The
     /// machine is kept awake until they ended.
     pub async fn stop_work(&self) {
@@ -706,14 +812,16 @@ impl AppState {
             builds_running: self.builds.running_count().await,
             builds_queued: self.builds.queued_count().await.unwrap_or(0),
             helpers: 0,
+            agents: 0,
         }
     }
 
     /// All the work that must end before the daemon restarts on an updated binary: queued
-    /// and running reviews and builds, and agent helper calls.
+    /// and running reviews and builds, agent helper calls and agent sessions.
     pub async fn work(&self) -> vett_core::power::Busy {
         let mut busy = self.busy().await;
         busy.helpers = self.keep_awake.helper_count();
+        busy.agents = self.sessions.at_work().len();
         busy
     }
 
@@ -1201,7 +1309,7 @@ impl AppState {
             Err(e) => tracing::warn!(%e, "cancelling running reviews failed"),
         }
         if !self
-            .wait_for_running_reviews(vett_agent_claude::KILL_GRACE + Duration::from_secs(2))
+            .wait_for_running_reviews(crate::agent::KILL_GRACE + Duration::from_secs(2))
             .await
         {
             tracing::warn!("reviews were still running when the daemon stopped");

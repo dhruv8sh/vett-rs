@@ -286,6 +286,10 @@ async fn requests_carry_their_context_to_primitives_and_calls() {
         call(&host, "b.open", tab.clone()).await.unwrap_err().code,
         "denied"
     );
+    // Nor may a paired device have the computer open one.
+    let device = Context::person().with_reach(vett_engine::Reach::Launch);
+    let refused = host.invoke("a.open", tab.clone(), device).await;
+    assert_eq!(refused.unwrap_err().code, "denied");
     call(&host, "a.open", tab).await.unwrap();
     assert!(h.notices().contains(&PackageNotice::Open {
         tab: "a:a-tab".into(),
@@ -706,4 +710,92 @@ async fn a_mistake_in_vett_ron_leaves_the_persons_keys() {
     let said = host.status().diagnostics;
     let about = said.iter().filter(|d| d.contains("vett.ron")).count();
     assert_eq!(about, 1, "said once: {said:?}");
+}
+
+/// The phone's tabs in order: `page(parent)`, with the name and icon of a tab that has them.
+fn phone(host: &Host) -> Vec<String> {
+    let mut found: Vec<(i64, String)> = Vec::new();
+    for p in host.status().packages {
+        for (id, spec) in p.tabs {
+            let place = &spec["mobile"];
+            let text = |field: &str| place[field].as_str().unwrap_or_default().to_owned();
+            if let Some(at) = place["position"].as_i64() {
+                let name = text("tab_title") + &text("icon");
+                found.push((at, format!("{name}:{id}({})", text("parent"))));
+            }
+        }
+    }
+    found.sort();
+    found.into_iter().map(|(_, page)| page).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mobile_ron_places_the_pages_on_a_phone() {
+    let h = H::new();
+    vett_host::files::scaffold(&h.paths).unwrap();
+    for (name, config) in [
+        ("a", "(phone: true, more: \"extra\")"),
+        ("b", "(phone: true)"),
+        ("c", "()"),
+    ] {
+        let dir = h.package(name, &[]);
+        fs::write(dir.join("config.ron"), config).unwrap();
+    }
+    let root = h.paths.root_config_file();
+    let text = fs::read_to_string(&root).unwrap();
+    let tabs = "tabs: [(title: \"Both\", key: \"w\", pages: \
+                [\"page:c:c-tab\", \"page:b:b-tab\", \"page:a:a-tab\"])],\n";
+    let end = text.rfind(')').unwrap();
+    fs::write(&root, format!("{}{tabs})\n", &text[..end])).unwrap();
+    let host = h.start(timings()).await;
+
+    // Nothing in mobile.ron: what vett.ron says, without the page that has no phone view.
+    let fallback = ["Both:b:b-tab()", ":a:a-tab(b:b-tab)"];
+    assert_eq!(phone(&host), fallback);
+    let desktop = |host: &Host| {
+        let mut b = status(host, "b").tabs["b:b-tab"].clone();
+        b.as_object_mut().unwrap().remove("mobile");
+        b
+    };
+    let before = desktop(&host);
+    assert_eq!(before["parent"], "c:c-tab");
+    assert!(!status(&host, "a").tabs.contains_key("a:extra"));
+
+    // Saved while it runs: noticed without being asked, and only the phone's.
+    let mobile = h.paths.config_dir.join("mobile.ron");
+    let mine = r#"(tabs: ["page:a:extra", (title: "B", icon: "x", pages: ["page:b:b-tab", "page:a:a-tab"])])"#;
+    fs::write(&mobile, mine).unwrap();
+    let wanted = [":a:extra()", "Bx:b:b-tab()", ":a:a-tab(b:b-tab)"];
+    until("mobile.ron", || phone(&host) == wanted).await;
+    assert_eq!(desktop(&host), before);
+    let extra = &status(&host, "a").tabs["a:extra"];
+    assert_eq!(
+        extra["surfaces"],
+        json!(["mobile"]),
+        "in no tab of vett.ron"
+    );
+
+    // Half an edit keeps what was.
+    let said = |what: &str| {
+        let said = host.status().diagnostics;
+        said.iter()
+            .any(|d| d.contains("mobile.ron") && d.contains(what))
+    };
+    fs::write(&mobile, "(tabs: [\"page:b").unwrap();
+    until("the mistake", || said("1:")).await;
+    assert_eq!(phone(&host), wanted);
+
+    let wrong = r#"(tabs: ["page:b:b-tab", "page:c:c-tab", "page:b:gone", "page:b:b-tab"])"#;
+    fs::write(&mobile, wrong).unwrap();
+    until("the problems", || said("`page:b:gone`")).await;
+    assert!(said("`page:c:c-tab` is not for phones") && said("placed twice"));
+    assert!(!said("1:"), "the earlier mistake is still told");
+    assert_eq!(
+        phone(&host),
+        [":b:b-tab()", ":a:a-tab()", ":a:extra(a:a-tab)"]
+    );
+
+    fs::remove_file(&mobile).unwrap();
+    until("vett.ron's again", || phone(&host) == fallback).await;
+    host.shutdown().await;
 }

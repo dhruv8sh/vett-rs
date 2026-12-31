@@ -59,6 +59,9 @@ pub struct Busy {
     pub builds_queued: usize,
     /// Agent helper calls in flight (base advice, pull request and issue drafts).
     pub helpers: usize,
+    /// Interactive agent sessions, which end with the daemon. They may be open for days, so
+    /// they keep it from restarting but not the machine awake.
+    pub agents: usize,
 }
 
 fn count(n: usize, one: &str, many: &str, what: &str) -> Option<String> {
@@ -76,6 +79,7 @@ impl Busy {
             + self.builds_running
             + self.builds_queued
             + self.helpers
+            + self.agents
     }
 
     /// E.g. `2 reviews running, 1 build queued`; `None` when idle.
@@ -86,6 +90,7 @@ impl Busy {
             count(self.builds_running, "build", "builds", "running"),
             count(self.builds_queued, "build", "builds", "queued"),
             count(self.helpers, "agent call", "agent calls", "running"),
+            count(self.agents, "agent session", "agent sessions", "open"),
         ]
         .into_iter()
         .flatten()

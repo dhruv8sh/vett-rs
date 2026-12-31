@@ -113,8 +113,15 @@ fn events(ui: &Ui, rect: Rect, hovered: bool, focused: bool, p: &mut Pointer) ->
     out
 }
 
-/// Component `id` of the page `tab`, in the space there is.
-pub fn component(ui: &mut Ui, components: &Components, tab: &str, id: &str, height: Option<f32>) {
+/// Component `id` of the page `tab`, in the space there is. A finger's drag on it (`touch`) is
+/// for the page, to scroll or to pull.
+pub fn component(
+    ui: &mut Ui,
+    components: &Components,
+    (tab, id): (&str, &str),
+    height: Option<f32>,
+    touch: bool,
+) {
     let free = ui.available_size();
     let height = height.unwrap_or(if free.y.is_finite() && free.y >= 40.0 {
         free.y
@@ -123,7 +130,12 @@ pub fn component(ui: &mut Ui, components: &Components, tab: &str, id: &str, heig
     });
     let (rect, _) = ui.allocate_exact_size(vec2(free.x.max(40.0), height), Sense::hover());
     let me = egui::Id::unique(("component", tab, id));
-    let response = ui.interact(rect, me, Sense::click_and_drag());
+    let sense = if touch {
+        Sense::click()
+    } else {
+        Sense::click_and_drag()
+    };
+    let response = ui.interact(rect, me, sense);
     let mut pointer: Pointer = ui.data(|d| d.get_temp(me)).unwrap_or_default();
     let focused = response.has_focus();
     let events = events(ui, rect, response.contains_pointer(), focused, &mut pointer);
@@ -407,7 +419,7 @@ mod tests {
             let mut o = self.ctx.run_ui(input, |ui| {
                 let space = Rect::from_min_size(pos(AT.0, AT.1), vec2(200.0, 100.0));
                 let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(space));
-                component(&mut ui, &self.components, "page", self.id, None);
+                component(&mut ui, &self.components, ("page", self.id), None, false);
             });
             o.textures_delta.clear();
             o.shapes.into_iter().map(|s| s.shape).collect()

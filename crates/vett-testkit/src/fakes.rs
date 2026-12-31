@@ -100,6 +100,71 @@ pub struct MemStore {
     settings: Mutex<HashMap<Scope, BTreeMap<String, Value>>>,
     state: Mutex<BTreeMap<String, Value>>,
     costs: Mutex<Vec<vett_core::cost::CostEntry>>,
+    workflows: Mutex<Vec<vett_core::workflow::Workflow>>,
+    workflow_runs: Mutex<Vec<vett_core::workflow::WorkflowRun>>,
+}
+
+#[async_trait]
+impl vett_core::ports::WorkflowStore for MemStore {
+    async fn save_workflow(&self, w: &vett_core::workflow::Workflow) -> Result<(), PortError> {
+        let mut all = self.workflows.lock().unwrap();
+        if all.iter().any(|o| o.name == w.name && o.id != w.id) {
+            return Err(PortError::new(
+                PortErrorKind::Conflict,
+                format!("there already is a workflow called `{}`", w.name),
+            ));
+        }
+        all.retain(|o| o.id != w.id);
+        all.push(w.clone());
+        Ok(())
+    }
+
+    async fn get_workflow(
+        &self,
+        id: vett_core::ids::WorkflowId,
+    ) -> Result<Option<vett_core::workflow::Workflow>, PortError> {
+        let all = self.workflows.lock().unwrap();
+        Ok(all.iter().find(|w| w.id == id).cloned())
+    }
+
+    async fn list_workflows(&self) -> Result<Vec<vett_core::workflow::Workflow>, PortError> {
+        let mut all = self.workflows.lock().unwrap().clone();
+        all.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(all)
+    }
+
+    async fn delete_workflow(&self, id: vett_core::ids::WorkflowId) -> Result<bool, PortError> {
+        let mut all = self.workflows.lock().unwrap();
+        let before = all.len();
+        all.retain(|w| w.id != id);
+        Ok(all.len() < before)
+    }
+
+    async fn save_run(&self, run: &vett_core::workflow::WorkflowRun) -> Result<(), PortError> {
+        let mut all = self.workflow_runs.lock().unwrap();
+        all.retain(|o| o.id != run.id);
+        all.push(run.clone());
+        Ok(())
+    }
+
+    async fn get_run(
+        &self,
+        id: vett_core::ids::WorkflowRunId,
+    ) -> Result<Option<vett_core::workflow::WorkflowRun>, PortError> {
+        let all = self.workflow_runs.lock().unwrap();
+        Ok(all.iter().find(|r| r.id == id).cloned())
+    }
+
+    async fn list_runs(
+        &self,
+        project: Option<ProjectId>,
+        task: Option<TaskId>,
+    ) -> Result<Vec<vett_core::workflow::WorkflowRun>, PortError> {
+        let mut all = self.workflow_runs.lock().unwrap().clone();
+        all.retain(|r| project.is_none_or(|p| p == r.project) && task.is_none_or(|t| t == r.task));
+        all.sort_by_key(|r| std::cmp::Reverse((r.created_at, r.id)));
+        Ok(all)
+    }
 }
 
 #[async_trait]
@@ -415,6 +480,7 @@ struct ForgeData {
     /// The `numbers` of each `project_items` call, in order.
     project_item_calls: Vec<(RepoSlug, Vec<u64>)>,
     unresolved_threads: HashMap<(RepoSlug, u64), u32>,
+    feedback: HashMap<(RepoSlug, u64), vett_core::forge::PrFeedback>,
     fail_unresolved_threads: Option<PortError>,
     /// The `numbers` of each `unresolved_threads` call, in order.
     thread_calls: Vec<(RepoSlug, Vec<u64>)>,
@@ -469,6 +535,12 @@ pub enum ForgeEdit {
 pub struct FakeForge(Mutex<ForgeData>);
 
 impl FakeForge {
+    /// What `pr_feedback` answers.
+    pub fn set_feedback(&self, repo: &str, number: u64, all: vett_core::forge::PrFeedback) {
+        let mut data = self.0.lock().unwrap();
+        data.feedback.insert((slug(repo), number), all);
+    }
+
     pub fn with_user(login: &str) -> Self {
         let forge = Self::default();
         forge.0.lock().unwrap().user = Some(login.to_string());
@@ -1240,6 +1312,16 @@ impl Forge for FakeForge {
             .collect())
     }
 
+    async fn pr_feedback(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<vett_core::forge::PrFeedback, PortError> {
+        let data = self.0.lock().unwrap();
+        let found = data.feedback.get(&(repo.clone(), number));
+        Ok(found.cloned().unwrap_or_default())
+    }
+
     async fn unresolved_threads(
         &self,
         repo: &RepoSlug,
@@ -1811,6 +1893,7 @@ impl Forge for FakeForge {
 
 #[derive(Default)]
 pub struct FakeVcs {
+    pub snapshot: Mutex<Option<String>>,
     repos: Mutex<Vec<(PathBuf, RepoInfo)>>,
     worktrees: Mutex<HashMap<PathBuf, Result<Vec<WorktreeEntry>, PortError>>>,
     branches: Mutex<HashMap<PathBuf, Vec<String>>>,
@@ -2120,6 +2203,27 @@ impl Vcs for FakeVcs {
             .ok_or_else(|| PortError::new(PortErrorKind::NotFound, format!("{rev} does not exist")))
     }
 
+    /// `"a1"`, or what the test set last.
+    async fn snapshot(&self, _: &Path) -> Result<String, PortError> {
+        let set = self.snapshot.lock().unwrap().clone();
+        Ok(set.unwrap_or_else(|| "a1".into()))
+    }
+
+    /// A diff that names both snapshots.
+    async fn changes(
+        &self,
+        _: &Path,
+        from: &str,
+        to: &str,
+        _: usize,
+    ) -> Result<vett_core::workflow::prompt::Changes, PortError> {
+        Ok(vett_core::workflow::prompt::Changes {
+            stat: "1 file changed".into(),
+            diff: format!("diff {from}..{to}"),
+            truncated: false,
+        })
+    }
+
     async fn unpushed_commits(&self, path: &Path) -> Result<u64, PortError> {
         Ok(self
             .unpushed
@@ -2285,6 +2389,10 @@ impl Vcs for FakeVcs {
             .lock()
             .unwrap()
             .contains(&(root.to_path_buf(), branch.to_string())))
+    }
+
+    async fn has_own_commits(&self, root: &Path, branch: &str) -> Result<bool, PortError> {
+        Ok(!self.is_branch_merged(root, branch).await?)
     }
 
     async fn delete_branch_checked(
@@ -3533,5 +3641,142 @@ mod project_view_tests {
         );
         f.fail_views("o/a", PortError::internal("boom"));
         assert!(f.project_views(&r, &BoardRef::Number(7)).await.is_err());
+    }
+}
+
+type Done<T> = futures::channel::oneshot::Sender<T>;
+
+/// A `StepRunner` the test drives: a step runs until `end` or `stop`.
+#[derive(Default)]
+pub struct FakeSteps {
+    /// Every step started, with its session.
+    started: Mutex<Vec<(String, vett_core::workflow::step::Step)>>,
+    running: Mutex<HashMap<String, Done<vett_core::workflow::step::StepEnd>>>,
+}
+
+impl FakeSteps {
+    pub fn started(&self) -> Vec<(String, vett_core::workflow::step::Step)> {
+        self.started.lock().unwrap().clone()
+    }
+
+    /// The sessions of the steps that run, with the steps' titles.
+    pub fn running(&self) -> Vec<(String, String)> {
+        // In the order `start` takes them.
+        let started = self.started.lock().unwrap();
+        let running = self.running.lock().unwrap();
+        let ours = started.iter().filter(|(id, _)| running.contains_key(id));
+        ours.map(|(id, s)| (id.clone(), s.title.clone())).collect()
+    }
+
+    /// Ends the step whose title contains `title` with `answer`, at a cost.
+    pub fn end(&self, title: &str, answer: Result<Value, String>, usd: Option<f64>) {
+        let running = self.running();
+        let found = running.iter().find(|(_, t)| t.contains(title));
+        let (id, _) = found.unwrap_or_else(|| panic!("no step `{title}` runs: {running:?}"));
+        let usage = usd.map(|usd| vett_core::cost::AgentUsage {
+            cost_micros: vett_core::cost::micros(usd),
+            ..Default::default()
+        });
+        self.finish(id, answer, usage);
+    }
+
+    fn finish(
+        &self,
+        id: &str,
+        answer: Result<Value, String>,
+        usage: Option<vett_core::cost::AgentUsage>,
+    ) {
+        if let Some(done) = self.running.lock().unwrap().remove(id) {
+            let _ = done.send(vett_core::workflow::step::StepEnd {
+                answer,
+                usage,
+                notes: Vec::new(),
+            });
+        }
+    }
+}
+
+#[async_trait]
+impl vett_core::ports::StepRunner for FakeSteps {
+    async fn start(
+        &self,
+        step: vett_core::workflow::step::Step,
+    ) -> Result<vett_core::workflow::step::StartedStep, PortError> {
+        let (done, end) = futures::channel::oneshot::channel();
+        let mut started = self.started.lock().unwrap();
+        let session = format!("s{}", started.len() + 1);
+        started.push((session.clone(), step));
+        self.running.lock().unwrap().insert(session.clone(), done);
+        Ok(vett_core::workflow::step::StartedStep {
+            session,
+            done: Box::pin(async move { end.await.expect("the test ends every step") }),
+        })
+    }
+
+    fn stop(&self, session: &str) {
+        self.finish(session, Err("it was stopped".into()), None);
+    }
+
+    fn latest(&self, session: &str) -> Option<String> {
+        Some(format!("> Bash make in {session}"))
+    }
+
+    /// claude, which can verify, and codex.
+    fn options(&self) -> Vec<vett_core::workflow::AgentOption> {
+        let agent = |name: &str, models: &[&str], can_verify| vett_core::workflow::AgentOption {
+            name: name.into(),
+            title: name.into(),
+            installed: true,
+            models: models.iter().map(|m| (*m).to_owned()).collect(),
+            efforts: vec!["low".into(), "high".into()],
+            can_verify,
+        };
+        vec![
+            agent("claude", &["opus", "sonnet"], true),
+            agent("codex", &[], false),
+        ]
+    }
+}
+
+/// A `CheckRunner` the test drives: a command runs until `end` or `stop`.
+#[derive(Default)]
+pub struct FakeChecks {
+    #[allow(clippy::type_complexity)]
+    running: Mutex<HashMap<String, Done<Result<String, (String, String)>>>>,
+}
+
+impl FakeChecks {
+    pub fn end(&self, command: &str, end: Result<&str, (&str, &str)>) {
+        let done = self.running.lock().unwrap().remove(command);
+        let end = end.map(str::to_owned);
+        let end = end.map_err(|(out, why)| (out.to_owned(), why.to_owned()));
+        let _ = done.expect("it runs").send(end);
+    }
+}
+
+#[async_trait]
+impl vett_core::ports::CheckRunner for FakeChecks {
+    async fn start(
+        &self,
+        check: vett_core::workflow::step::Check,
+    ) -> Result<vett_core::workflow::step::StartedCheck, PortError> {
+        let (done, end) = futures::channel::oneshot::channel();
+        let id = check.command;
+        self.running.lock().unwrap().insert(id.clone(), done);
+        Ok(vett_core::workflow::step::StartedCheck {
+            session: Some(format!("shows {id}")),
+            id,
+            done: Box::pin(async move { end.await.expect("the test ends every check") }),
+        })
+    }
+
+    async fn stop(&self, id: &str) {
+        if self.running.lock().unwrap().contains_key(id) {
+            self.end(id, Err(("", "it was cancelled")));
+        }
+    }
+
+    async fn latest(&self, id: &str) -> Option<String> {
+        Some(format!("test 3 of 7 of {id}"))
     }
 }

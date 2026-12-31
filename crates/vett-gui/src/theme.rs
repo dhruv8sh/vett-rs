@@ -6,7 +6,7 @@ use std::sync::{PoisonError, RwLock};
 
 use eframe::egui::{self, Color32};
 use vett_sdk::gui::style::{self, DARK, LIGHT, Palette};
-pub use vett_sdk::gui::style::{R_CARD, R_WIDGET, bold, ui_font};
+pub use vett_sdk::gui::style::{R_CARD, R_WIDGET, bold, mono_bold, ui_font};
 use vett_view::{Appearance, Theme};
 
 static CURRENT: RwLock<Palette> = RwLock::new(DARK);

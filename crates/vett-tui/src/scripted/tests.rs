@@ -76,6 +76,7 @@ fn col(k: &str, title: &str, kind: ValueKind) -> Column {
         kind,
         sortable: true,
         width: None,
+        cut_middle: false,
     }
 }
 
@@ -1128,7 +1129,7 @@ async fn switching_tabs_moves_the_subscription() {
         ]
     );
     assert_eq!(h.app.active(), Some(&TabId::from("other")));
-    let out = h.app.key(code(KeyCode::BackTab)).await;
+    let out = h.app.key(key('[')).await;
     assert_eq!(
         sent(&out),
         [
@@ -1850,7 +1851,23 @@ async fn launches_reach_the_runtime_and_report_back() {
     );
     assert!(matches!(
         h.app.key(key('a')).await.as_slice(),
-        [Out::Launch(vett_view::Launch::Agent { mode: Some(m), .. })] if m == "plan"
+        [Out::Launch(vett_view::Launch::Agent(l))] if l.mode.as_deref() == Some("plan")
+    ));
+    // One that skips every permission check asks, and only `y` launches it.
+    let bypass = vett_view::AgentLaunch {
+        path: "/w".into(),
+        mode: Some("bypassPermissions".into()),
+        ..vett_view::AgentLaunch::default()
+    };
+    let ask = || Err(vett_view::NotLaunched::AskBypass(Box::new(bypass.clone())));
+    h.app.agent_launched(ask());
+    let (buf, _) = app_screen(&h.app, 100, 30);
+    assert!(screen(&buf).contains("any command"), "{}", screen(&buf));
+    nothing(&h.app.key(key('n')).await);
+    h.app.agent_launched(ask());
+    assert!(matches!(
+        h.app.key(key('y')).await.as_slice(),
+        [Out::Launch(vett_view::Launch::Agent(l))] if l.understood
     ));
     h.app.launched(Ok("edited f.rs".into()));
     let n = h.app.notice().unwrap();
@@ -2343,6 +2360,65 @@ async fn a_narrow_table_keeps_short_cells_and_cuts_long_ones_at_the_end() {
 }
 
 #[tokio::test]
+async fn grouped_rows_are_under_the_heading_of_their_project() {
+    let rows = [
+        ("a", "vett"),
+        ("b", "edgezero"),
+        ("c", "vett"),
+        ("d", "vett"),
+    ];
+    let rows = rows.map(|(id, p)| row(id, p)).to_vec();
+    let mut snapshot = snap("t", 1, rows);
+    snapshot
+        .columns
+        .push(col("project", "project", ValueKind::String));
+    let table = ok(r#"{ "type": "table" }"#);
+    let mut v = instance(snapshot).await;
+    v.set_query("group:project");
+    v.set_window_height(Some(4));
+    let lines = |v: &TabView<TuiWidget>| -> Vec<String> {
+        let (buf, drawn) = draw_tree(&table, v, &FormUi::default(), 40, 5);
+        // A click on a heading is on no row.
+        for y in 1..5 {
+            let heading = line_text(&buf, y).contains('(');
+            let hit = matches!(mouse::at(&drawn.hits, 6, y), Some(Click::Row(_)));
+            assert!(!(heading && hit), "{}", screen(&buf));
+        }
+        (0..5)
+            .map(|y| line_text(&buf, y).trim().to_owned())
+            .collect()
+    };
+    let l = lines(&v);
+    assert!(!l[0].contains("project"), "the headings say it: {l:?}");
+    assert_eq!(l[1], "vett (3)");
+    assert!(l[2].ends_with('a') && l[4].ends_with('d'), "{l:?}");
+    v.move_cursor(vett_view::Move::Bottom);
+    let l = lines(&v);
+    assert_eq!((l[1].as_str(), l[3].as_str()), ("vett (3)", "edgezero (1)"));
+    assert!(l[2].ends_with('d') && l[4].ends_with('b'), "{l:?}");
+    // One project needs no heading, and has its column.
+    v.set_query("group:project project:vett");
+    assert!(lines(&v)[0].contains("project"));
+}
+
+#[tokio::test]
+async fn a_name_that_does_not_fit_loses_its_middle() {
+    let mut snapshot = snap("t", 1, vec![row("a", "trusted-server")]);
+    snapshot.columns = vec![
+        Column {
+            width: Some(9),
+            cut_middle: true,
+            ..col("project", "project", ValueKind::String)
+        },
+        col("name", "name", ValueKind::String),
+    ];
+    let v = instance(snapshot).await;
+    let table = ok(r#"{ "type": "table" }"#);
+    let text = screen(&draw_tree(&table, &v, &FormUi::default(), 40, 3).0);
+    assert!(text.contains("trus…rver"), "{text}");
+}
+
+#[tokio::test]
 async fn every_tab_stays_on_a_narrow_bar() {
     let mut h = harness().await;
     let names = [
@@ -2538,6 +2614,34 @@ async fn clicks_highlight_tick_and_extend_rows() {
 }
 
 #[tokio::test]
+async fn a_click_shows_a_rows_details_and_a_double_click_does_not_hide_them() {
+    let view = plain()
+        .keys(&[("enter", "inspect")], |_, i| {
+            let open = i.state["detail"] == json!(true);
+            Ok(json!({ "state": { "detail": !open } }))
+        })
+        .on_click("enter");
+    let mut h = app_over(tui(&[("items", view)])).await;
+    h.app
+        .connect(catalogue(1, vec![info("items", 0)]), Vec::new())
+        .await;
+    let rows = vec![row("aaa", "alpha"), row("bbb", "alpha")];
+    h.app
+        .server(ServerMsg::Snapshot(snap("items", 1, rows)))
+        .await;
+    let detail = |h: &Harness| h.app.active_tab().unwrap().view.state()["detail"].clone();
+    click(&mut h.app, "bbb").await;
+    assert_eq!((cursor(&h.app), detail(&h)), (Some(1), json!(true)));
+    click(&mut h.app, "bbb").await;
+    assert_eq!(detail(&h), true, "a double click opens it once");
+    click(&mut h.app, "aaa").await;
+    assert_eq!((cursor(&h.app), detail(&h)), (Some(0), json!(true)));
+    tokio::time::sleep(super::shell::DOUBLE_CLICK).await;
+    click(&mut h.app, "aaa").await;
+    assert_eq!(detail(&h), false, "again, later: hidden");
+}
+
+#[tokio::test]
 async fn a_scrolled_tables_rows_are_the_ones_on_screen() {
     let mut h = connected().await;
     let rows = (0..40).map(|i| row(&format!("r{i:02}"), "alpha")).collect();
@@ -2566,6 +2670,30 @@ async fn hints_tabs_and_the_status_line_are_clickable() {
     assert_eq!(h.app.mode(), &Mode::Normal);
     click(&mut h.app, "2 ").await;
     assert_ne!(h.app.active(), Some(&TabId::from("items")));
+}
+
+#[tokio::test]
+async fn the_status_line_ends_with_a_newer_vett_and_a_cup() {
+    let mut h = connected().await;
+    let mut line = async |standing: vett_view::Standing| {
+        h.app.view_event(ViewEvent::Standing(standing)).await;
+        let mut term = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        term.draw(|f| {
+            h.app.draw(f);
+        })
+        .unwrap();
+        line_text(term.backend().buffer(), 19)
+    };
+    let mut standing = vett_view::Standing::default();
+    let before = line(standing.clone()).await;
+    assert!(!before.contains("vett"), "{before}");
+    standing.update = Some("9.9.9".into());
+    standing.awake = Some("1 review running".into());
+    let new = line(standing.clone()).await;
+    assert!(new.contains("↑ vett 9.9.9 (`vett update`)  ☕"), "{new}");
+    standing.restarts = true;
+    let restart = line(standing).await;
+    assert!(restart.contains("⟳ restart pending"), "{restart}");
 }
 
 #[tokio::test]
@@ -2733,20 +2861,23 @@ async fn paged() -> Harness {
 }
 
 #[tokio::test]
-async fn brackets_turn_the_pages_of_a_tab_and_tab_moves_on() {
+async fn brackets_turn_the_pages_of_a_tab_and_then_the_tabs() {
     let mut h = paged().await;
     let mut press = async |k: KeyEvent| {
         h.app.key(k).await;
         h.app.active().unwrap().0.clone()
     };
     assert_eq!(press(key(']')).await, "other");
-    assert_eq!(press(key(']')).await, "items", "wraps around");
-    assert_eq!(press(key('[')).await, "other");
-    assert_eq!(press(key('}')).await, "items");
-    assert_eq!(press(key('{')).await, "other");
+    assert_eq!(press(key(']')).await, "new", "the next tab");
+    // Out of the form's field, which takes what is typed.
+    press(code(KeyCode::Esc)).await;
+    assert_eq!(press(key('[')).await, "other", "back on its last page");
+    assert_eq!(press(key('}')).await, "other", "for the page, not the tab");
     let tab = KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE);
-    assert_eq!(press(tab).await, "new");
-    assert_eq!(press(key(']')).await, "new", "a single page stays");
+    assert_eq!(press(tab).await, "other", "no key of the shell's");
+    press(key(']')).await;
+    press(code(KeyCode::Esc)).await;
+    assert_eq!(press(key(']')).await, "items", "the order goes round");
 }
 
 #[tokio::test]
@@ -2758,7 +2889,7 @@ async fn the_page_switcher_shows_only_for_several_pages() {
     assert!(bar.contains("1 Work ▾") && bar.contains("2 New"), "{bar}");
     assert_eq!(bar.matches('▾').count(), 1, "{bar}");
     let line = line_text(&buf, 1);
-    for wanted in ["   1 Items   ", "   2 Rest   ", "[ ] or 1-2  switch page"] {
+    for wanted in ["   Items   ", "   Rest   ", "[ ]  switch page"] {
         assert!(line.contains(wanted), "{wanted}: {line}");
     }
     // A band across the screen, with the page shown cut out of it.
@@ -2771,10 +2902,7 @@ async fn the_page_switcher_shows_only_for_several_pages() {
     let (buf, _) = app_screen(&h.app, 30, 12);
     assert_ne!(line_text(&buf, 2).trim(), "", "{}", screen(&buf));
     let line = line_text(&buf, 1);
-    assert!(
-        line.contains("1 Items") && line.contains("2 Rest"),
-        "{line}"
-    );
+    assert!(line.contains("Items") && line.contains("Rest"), "{line}");
     assert!(line.contains("[ ]") && !line.contains("switch"), "{line}");
     let click = MouseEventKind::Down(MouseButton::Left);
     mouse_at(&mut h.app, click, "Rest", 1, KeyModifiers::NONE).await;
@@ -2786,7 +2914,7 @@ async fn the_page_switcher_shows_only_for_several_pages() {
 }
 
 #[tokio::test]
-async fn the_switcher_names_the_other_keys_when_the_page_uses_brackets() {
+async fn a_page_never_gets_the_brackets() {
     let mut h = app_over(tui(&[(
         "items",
         Fake::new(|_| Ok(table_and_hints())).keys(&[("]", "next panel")], |_, _| {
@@ -2802,25 +2930,21 @@ async fn the_switcher_names_the_other_keys_when_the_page_uses_brackets() {
         .connect(catalogue(1, vec![info("items", 0), second]), Vec::new())
         .await;
     let (buf, _) = app_screen(&h.app, 100, 24);
-    assert!(line_text(&buf, 1).contains("{ }"), "{}", screen(&buf));
+    assert!(line_text(&buf, 1).contains("[ ]"), "{}", screen(&buf));
     h.app.key(key(']')).await;
-    assert_eq!(
-        h.app.active(),
-        Some(&TabId::from("items")),
-        "the page's key"
-    );
-    h.app.key(key('}')).await;
     assert_eq!(h.app.active(), Some(&TabId::from("other")));
+    // Where there is no other page, it goes nowhere.
+    h.app
+        .connect(catalogue(2, vec![info("items", 0)]), Vec::new())
+        .await;
+    h.app.key(key(']')).await;
+    assert!(!text_of(&h).contains("panel"), "{}", text_of(&h));
 }
 
 #[tokio::test]
-async fn digits_pick_a_page_of_the_tab() {
+async fn a_bare_digit_picks_no_page() {
     let mut h = paged().await;
     h.app.key(key('2')).await;
-    assert_eq!(h.app.active(), Some(&TabId::from("other")));
-    h.app.key(key('9')).await;
-    assert_eq!(h.app.active(), Some(&TabId::from("other")), "no such page");
-    h.app.key(key('1')).await;
     assert_eq!(h.app.active(), Some(&TabId::from("items")));
 }
 
@@ -2856,7 +2980,7 @@ async fn the_switcher_counts_the_rows_of_loaded_pages() {
         .await;
     let (buf, _) = app_screen(&h.app, 100, 24);
     let line = line_text(&buf, 1);
-    assert!(line.contains("2 Rest (2)"), "{line}");
+    assert!(line.contains("Rest (2)"), "{line}");
     assert!(!line.contains("Items ("), "still loading: {line}");
 }
 
@@ -2873,7 +2997,8 @@ fn popup_view() -> Fake {
             json!({ "type": "overlay", "title": "Start a review", "child": table, "top":
             { "type": "form", "id": "start",
               "fields": [{ "key": "note", "label": "Note", "kind": "text" }],
-              "submit": { "label": "Start", "action": "review.start" } } }),
+              "submit": { "label": "Start", "action": "review.start",
+                "progress": { "text": "asking the agent…", "when": { "note": "a" } } } } }),
         )
     })
     .keys(
@@ -2955,6 +3080,31 @@ async fn a_submitted_popup_stays_open_and_takes_nothing_until_it_is_answered() {
     let s = text_of(&h);
     assert!(
         !s.contains("Start a review") && !s.contains(STARTING),
+        "{s}"
+    );
+}
+
+#[tokio::test]
+async fn a_form_with_its_own_progress_text_says_it() {
+    let (mut h, id) = submitted().await;
+    let error = vett_engine::PrimError::new(vett_engine::ErrKind::InvalidArgs, "no");
+    h.app
+        .server(respond(id, ActionOutcome::Failed { error }))
+        .await;
+    // From the button back to the field.
+    h.app.key(code(KeyCode::BackTab)).await;
+    h.app.key(key('a')).await;
+    h.app.key(code(KeyCode::Enter)).await;
+    h.app.key(code(KeyCode::Enter)).await;
+    let s = text_of(&h);
+    assert!(
+        s.contains("asking the agent…") && !s.contains(STARTING),
+        "{s}"
+    );
+    h.app.key(code(KeyCode::Esc)).await;
+    let s = text_of(&h);
+    assert!(
+        !s.contains("Start a review") && s.contains("asking the agent…"),
         "{s}"
     );
 }
@@ -3181,21 +3331,11 @@ async fn a_click_on_the_switcher_goes_to_the_page_under_it() {
 }
 
 #[tokio::test]
-async fn pages_are_numbered_only_while_the_numbers_work() {
-    let brackets = || plain().keys(&[("]", "next panel")], |_, _| Ok(json!(null)));
-    let h = switcher(&["Work", "Rest"], 0, brackets).await;
+async fn pages_have_no_numbers() {
+    let h = switcher(&["Work", "Rest"], 0, plain).await;
     let line = line_text(&app_screen(&h.app, 100, 24).0, 1);
-    assert!(line.contains("Work") && line.contains("{ }"), "{line}");
+    assert!(line.contains("Work") && line.contains("[ ]"), "{line}");
     assert!(!line.contains('1') && !line.contains('2'), "{line}");
-
-    let names: Vec<String> = (0..11)
-        .map(|i| format!("n{}", char::from(b'a' + i)))
-        .collect();
-    let names: Vec<&str> = names.iter().map(String::as_str).collect();
-    let h = switcher(&names, 0, plain).await;
-    let line = line_text(&app_screen(&h.app, 200, 24).0, 1);
-    assert!(line.contains("9 ni") && line.contains(" nj"), "{line}");
-    assert!(!line.contains("10 nj"), "no key picks the tenth: {line}");
 }
 
 #[tokio::test]
@@ -3251,7 +3391,10 @@ fn named(name: &str) -> KeyEvent {
         "shift+tab" => KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT),
         _ => match name.strip_prefix("ctrl+") {
             Some(c) => ctrl(c.parse().unwrap()),
-            None => key(name.parse().unwrap()),
+            None => match name.strip_prefix("alt+") {
+                Some(c) => KeyEvent::new(KeyCode::Char(c.parse().unwrap()), KeyModifiers::ALT),
+                None => key(name.parse().unwrap()),
+            },
         },
     }
 }

@@ -4,24 +4,38 @@
 mod actions;
 mod commands;
 mod gui;
+mod mobile;
 mod tabs;
 mod tui;
 mod view;
 
 pub(crate) use actions::{draft_or_create, given, item_action};
-pub(crate) use tabs::project_names;
-pub(crate) use view::item_fields;
+pub(crate) use mobile::open_only;
+pub(crate) use tabs::{due_day, due_tone, project_names, styles};
+pub(crate) use view::{LABELS, item_fields, label_field};
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use vett_sdk::protocol::{Declaration, Error, ViewContext};
 use vett_sdk::tui::Cells;
 use vett_sdk::{Host, Package, egui};
 use vett_ui::Model;
 
+use crate::notes::Notes;
+
 const MILESTONES: &str = "milestones";
 const ITEMS: &str = "items";
 
-pub struct Milestones;
+#[derive(Default)]
+pub struct Milestones {
+    /// What the last load of each page could not get.
+    notes: [Notes; 2],
+}
+
+impl Milestones {
+    fn notes(&self, tab: &str) -> &Notes {
+        &self.notes[usize::from(tab == ITEMS)]
+    }
+}
 
 impl Package for Milestones {
     fn declare(&self, _config: Value) -> Result<Declaration, Error> {
@@ -34,17 +48,19 @@ impl Package for Milestones {
 
     fn source(&self, host: &Host, tab: &str) -> Result<Vec<Value>, Error> {
         match tab {
-            MILESTONES => tabs::milestones(host),
-            ITEMS => tabs::items(host),
+            MILESTONES => tabs::milestones(host, self.notes(tab)),
+            ITEMS => tabs::items(host, self.notes(tab)),
             _ => Err(unknown(format!("no tab `{tab}`"))),
         }
     }
 
     fn summary(&self, host: &Host, tab: &str, _rows: Vec<Value>) -> Result<Value, Error> {
-        Ok(match tab {
+        let mut out = match tab {
             MILESTONES => tabs::summary(host),
-            _ => Value::Null,
-        })
+            _ => json!({}),
+        };
+        out["notes"] = self.notes(tab).get();
+        Ok(out)
     }
 
     fn action(
@@ -89,7 +105,7 @@ impl Package for Milestones {
         ui: &mut egui::Ui,
     ) -> Result<Value, Error> {
         if let Some(p) = shown(id, view)? {
-            gui::draw(ui, &p);
+            gui::draw(ui, &p, vett_ui::on_phone(view));
         }
         Ok(Value::Null)
     }

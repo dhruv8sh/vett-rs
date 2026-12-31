@@ -9,12 +9,17 @@ use crate::cli::SetupArgs;
 use crate::ctx::Ctx;
 use crate::output;
 
-const TOOLS: [(&str, bool, &str); 4] = [
-    ("git", true, "https://git-scm.com/downloads"),
-    ("gh", true, "https://cli.github.com"),
-    ("claude", false, "https://claude.com/claude-code"),
-    ("mise", false, "https://mise.jdx.dev"),
-];
+/// Name, whether vett needs it, and where to get it.
+fn tools() -> impl Iterator<Item = (&'static str, bool, &'static str)> {
+    let agents = vett_core::agents::usable().map(|a| (a.name, false, a.install_url));
+    [
+        ("git", true, "https://git-scm.com/downloads"),
+        ("gh", true, "https://cli.github.com"),
+    ]
+    .into_iter()
+    .chain(agents)
+    .chain([("mise", false, "https://mise.jdx.dev")])
+}
 
 #[derive(Serialize)]
 struct Dependency {
@@ -33,9 +38,8 @@ struct SetupReport {
 }
 
 fn probe(lookup: impl Fn(&str) -> Option<String>) -> Vec<Dependency> {
-    TOOLS
-        .iter()
-        .map(|&(name, required, install)| Dependency {
+    tools()
+        .map(|(name, required, install)| Dependency {
             name,
             required,
             path: lookup(name),
@@ -206,6 +210,7 @@ mod tests {
                 ("git", true),
                 ("gh", true),
                 ("claude", false),
+                ("codex", false),
                 ("mise", false)
             ]
         );

@@ -1,10 +1,13 @@
 //! The `settings` package: every setting, globally and in each registered project, with its
 //! value and where the value comes from.
 
+mod mobile;
 mod model;
 mod view;
 
-use serde_json::Value;
+use std::sync::{Mutex, PoisonError};
+
+use serde_json::{Value, json};
 use vett_sdk::protocol::{Declaration, Error, ViewContext};
 use vett_sdk::{Host, Package};
 
@@ -13,7 +16,12 @@ const TAB: &str = "settings";
 /// The package's `package.ron`, as vett installs it.
 pub const MANIFEST: &str = include_str!("../package.ron");
 
-pub struct Settings;
+#[derive(Default)]
+pub struct Settings {
+    /// The projects whose settings the last `source` could not read, for the `summary` that
+    /// follows it.
+    notes: Mutex<Vec<String>>,
+}
 
 impl Package for Settings {
     fn declare(&self, _config: Value) -> Result<Declaration, Error> {
@@ -30,7 +38,15 @@ impl Package for Settings {
         if tab != TAB {
             return Err(Error::new("unknown_method", format!("no tab `{tab}`")));
         }
-        model::source(host)
+        let (rows, notes) = model::source(host)?;
+        *self.notes.lock().unwrap_or_else(PoisonError::into_inner) = notes;
+        Ok(rows)
+    }
+
+    fn summary(&self, _host: &Host, _tab: &str, rows: Vec<Value>) -> Result<Value, Error> {
+        let mut out = model::summary(&rows);
+        out["notes"] = json!(*self.notes.lock().unwrap_or_else(PoisonError::into_inner));
+        Ok(out)
     }
 
     fn action(

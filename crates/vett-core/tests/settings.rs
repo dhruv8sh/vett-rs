@@ -329,7 +329,7 @@ fn project_file_may_set_what_work_wants_not_permissions() {
 #[tokio::test]
 async fn environment_defaults_are_null_with_a_hint() {
     let h = harness(&[]).await;
-    for key in ["apps.editor", "apps.browser", "apps.terminal"] {
+    for key in ["apps.editor", "apps.browser", "apps.terminal", "apps.shell"] {
         let r = h.settings.get(Scope::Global, key).await.unwrap();
         assert_eq!((r.value, r.source), (Value::Null, Source::System));
         assert!(r.def.default.env_hint().is_some());

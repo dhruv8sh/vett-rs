@@ -7,19 +7,19 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::Duration;
 
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 use vett_api::{PackageDto, PackageNotice, PackageState, PackagesDto};
-use vett_engine::Caps;
+use vett_engine::{Caps, Reach};
 use vett_paths::Paths;
 use vett_sdk::protocol::{Call, Command, Declaration, Error, FrameRequest, ViewContext};
 
 use crate::bindings::{Catalog, KeyFile, Step};
 use crate::context::{Context, ProjectRef};
-use crate::files::{self, PackageEntry, RootConfig, TabEntry};
+use crate::files::{self, MobileConfig, PackageEntry, RootConfig, TabEntry};
 use crate::install::{self, Inspected};
-use crate::layout::{Offered, arrange};
+use crate::layout::{Offered, Placed, arrange, arrange_phone};
 use crate::process::{Conn, Inbound, lock};
 use crate::reference;
 use crate::supervisor::{Spec, Supervisor, Timings};
@@ -193,6 +193,8 @@ struct Inner {
     packages: RwLock<Vec<Arc<Loaded>>>,
     /// `tabs` of `vett.ron`.
     tabs: RwLock<Vec<TabEntry>>,
+    /// `tabs` of `mobile.ron`, as last read without a mistake.
+    mobile: RwLock<Option<Vec<TabEntry>>>,
     diagnostics: RwLock<Vec<String>>,
     reload_lock: tokio::sync::Mutex<()>,
     generation: AtomicU64,
@@ -223,6 +225,7 @@ impl Host {
             backend,
             packages: RwLock::new(Vec::new()),
             tabs: RwLock::new(Vec::new()),
+            mobile: RwLock::new(None),
             diagnostics: RwLock::new(Vec::new()),
             reload_lock: tokio::sync::Mutex::new(()),
             generation: AtomicU64::new(0),
@@ -242,8 +245,8 @@ impl Host {
         host
     }
 
-    /// Reads `vett.ron`, approvals and manifests again. Packages whose files are unchanged
-    /// keep running; the rest are restarted, stopped or started.
+    /// Reads `vett.ron`, `mobile.ron`, approvals and manifests again. Packages whose files are
+    /// unchanged keep running; the rest are restarted, stopped or started.
     pub async fn reload(&self) {
         let inner = &self.0;
         let _one = inner.reload_lock.lock().await;
@@ -264,9 +267,10 @@ impl Host {
                     (found, dto, config)
                 })
                 .collect();
-            Ok::<_, files::FileError>((found, root.tabs.unwrap_or_default()))
+            let mobile = MobileConfig::load(&root.mobile_path(&paths));
+            Ok::<_, files::FileError>((found, root.tabs.unwrap_or_default(), mobile))
         };
-        let (found, tabs) = match tokio::task::spawn_blocking(read_disk).await {
+        let (found, tabs, mobile) = match tokio::task::spawn_blocking(read_disk).await {
             Ok(Ok(found)) => found,
             Ok(Err(e)) => {
                 // Keep what runs: a typo must not stop every package.
@@ -287,6 +291,16 @@ impl Host {
         let mut next = Vec::new();
         let mut changed = *read(&inner.tabs) != tabs;
         *write(&inner.tabs) = tabs;
+        match mobile {
+            Ok(mobile) => {
+                changed |= *read(&inner.mobile) != mobile.tabs;
+                *write(&inner.mobile) = mobile.tabs;
+            }
+            Err(e) => {
+                tracing::warn!(%e, "the phone's tabs stay as they are");
+                write(&inner.diagnostics).push(e.to_string());
+            }
+        }
         for (found, mut dto, config) in found {
             let name = found.entry.name.clone();
             if let (PackageState::Ready, Err(e)) = (dto.state, &config) {
@@ -434,7 +448,8 @@ impl Host {
     }
 
     /// The pages in some tab, by `package:page`: their specifications, with their place in
-    /// the bar in place of what the package wished for.
+    /// the bar in place of what the package wished for, and as `mobile` their place on a
+    /// phone, for those that have one.
     fn pages(&self, problems: &mut Vec<String>) -> BTreeMap<String, Value> {
         let mut specs = BTreeMap::new();
         let mut offered = Vec::new();
@@ -446,6 +461,9 @@ impl Host {
                     position: spec["position"].as_i64().unwrap_or(0),
                     shortcut: spec["shortcut"].as_str().map(str::to_owned),
                     tab: entry.and_then(|e| e.tab.clone()),
+                    phone: spec["surfaces"]
+                        .as_array()
+                        .is_some_and(|s| s.iter().any(|s| s == "mobile")),
                 };
                 if let (Some(spec), Some(entry)) = (spec.as_object_mut(), entry) {
                     spec.insert("page_title".into(), entry.title.clone().into());
@@ -454,28 +472,40 @@ impl Host {
                 offered.push(o);
             }
         }
-        let (placed, wrong) = arrange(&read(&self.0.tabs), &offered);
+        let tabs = read(&self.0.tabs).clone();
+        let (placed, wrong) = arrange(&tabs, &offered);
         problems.extend(wrong.into_iter().map(|p| format!("vett.ron: {p}")));
-        let mut out = BTreeMap::new();
-        for (at, tab) in placed.into_iter().enumerate() {
-            for (i, page) in tab.pages.iter().enumerate() {
-                let Some(mut spec) = specs.remove(page) else {
-                    continue;
-                };
-                if let Some(spec) = spec.as_object_mut() {
-                    let first = i == 0;
-                    // Room for more pages than a tab can sensibly hold.
-                    spec.insert("position".into(), json!(at * 1000 + i));
-                    spec.insert("parent".into(), json!((!first).then(|| &tab.pages[0])));
-                    let shortcut = tab.shortcut.as_ref().filter(|_| first);
-                    spec.insert("shortcut".into(), json!(shortcut));
-                    let title = tab.title.as_ref().filter(|_| first);
-                    spec.insert("tab_title".into(), json!(title));
-                }
-                out.insert(page.clone(), spec);
+        let mobile = read(&self.0.mobile).clone();
+        let (phone, wrong) = arrange_phone(mobile.as_deref(), &tabs, &offered);
+        problems.extend(wrong.into_iter().map(|p| format!("mobile.ron: {p}")));
+        let (mut placed, mut phone) = (places(&placed), places(&phone));
+        specs.retain(|page, spec| {
+            let (here, on_phone) = (placed.remove(page), phone.remove(page));
+            if here.is_none() && on_phone.is_none() {
+                return false;
             }
-        }
-        out
+            let Some(spec) = spec.as_object_mut() else {
+                return true;
+            };
+            spec.remove("mobile");
+            if let Some(mut place) = on_phone {
+                place.remove("shortcut");
+                if here.is_none() {
+                    place.insert("only".into(), true.into());
+                    spec.insert("surfaces".into(), json!(["mobile"]));
+                    for wish in ["shortcut", "parent", "tab_title"] {
+                        spec.remove(wish);
+                    }
+                }
+                spec.insert("mobile".into(), place.into());
+            }
+            if let Some(mut place) = here {
+                place.remove("icon");
+                spec.extend(place);
+            }
+            true
+        });
+        specs
     }
 
     /// Every package with its state, tabs and commands (keys from `keymaps.ron`).
@@ -741,6 +771,27 @@ impl Host {
     }
 }
 
+/// What the specification of each page says of its place in `tabs`, by `package:page`.
+fn places(tabs: &[Placed]) -> BTreeMap<String, Map<String, Value>> {
+    let mut out = BTreeMap::new();
+    for (at, tab) in tabs.iter().enumerate() {
+        for (i, page) in tab.pages.iter().enumerate() {
+            let first = i == 0;
+            let place = [
+                // Room for more pages than a tab can sensibly hold.
+                ("position", json!(at * 1000 + i)),
+                ("parent", json!((!first).then(|| &tab.pages[0]))),
+                ("shortcut", json!(tab.shortcut.as_ref().filter(|_| first))),
+                ("tab_title", json!(tab.title.as_ref().filter(|_| first))),
+                ("icon", json!(tab.icon.as_ref().filter(|_| first))),
+            ];
+            let place = place.map(|(name, value)| (name.to_owned(), value));
+            out.insert(page.clone(), Map::from_iter(place));
+        }
+    }
+    out
+}
+
 fn subscribed(pattern: &str, kind: &str) -> bool {
     match pattern.strip_suffix('*') {
         Some(prefix) => kind.starts_with(prefix),
@@ -977,6 +1028,14 @@ impl Inner {
             }
             Call::Open { tab, command, args } => {
                 needs(Caps::UI)?;
+                // Every window of the computer would go there and run the command as the
+                // person at it.
+                if context.reach() != Reach::Everything {
+                    return Err(Error::new(
+                        "denied",
+                        "a paired device cannot open pages on the computer",
+                    ));
+                }
                 let tab = Self::page_of(caller, &tab);
                 let (owner, page) = self.page(&tab)?;
                 let tab = format!("{}:{page}", owner.name);
@@ -1039,7 +1098,9 @@ impl Inner {
             self.paths.package_trust_file(),
         ];
         // An invalid vett.ron still changes its own stamp when fixed.
-        for entry in RootConfig::load(&self.paths).unwrap_or_default().packages {
+        let root = RootConfig::load(&self.paths).unwrap_or_default();
+        files.push(root.mobile_path(&self.paths));
+        for entry in root.packages {
             let dir = self.paths.packages_dir().join(&entry.name);
             files.push(dir.join(files::MANIFEST_FILE));
             files.push(dir.join(files::PACKAGE_CONFIG_FILE));

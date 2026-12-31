@@ -3,6 +3,7 @@
 
 mod costs;
 mod gui;
+mod mobile;
 mod model;
 mod tui;
 mod view;
@@ -12,7 +13,7 @@ use serde_json::{Map, Value};
 use vett_sdk::protocol::{Declaration, Error, ViewContext};
 use vett_sdk::tui::Cells;
 use vett_sdk::{Host, Package, Parts, egui};
-use vett_ui::Model;
+use vett_ui::{Model, on_phone};
 
 const TAB: &str = "projects";
 
@@ -75,6 +76,9 @@ impl Package for Dashboard {
 
     fn render(&self, _host: &Host, view: ViewContext) -> Result<Value, Error> {
         known(&view.tab)?;
+        if on_phone(&view) {
+            return Ok(mobile::render(&view));
+        }
         Ok(view::render(&view))
     }
 
@@ -88,8 +92,9 @@ impl Package for Dashboard {
         known(&view.tab)?;
         let model = Model::of(view);
         match id {
+            view::CARDS if on_phone(view) => gui::phone_cards(ui, &view::cards(model)),
             view::CARDS => gui::cards(ui, &view::cards(model)),
-            view::COST => gui::cost(ui, &view::days(model)),
+            view::COST => gui::cost(ui, &view::days(model), on_phone(view)),
             _ => return Err(unknown_component(id)),
         }
         Ok(Value::Null)

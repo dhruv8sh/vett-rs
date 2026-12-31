@@ -19,31 +19,41 @@
     reason = "widget builders take owned trees so call sites nest without borrows"
 )]
 
+mod action;
+mod base;
 mod cell;
 mod command;
 mod draft;
+mod group;
+mod menu;
+mod phone;
 mod spec;
 mod state;
 mod theme;
 mod view;
 mod widget;
 
-pub use cell::{empty, num, s, tone_of, truthy, uri, v};
+pub use action::{each, typed_number};
+pub use base::{create_task, picks_base, task_created};
+pub use cell::{empty, num, s, tilde, tone_of, truthy, uri, v};
 pub use command::{
     command, copy, highlight, label_edit, notify, open_tab, open_tab_at, open_url, page_commands,
     pass, run_page_command, words,
 };
 pub use draft::{draft_result, draft_wizard, drafted};
-pub use spec::{column, declared_action, field, rule};
+pub use group::{BY_PROJECT, by_project_command, by_project_filter, toggle_by_project};
+pub use menu::{choice, filter_menu, group_menu, menu, menu_item, sort_menu};
+pub use phone::{EVERYWHERE, Phone, cards, on_phone, phone, selected_instead};
+pub use spec::{column, declared_action, field, number_columns, rule};
 pub use state::{ViewState, close, detail_open, dismiss, open};
 pub use theme::Role;
 pub use vett_sdk::protocol::{ActionContext, Command, Param, ParamType};
-pub use view::{Model, beside_detail, empty_text, on_row};
+pub use view::{Model, beside_detail, empty_text, on_one, on_row, on_rows, the_one};
 pub use widget::{
-    Page, TabPage, TableOpts, badge, block, button, col, component, counts, field_spec, fill, form,
-    hints, kv, len, link, list, markdown, master_detail, nothing, overlay, page, paged, pair, pct,
-    row, scroll, spacer, span, spans, split, table, tabs, text, title, toolbar, with_actions,
-    with_toolbar,
+    NOTHING_NEEDED, Page, TabPage, TableOpts, badge, block, button, col, component, counts,
+    counts_noted, field_spec, fill, filter, form, hints, kv, len, link, list, markdown,
+    master_detail, nothing, overlay, page, paged, pair, pct, row, scroll, spacer, span, spans,
+    split, table, tabs, text, title, toolbar, with_actions, with_toolbar,
 };
 
 use serde_json::Value;

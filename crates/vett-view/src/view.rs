@@ -16,6 +16,7 @@ use vett_query::Problem;
 use crate::effect::{self, Effect};
 use crate::error::ViewError;
 use crate::form::{FormError, FormField, Forms};
+use crate::groups::Groups;
 use crate::host::{View, ViewInput};
 use crate::keymap::{Builtin, KeyMap};
 use crate::model::{ViewModel, Window};
@@ -55,6 +56,8 @@ pub struct KeyText {
     pub scope: Scope,
     /// The package whose action it is, when not the tab's own.
     pub from: Option<String>,
+    /// A click on a row runs it, to show or hide the row's details.
+    pub on_click: bool,
 }
 
 /// A key a view or the built-ins bind, for help screens.
@@ -119,6 +122,8 @@ pub struct TabView<W> {
     snapshot: ModelSnapshot,
     /// Indices into `snapshot.rows` passing query and focus, in display order.
     order: Vec<usize>,
+    /// The groups of the rows in `order`.
+    groups: Option<Groups>,
     /// Rows per rule: the model's counts, or with a focus those of the rows passing it.
     rule_counts: BTreeMap<String, u64>,
     cursor: Option<usize>,
@@ -132,6 +137,8 @@ pub struct TabView<W> {
     state: Json,
     forms: Forms,
     init_error: Option<ViewError>,
+    /// The key pressed last was a click on another row: it may show details, not hide them.
+    only_shows: bool,
     resync: bool,
     _widget: PhantomData<fn() -> W>,
 }
@@ -149,6 +156,7 @@ where
             keymap: KeyMap::default(),
             snapshot,
             order: Vec::new(),
+            groups: None,
             rule_counts: BTreeMap::new(),
             cursor: None,
             cursor_id: None,
@@ -161,6 +169,7 @@ where
             state: Json::Object(serde_json::Map::new()),
             forms: Forms::default(),
             init_error: None,
+            only_shows: false,
             resync: false,
             _widget: PhantomData,
         };
@@ -239,11 +248,24 @@ where
         &self.focus
     }
 
+    /// The headings over [`TabView::rows`], when they are grouped.
+    pub fn groups(&self) -> Option<&Groups> {
+        self.groups.as_ref()
+    }
+
+    /// The groups, unless one line is all there is: it is a row's.
+    fn headings(&self) -> Option<&Groups> {
+        self.groups.as_ref().filter(|_| self.height != Some(1))
+    }
+
     /// The window, when a height is set.
     pub fn window(&self) -> Option<Window> {
-        self.height.map(|count| Window {
+        self.height.map(|height| Window {
             first: self.first,
-            count,
+            count: match self.headings() {
+                Some(g) => g.fitting(self.first, self.order.len(), height),
+                None => height,
+            },
         })
     }
 
@@ -333,6 +355,7 @@ where
             self.rule_counts.clone_from(&self.snapshot.rule_counts);
         }
         self.order = order;
+        self.groups = Groups::of(&plan, &self.rows());
         let ids: BTreeSet<&RowId> = self.snapshot.rows.iter().map(|r| &r.id).collect();
         self.selected.retain(|id| ids.contains(id));
         // Keep the cursor on the same row; if it went, stay at the same index.
@@ -358,14 +381,15 @@ where
             self.first = 0;
             return;
         };
+        let first_before = |last: usize| match self.headings() {
+            Some(g) => g.first_before(last, h),
+            None => (last + 1).saturating_sub(h),
+        };
+        let mut first = self.first;
         if let Some(c) = self.cursor {
-            if c < self.first {
-                self.first = c;
-            } else if c >= self.first + h {
-                self.first = c + 1 - h;
-            }
+            first = first.min(c).max(first_before(c));
         }
-        self.first = self.first.min(self.order.len().saturating_sub(h));
+        self.first = first.min(self.order.len().checked_sub(1).map_or(0, first_before));
     }
 
     // ---- list behaviour ----
@@ -461,6 +485,10 @@ where
             tab: &self.snapshot.tab,
             title: &self.info.title,
             columns: &self.snapshot.columns,
+            groups: self.headings().map(|g| match window {
+                Some(w) => g.window(w.first, rows.len()),
+                None => g.clone(),
+            }),
             rows,
             window,
             total: self.snapshot.total,
@@ -552,6 +580,29 @@ where
     /// applied here; the returned effects are for the frontend (including `Query`, so it
     /// can update its input).
     pub async fn key(&mut self, key: &str) -> Result<Option<Vec<Effect>>, ViewError> {
+        self.only_shows = false;
+        self.press(key).await
+    }
+
+    /// The key whose command a click on a row runs.
+    pub fn click_key(&self) -> Option<&str> {
+        let mut keys = self.view.as_ref()?.keys().iter();
+        keys.find(|(_, t)| t.on_click).map(|(k, _)| k.as_str())
+    }
+
+    /// A plain click on row `row`: highlights it and shows its details, or hides them when
+    /// it was the highlighted one and they show.
+    pub async fn click(&mut self, row: usize) -> Result<Vec<Effect>, ViewError> {
+        let other = self.cursor != Some(row);
+        self.move_cursor(Move::To(row));
+        let Some(key) = self.click_key().map(str::to_owned) else {
+            return Ok(Vec::new());
+        };
+        self.only_shows = other;
+        Ok(self.press(&key).await?.unwrap_or_default())
+    }
+
+    async fn press(&mut self, key: &str) -> Result<Option<Vec<Effect>>, ViewError> {
         if let Some(view) = self.view.clone()
             && view.keys().contains_key(key)
         {
@@ -582,6 +633,9 @@ where
         key: &str,
         out: &serde_json::Value,
     ) -> Result<Option<Vec<Effect>>, ViewError> {
+        if self.only_shows && out["state"]["detail"] == serde_json::Value::Bool(false) {
+            return Ok(Some(Vec::new()));
+        }
         let name = self.view_name().unwrap_or("default").to_owned();
         let (mut effects, pass) = self.apply_effects(&name, key, out)?;
         if pass {

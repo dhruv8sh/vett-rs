@@ -1,20 +1,21 @@
 //! Open issues of the registered projects, in a milestone or not, and what can start now.
 
+pub(crate) mod mobile;
 mod model;
 mod view;
-
-use std::sync::{Mutex, PoisonError};
 
 use serde_json::{Map, Value, json};
 use vett_sdk::protocol::{Declaration, Error, ViewContext};
 use vett_sdk::{Host, Package};
 
+use crate::notes::Notes;
+use crate::{filters, issue_text};
+
 const TAB: &str = "issues";
 
 #[derive(Default)]
 pub struct Issues {
-    /// What the last load could not get; `summary`, which follows it, gives it to the views.
-    notes: Mutex<Vec<String>>,
+    notes: Notes,
 }
 
 impl Package for Issues {
@@ -28,18 +29,19 @@ impl Package for Issues {
 
     fn source(&self, host: &Host, _tab: &str) -> Result<Vec<Value>, Error> {
         let (rows, notes) = model::source(host)?;
-        *self.notes.lock().unwrap_or_else(PoisonError::into_inner) = notes;
+        self.notes.set(notes);
         Ok(rows)
     }
 
-    fn summary(&self, host: &Host, _tab: &str, _rows: Vec<Value>) -> Result<Value, Error> {
+    fn summary(&self, host: &Host, _tab: &str, rows: Vec<Value>) -> Result<Value, Error> {
         let mut projects: Vec<String> = crate::milestones::project_names(host)?
             .into_values()
             .collect();
         projects.sort();
         projects.dedup();
-        let notes = self.notes.lock().unwrap_or_else(PoisonError::into_inner);
-        Ok(json!({ "projects": projects, "notes": *notes }))
+        Ok(
+            json!({ "projects": projects, "notes": self.notes.get(), "filters": filters::values(&view::MENUS, &rows) }),
+        )
     }
 
     fn action(
@@ -60,6 +62,9 @@ impl Package for Issues {
         view: ViewContext,
         result: Value,
     ) -> Result<Value, Error> {
+        if let Some(shown) = issue_text::action_result(&view, &result) {
+            return Ok(shown);
+        }
         Ok(vett_ui::draft_result(&view, &result, "new", view::CONFIRM))
     }
 
@@ -69,11 +74,11 @@ impl Package for Issues {
 
     fn command(
         &self,
-        _host: &Host,
+        host: &Host,
         command: &str,
         _args: Value,
         view: ViewContext,
     ) -> Result<Value, Error> {
-        view::command(command, &view)
+        view::command(host, command, &view)
     }
 }

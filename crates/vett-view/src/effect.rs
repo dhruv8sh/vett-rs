@@ -5,6 +5,8 @@ use serde_json::{Map, Value as Json};
 use vett_engine::suggest::{hint, suggest};
 use vett_protocol::{ActionRequest, RequestId, RowId, TabId};
 
+use crate::launch::AgentLaunch;
+
 /// The effect keys a handler may return.
 pub const EFFECT_KEYS: &[&str] = &[
     "state",
@@ -68,21 +70,7 @@ pub enum Launch {
     /// The editor (`apps.editor`) on `path` (a file or directory).
     Editor { path: String },
     /// An interactive agent session in the worktree `path`.
-    Agent {
-        path: String,
-        /// The task's slug (window title).
-        #[serde(default)]
-        task: Option<String>,
-        #[serde(default)]
-        prompt: Option<String>,
-        /// `plan`, `edit` or `auto` (the launcher's modes).
-        #[serde(default)]
-        mode: Option<String>,
-        #[serde(default)]
-        effort: Option<String>,
-        #[serde(default)]
-        model: Option<String>,
-    },
+    Agent(AgentLaunch),
 }
 
 impl Effect {
@@ -222,7 +210,9 @@ fn parse_launch(v: Option<&Json>) -> Result<Option<Launch>, String> {
             "`launch` must be {{ kind: \"terminal\" | \"editor\" | \"agent\", path, ... }}: {e}"
         )
     })?;
-    let (Launch::Terminal { path } | Launch::Editor { path } | Launch::Agent { path, .. }) = &l;
+    let (Launch::Terminal { path }
+    | Launch::Editor { path }
+    | Launch::Agent(AgentLaunch { path, .. })) = &l;
     if path.is_empty() {
         return Err("`launch.path` is empty".into());
     }
@@ -375,14 +365,12 @@ mod tests {
                 .unwrap();
         assert_eq!(
             out.effects,
-            vec![Effect::Launch(Launch::Agent {
+            vec![Effect::Launch(Launch::Agent(AgentLaunch {
                 path: "/w".into(),
                 task: Some("t".into()),
-                prompt: None,
                 mode: Some("plan".into()),
-                effort: None,
-                model: None
-            })]
+                ..AgentLaunch::default()
+            }))]
         );
         assert_eq!(
             p(json!({"launch": {"kind": "editor", "path": "/f"}}))
@@ -401,6 +389,7 @@ mod tests {
                 .contains("empty")
         );
         assert!(p(json!({"launch": {"kind": "terminal", "path": "/", "cmd": "rm"}})).is_err());
+        assert!(p(json!({"launch": {"kind": "agent", "path": "/", "cmd": "rm"}})).is_err());
         assert!(
             p(json!({"lanch": {}}))
                 .unwrap_err()

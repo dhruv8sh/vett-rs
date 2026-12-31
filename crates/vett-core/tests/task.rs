@@ -61,7 +61,7 @@ fn slugify_rejects_names_without_letters_or_digits() {
 
 #[test]
 fn branch_names_are_namespaced() {
-    assert_eq!(branch_for("fix-login"), "vett/fix-login");
+    assert_eq!(branch_for("fix-login", &[]).unwrap(), "fix/login");
 }
 
 #[test]
@@ -277,4 +277,52 @@ fn the_issue_prompt_lists_the_issue_then_its_comments() {
          https://github.com/acme/widget/issues/7\n\
          \n(no description)\n"
     );
+}
+
+#[test]
+fn a_session_is_told_its_task_and_how_its_pull_request_opens() {
+    let mut t = task();
+    let note = vett_core::task::task_note(&t);
+    for part in [
+        "the vett task `fix-login`",
+        "`vett/fix-login` (from `main`)",
+        "/data/worktrees/widget/fix-login",
+        "`vett pr create fix-login`",
+    ] {
+        assert!(note.contains(part), "{part} missing from {note}");
+    }
+    assert!(!note.contains(&t.name), "names come from issues: {note}");
+    t.pr_number = Some(7);
+    let note = vett_core::task::task_note(&t);
+    assert!(note.ends_with("Its pull request is #7."), "{note}");
+}
+
+#[test]
+fn branches_are_named_as_conventional_commits_are() {
+    let labels = |l: &[&str]| l.iter().map(|l| (*l).to_owned()).collect::<Vec<_>>();
+    for (name, on, wanted) in [
+        ("Fix login", &[][..], "fix/login"),
+        ("fix(cli)!: The login page", &[], "fix/the-login-page"),
+        ("Add search", &[], "feat/add-search"),
+        ("Dark mode", &[], "feat/dark-mode"),
+        ("Fix", &[], "fix/fix"),
+        ("Document the API", &[], "docs/document-the-api"),
+        ("Review #7", &[], "chore/review-7"),
+        (
+            "Login fails on Safari",
+            &["bug"],
+            "fix/login-fails-on-safari",
+        ),
+        (
+            "Remove the cache",
+            &["P1", "kind/bug"],
+            "fix/remove-the-cache",
+        ),
+        ("docs: the cache", &["bug"], "docs/the-cache"),
+        ("vett: a new page", &[], "feat/vett-a-new-page"),
+        ("vett/login", &[], "feat/vett-login"),
+    ] {
+        assert_eq!(branch_for(name, &labels(on)).unwrap(), wanted, "{name}");
+    }
+    assert!(branch_for("!!!", &[]).is_err());
 }

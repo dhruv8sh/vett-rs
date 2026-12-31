@@ -1,18 +1,102 @@
-//! Both surfaces' views and keys. They differ in the hint lines (terminal) and in the
-//! toolbar and buttons (desktop).
+//! The terminal's and the desktop's views and keys. They differ in the hint lines (terminal)
+//! and in the toolbar and buttons (desktop). What a phone shows is in `mobile`.
 
 use serde_json::{Value, json};
 use vett_sdk::protocol::{Command, Error, Surface, ViewContext};
 use vett_ui::{
-    Model, Page, TabPage, TableOpts, ViewState, block, button, command as cmd, copy, counts,
-    detail_open, dismiss, field_spec, form, kv, len, link, merge, nothing, notify, on_row, open,
-    open_tab_at, open_url, page, page_commands, paged, pair, prune, run_page_command, s, table,
-    text, title, toolbar, v, with_toolbar,
+    Model, Page, TabPage, TableOpts, ViewState, block, button, command as cmd, copy, counts_noted,
+    detail_open, dismiss, field_spec, form, group_menu, kv, len, link, merge, nothing, notify,
+    on_one, on_row, on_rows, open, open_tab_at, open_url, page, page_commands, paged, pair, prune,
+    run_page_command, s, sort_menu, table, text, title, toolbar, v, with_toolbar,
 };
+
+use crate::filters::{self, Filter};
+use crate::merge_method::{self, METHODS};
+use crate::milestones::{LABELS, label_field};
 
 const TAB: &str = "prs";
 
-const RULES: [(&str, &str, &str); 5] = [
+/// What the rows can be put under: what it is called, its field.
+const GROUPS: [(&str, &str); 7] = [
+    ("Project", "project"),
+    ("Author", "author"),
+    ("Checks", "ci"),
+    ("Review", "review"),
+    ("Stage", "stage"),
+    ("Board status", "status"),
+    ("Milestone", "milestone"),
+];
+
+/// The orders to choose from: what it is called, its `sort:`.
+const ORDERS: [(&str, &str); 9] = [
+    ("Most urgent", "urgency-desc"),
+    ("Recently updated", "updated-desc"),
+    ("Longest untouched", "updated-asc"),
+    ("Highest number", "number-desc"),
+    ("Lowest number", "number-asc"),
+    ("Title", "title-asc"),
+    ("Project", "project-asc"),
+    ("Author", "author-asc"),
+    ("Milestone", "milestone-asc"),
+];
+
+pub(super) const FILTERS: [Filter; 7] = [
+    Filter {
+        label: "Author",
+        field: "author",
+        words: &["author", "by"],
+        names: &[],
+    },
+    Filter {
+        label: "Checks",
+        field: "ci",
+        words: &["ci"],
+        names: &[
+            ("failure", "Failing"),
+            ("pending", "Running"),
+            ("success", "Passing"),
+            ("none", "No checks"),
+        ],
+    },
+    Filter {
+        label: "Review",
+        field: "review",
+        words: &["review"],
+        names: &[
+            ("changes_requested", "Changes requested"),
+            ("pending", "Waiting for review"),
+            ("partly_approved", "Approved, waiting for others"),
+            ("approved", "Approved by everyone"),
+            ("none", "Nobody asked"),
+        ],
+    },
+    Filter {
+        label: "Stage",
+        field: "stage",
+        words: &["stage"],
+        names: &[("draft", "Draft"), ("ready", "Ready")],
+    },
+    Filter {
+        label: "Label",
+        field: "labels",
+        words: &["label", "labels"],
+        names: &[],
+    },
+    Filter {
+        label: "Status",
+        field: "status",
+        words: &["status"],
+        names: &[],
+    },
+    Filter {
+        label: "Milestone",
+        field: "milestone",
+        words: &["milestone"],
+        names: &[],
+    },
+];
+
+pub(super) const RULES: [(&str, &str, &str); 5] = [
     ("ci_failing", "CI failing", "danger"),
     ("conflict", "Conflict", "danger"),
     ("changes_requested", "Changes requested", "warning"),
@@ -121,7 +205,7 @@ pub(crate) fn commands() -> Vec<Command> {
 
 // ---------------------------------------------------------------- rows
 
-fn cell(r: &Value, key: &str) -> String {
+pub(super) fn cell(r: &Value, key: &str) -> String {
     s(&r[key])
 }
 
@@ -130,7 +214,7 @@ fn is_empty(r: &Value, key: &str) -> bool {
 }
 
 /// `owner/name#12`.
-fn reference(r: &Value) -> String {
+pub(super) fn reference(r: &Value) -> String {
     format!("{}#{}", cell(r, "repo"), cell(r, "number"))
 }
 
@@ -147,7 +231,7 @@ fn checks_tone(r: &Value) -> Option<&'static str> {
 
 /// Why `action` does not apply to the row. Keys say the reason instead of acting; the
 /// buttons and the detail's key line leave the action out.
-fn blocked(r: &Value, action: &str) -> Option<String> {
+pub(super) fn blocked(r: &Value, action: &str) -> Option<String> {
     match action {
         "merge" if cell(r, "stage") == "draft" => {
             Some("a draft cannot be merged: mark it ready first (d)".into())
@@ -295,14 +379,8 @@ fn labels(r: &Value) -> Value {
     ])
 }
 
-fn detail(view: &ViewContext) -> Value {
-    let Some(r) = Model::of(view).focused() else {
-        return block(
-            Some("Pull request"),
-            nothing("no pull request selected"),
-            None,
-        );
-    };
+/// The views of `r`'s detail, the chosen one filled in.
+pub(super) fn detail_views(view: &ViewContext, r: &Value) -> Value {
     let failing = cell(r, "ci") == "failure" || v(&r["conflict"]) == true;
     let mut pages: Vec<TabPage> = PAGES
         .iter()
@@ -319,18 +397,29 @@ fn detail(view: &ViewContext) -> Value {
         (cell(r, "review") == "changes_requested").then(|| "warning".into())
     };
     let selected = ViewState::of(view).int("page").unwrap_or(1);
-    let body = paged(pages, selected, "page", |i| match i {
+    paged(pages, selected, "page", |i| match i {
         0 => overview(r),
         1 => checks(r),
         _ => labels(r),
-    });
+    })
+}
+
+fn detail(view: &ViewContext) -> Value {
+    let Some(r) = Model::of(view).focused() else {
+        return block(
+            Some("Pull request"),
+            nothing("no pull request selected"),
+            None,
+        );
+    };
+    let body = detail_views(view, r);
     let body = if view.surface == Surface::Gui {
         body
     } else {
         vett_ui::col(
             vec![
                 body,
-                text(format!("[ ] or 1-3 pages · {}", key_line(r)), Some("muted")),
+                text(format!("{{ }} views · {}", key_line(r)), Some("muted")),
             ],
             vec![vett_ui::fill(1), len(2)],
         )
@@ -352,14 +441,25 @@ pub(crate) fn assign_fields() -> Vec<Value> {
 
 pub(crate) fn comment_fields() -> Vec<Value> {
     let required = json!({ "required": true });
-    vec![field_spec("body", "comment (markdown)", "text", required)]
+    vec![field_spec("body", "comment (markdown)", "area", required)]
 }
 
+/// Forms for one pull request; the others take every selected one.
+const OF_ONE: [&str; 3] = ["merge", "comment", "issue"];
+
+/// The open form, about what it acts on ([`Model::target`]).
 #[allow(clippy::too_many_lines, reason = "one arm per wizard")]
-fn wizard(view: &ViewContext) -> Option<Value> {
+pub(super) fn wizard(view: &ViewContext) -> Option<Value> {
     let model = Model::of(view);
-    let r = model.focused()?;
+    let mode = ViewState::of(view).mode()?.to_owned();
     let n = model.action_rows().len();
+    let r = match model.target() {
+        Some(r) => r,
+        None if n == 0 || OF_ONE.contains(&mode.as_str()) => return None,
+        // Several share no values to start from.
+        None => &Value::Null,
+    };
+    let what = model.about(reference, "pull request");
     let none = || json!({});
     let required = || json!({ "required": true });
     let check = || json!({ "value": false });
@@ -367,16 +467,20 @@ fn wizard(view: &ViewContext) -> Option<Value> {
     let boxed = |title: String, id: &str, fields: Vec<Value>, label: &str, tone: Option<&str>| {
         block(Some(&title), form(id, fields, label, id, None), tone)
     };
-    let many = |verb: &str| {
+    let now = |key: &str| {
         if n > 1 {
-            format!("{verb} {n} pull requests")
-        } else {
-            format!("{verb} {}", reference(r))
+            return String::new();
         }
+        let now = if is_empty(r, key) {
+            "none".into()
+        } else {
+            cell(r, key)
+        };
+        format!(" (now: {now})")
     };
-    Some(match ViewState::of(view).mode()? {
+    Some(match mode.as_str() {
         "review" => boxed(
-            many("Review"),
+            format!("Review {what}"),
             "review",
             vec![
                 field_spec(
@@ -408,14 +512,14 @@ fn wizard(view: &ViewContext) -> Option<Value> {
             None,
         ),
         "merge" => boxed(
-            format!("Merge {}?", reference(r)),
+            format!("Merge {what}?"),
             "merge",
             vec![
                 field_spec(
                     "method",
                     "method",
                     "select",
-                    json!({ "options": ["squash", "merge", "rebase"], "value": "squash" }),
+                    json!({ "options": METHODS, "value": merge_method::start(model, r) }),
                 ),
                 field_spec("stack", "merge the stack below it too", "check", check()),
                 field_spec("force", "merge despite failing checks", "check", check()),
@@ -424,37 +528,32 @@ fn wizard(view: &ViewContext) -> Option<Value> {
             Some("warning"),
         ),
         "milestone" => boxed(
-            format!("Milestone of {}", reference(r)),
+            format!("Milestone of {what}"),
             "milestone",
             vec![text_field(
                 "milestone",
-                "milestone (title)",
+                "milestone (empty: none)",
                 json!({ "value": cell(r, "milestone") }),
             )],
             "Set milestone",
             None,
         ),
-        "labels" => {
-            let now = if is_empty(r, "labels") {
-                "none".into()
-            } else {
-                cell(r, "labels")
-            };
-            boxed(
-                format!("Labels of {} (now: {now})", reference(r)),
-                "labels",
-                vec![text_field("edit", "+add -remove", required())],
-                "Change labels",
-                None,
-            )
-        }
-        "assign" => boxed(many("Assign"), "assign", assign_fields(), "Assign", None),
+        "labels" => boxed(
+            format!("Labels of {what}{}", now("labels")),
+            "labels",
+            vec![label_field()],
+            "Change labels",
+            None,
+        ),
+        "assign" => boxed(
+            format!("Assign {what}"),
+            "assign",
+            assign_fields(),
+            "Assign",
+            None,
+        ),
         "status" => boxed(
-            format!(
-                "Board status of {} (now: {})",
-                reference(r),
-                cell(r, "status")
-            ),
+            format!("Board status of {what}{}", now("status")),
             "status",
             vec![text_field(
                 "status",
@@ -465,7 +564,7 @@ fn wizard(view: &ViewContext) -> Option<Value> {
             None,
         ),
         "comment" => boxed(
-            format!("Comment on {}", reference(r)),
+            format!("Comment on {what}"),
             "comment",
             comment_fields(),
             "Post comment",
@@ -476,8 +575,8 @@ fn wizard(view: &ViewContext) -> Option<Value> {
             "issue",
             vec![
                 text_field("title", "title", required()),
-                text_field("body", "body", none()),
-                text_field("labels", "labels (space separated)", none()),
+                field_spec("body", "body", "area", none()),
+                text_field("labels", LABELS, none()),
                 text_field(
                     "milestone",
                     "milestone",
@@ -493,21 +592,29 @@ fn wizard(view: &ViewContext) -> Option<Value> {
 
 // ---------------------------------------------------------------- pages
 
+/// Whether the query shows only yours; `-is:mine` does not.
+pub(super) fn only_mine(query: &str) -> bool {
+    query.split_whitespace().any(|w| w == "is:mine")
+}
+
 /// The query with `is:mine` added, or removed when it is there.
 fn toggled_mine(query: &str) -> String {
-    let q = if query.contains("is:mine") {
-        query.replace("is:mine", "")
+    let rest: Vec<&str> = query
+        .split_whitespace()
+        .filter(|w| *w != "is:mine")
+        .collect();
+    let rest = rest.join(" ");
+    if only_mine(query) {
+        rest
     } else {
-        format!("is:mine {query}")
-    };
-    q.trim().to_owned()
+        format!("is:mine {rest}").trim().to_owned()
+    }
 }
 
 /// What the highlighted pull request can do (desktop).
 fn actions(view: &ViewContext) -> Option<Value> {
     let r = Model::of(view).focused()?;
-    let state = ViewState::of(view);
-    let opens = |label: &str, mode: &str| button(label, state.set(json!({ "mode": mode })));
+    let opens = |label: &str, name: &str| button(label, command(name, view).unwrap_or_default());
     let runs =
         |label: &str, action: &str| button(label, json!({ "action": action, "rows": [r["id"]] }));
     let mut items = vec![
@@ -533,7 +640,7 @@ fn actions(view: &ViewContext) -> Option<Value> {
     items.push(runs(ready, "draft"));
     items.push(opens("Assign…", "assign"));
     if blocked(r, "status").is_none() {
-        items.push(opens("Set board status…", "status"));
+        items.push(opens("Set board status…", "board_status"));
     }
     items.push(opens("Set milestone…", "milestone"));
     items.push(opens("Edit labels…", "labels"));
@@ -542,18 +649,33 @@ fn actions(view: &ViewContext) -> Option<Value> {
     toolbar(items)
 }
 
+/// The page's filters, grouping and order.
+pub(super) fn tools(view: &ViewContext) -> Vec<Value> {
+    let query = Model::of(view).query();
+    let toggled = json!({ "query": toggled_mine(query) });
+    let mut items = vec![
+        vett_ui::filter("Mine", only_mine(query), toggled),
+        group_menu(view, &GROUPS),
+        sort_menu(view, &ORDERS),
+    ];
+    items.extend(filters::menus(view, &FILTERS));
+    items
+}
+
 pub(crate) fn render(view: &ViewContext) -> Value {
     let model = Model::of(view);
     let gui = view.surface == Surface::Gui;
-    let mine = model.query().contains("is:mine");
+    let mine = only_mine(model.query());
     // Showing only yours, the author column says nothing.
     let opts = TableOpts {
         columns: mine.then(|| {
-            ["id", "title", "needs", "updated"]
+            ["number", "project", "title", "needs", "updated"]
                 .map(String::from)
                 .to_vec()
         }),
         align: Some("left"),
+        // On the desktop `needs` is tags itself.
+        show_tags: gui.then_some(false),
         ..TableOpts::default()
     };
     let empty = if mine {
@@ -562,7 +684,7 @@ pub(crate) fn render(view: &ViewContext) -> Value {
         "no open pull requests"
     };
     let body = page(Page {
-        header: Some(counts(model, &RULES)),
+        header: Some(counts_noted(model, &RULES)),
         main: block(Some(&title(model, model.query())), table(empty, opts), None),
         detail: detail_open(view).then(|| detail(view)),
         actions: gui.then(|| actions(view)).flatten(),
@@ -570,46 +692,40 @@ pub(crate) fn render(view: &ViewContext) -> Value {
         item_hints: (!gui).then(|| model.focused().is_some()),
         ..Page::default()
     });
-    let top = gui
-        .then(|| {
-            let label = if mine { "Show everyone's" } else { "Show mine" };
-            toolbar(vec![button(
-                label,
-                json!({ "query": toggled_mine(model.query()) }),
-            )])
-        })
-        .flatten();
+    let top = gui.then(|| toolbar(tools(view))).flatten();
     prune(with_toolbar(top, body))
 }
 
 // ---------------------------------------------------------------- keys
 
 /// The Review runs tab, showing this PR's runs.
-fn review_runs(r: &Value) -> Value {
+pub(super) fn review_runs(r: &Value) -> Value {
     let query = format!("repo:{} number:{}", cell(r, "repo"), cell(r, "number"));
     open_tab_at("page:github:runs", &query)
 }
 
-/// Opens wizard `mode` on the highlighted PR.
+/// Opens wizard `mode` on what it acts on.
 fn opener(view: &ViewContext, mode: &str, values: impl FnOnce(&Value) -> Value) -> Value {
-    on_row(view, "pull request", |r| open(view, mode, values(r)))
+    let opens = |r: &Value| open(view, mode, values(r));
+    if OF_ONE.contains(&mode) {
+        on_one(view, "pull request", opens)
+    } else {
+        on_rows(view, "pull request", opens)
+    }
 }
 
-/// `then` unless `action` is blocked for the highlighted PR.
-fn guarded(view: &ViewContext, action: &str, then: impl FnOnce(&Value) -> Value) -> Value {
-    on_row(view, "pull request", |r| match blocked(r, action) {
+/// `then(r)` unless `action` is blocked for `r`.
+fn guarded(r: &Value, action: &str, then: impl FnOnce(&Value) -> Value) -> Value {
+    match blocked(r, action) {
         Some(why) => notify(format!("{}: {why}", reference(r))),
         None => then(r),
-    })
+    }
 }
 
 pub(crate) fn command(name: &str, view: &ViewContext) -> Result<Value, Error> {
-    // The terminal pages the detail with keys; the desktop's page titles are clickable.
-    let paging = view.surface == Surface::Tui && detail_open(view);
-    if let Some(effects) = run_page_command(view, name, PAGES.len(), "page", paging) {
+    if let Some(effects) = run_page_command(view, name, PAGES.len(), "page", detail_open(view)) {
         return Ok(prune(effects));
     }
-    let none = || json!({});
     let on_pr = |f: &dyn Fn(&Value) -> Value| on_row(view, "pull request", f);
     Ok(prune(match name {
         "inspect" => ViewState::of(view).set(json!({ "detail": !detail_open(view) })),
@@ -617,20 +733,30 @@ pub(crate) fn command(name: &str, view: &ViewContext) -> Result<Value, Error> {
         "toggle_mine" => json!({ "query": toggled_mine(Model::of(view).query()) }),
         "open" => on_pr(&|r| open_url(&cell(r, "url"))),
         "runs" => on_pr(&review_runs),
-        "failing_check" => guarded(view, "failing", |r| open_url(&cell(r, "failed_url"))),
-        "comment" => opener(view, "comment", |_| none()),
+        "failing_check" => on_pr(&|r| guarded(r, "failing", |r| open_url(&cell(r, "failed_url")))),
+        "comment" => opener(view, "comment", |_| json!({ "body": "" })),
         "copy_url" => on_pr(&|r| copy(&cell(r, "url"))),
         "review" => opener(
             view,
             "review",
-            |_| json!({ "effort": "medium", "priority": "normal" }),
+            |_| json!({ "effort": "medium", "priority": "normal", "force_over_cap": false }),
         ),
-        "merge" => guarded(view, "merge", |_| {
-            open(view, "merge", json!({ "method": "squash" }))
+        // What was ticked for another pull request is not for this one.
+        "merge" => on_one(view, "pull request", |r| {
+            guarded(r, "merge", |_| {
+                let method = merge_method::start(Model::of(view), r);
+                let values = json!({ "method": method, "stack": false, "force": false });
+                open(view, "merge", values)
+            })
         }),
-        "assign" => opener(view, "assign", |_| none()),
-        "board_status" => guarded(view, "status", |r| {
-            open(view, "status", json!({ "status": cell(r, "status") }))
+        "assign" => opener(view, "assign", |_| json!({ "add": "" })),
+        "board_status" => on_rows(view, "pull request", |r| {
+            let opens = |r: &Value| open(view, "status", json!({ "status": cell(r, "status") }));
+            if r.is_null() {
+                opens(r)
+            } else {
+                guarded(r, "status", opens)
+            }
         }),
         "draft" | "train" => {
             let model = Model::of(view);
@@ -645,12 +771,12 @@ pub(crate) fn command(name: &str, view: &ViewContext) -> Result<Value, Error> {
             "milestone",
             |r| json!({ "milestone": cell(r, "milestone") }),
         ),
-        "labels" => opener(view, "labels", |_| none()),
-        "issue" => opener(
-            view,
-            "issue",
-            |r| json!({ "milestone": cell(r, "milestone") }),
-        ),
+        "labels" => opener(view, "labels", |_| json!({ "edit": "" })),
+        "issue" => opener(view, "issue", |r| {
+            json!({
+                "title": "", "body": "", "labels": "", "milestone": cell(r, "milestone"),
+            })
+        }),
         other => {
             return Err(Error::new(
                 "unknown_method",

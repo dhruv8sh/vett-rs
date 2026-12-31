@@ -14,8 +14,10 @@ use vett_core::cost::{AgentUsage, CostEntry};
 use vett_core::error::{PortError, PortErrorKind};
 use vett_core::event::{Event, EventKind, NewEvent};
 use vett_core::forge::{CachedPr, ItemState};
-use vett_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId};
-use vett_core::ports::{BuildStore, CostStore, ReviewStore, StateStore, Store, TaskStore};
+use vett_core::ids::{BuildJobId, ProjectId, ReviewId, TaskId, WorkflowId, WorkflowRunId};
+use vett_core::ports::{
+    BuildStore, CostStore, ReviewStore, StateStore, Store, TaskStore, WorkflowStore,
+};
 use vett_core::project::{Project, RepoSlug};
 use vett_core::settings::AgentClass;
 
@@ -23,6 +25,7 @@ use serde_json::Value;
 use vett_core::review::{Effort, ReviewDraft, ReviewGuide, ReviewRun, ReviewState, TooLarge};
 use vett_core::settings::Scope;
 use vett_core::task::{Task, TaskKind, TaskOwner, TaskPriority, TaskStatus};
+use vett_core::workflow::{Workflow, WorkflowRun};
 
 const MIGRATIONS: &[&str] = &[
     r"
@@ -232,6 +235,24 @@ CREATE TABLE cached_prs (
     PRIMARY KEY (project_id, number)
 );
 CREATE INDEX cached_prs_by_head ON cached_prs (project_id, head_ref);
+",
+    // Saved workflows and tasks' runs through them; `data` is the whole run as JSON.
+    r"
+CREATE TABLE workflows (
+    id          TEXT PRIMARY KEY,
+    name        TEXT NOT NULL UNIQUE,
+    description TEXT NOT NULL,
+    graph       TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+CREATE TABLE workflow_runs (
+    id         TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+    task_id    TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    data       TEXT NOT NULL
+);
+CREATE INDEX workflow_runs_by_task ON workflow_runs (task_id);
 ",
 ];
 
@@ -1451,6 +1472,153 @@ impl CostStore for SqliteStore {
                 )
                 .map_err(|e| sql_err(&e))?;
             rows.map(|r| r.map_err(|e| sql_err(&e)).and_then(|j| j))
+                .collect()
+        })
+        .await
+    }
+}
+
+/// The columns `id, name, description, graph, updated_at`.
+fn workflow_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Result<Workflow, PortError>> {
+    let text = |i| r.get::<_, String>(i);
+    let (id, name, description, graph, at) = (text(0)?, text(1)?, text(2)?, text(3)?, text(4)?);
+    Ok((|| {
+        Ok(Workflow {
+            id: id.parse().map_err(corrupt)?,
+            name,
+            description,
+            graph: serde_json::from_str(&graph).map_err(corrupt)?,
+            updated_at: at.parse().map_err(corrupt)?,
+        })
+    })())
+}
+
+const WORKFLOW_COLUMNS: &str = "id, name, description, graph, updated_at";
+
+#[async_trait]
+impl WorkflowStore for SqliteStore {
+    async fn save_workflow(&self, w: &Workflow) -> Result<(), PortError> {
+        let (w, graph) = (w.clone(), json_text(&w.graph)?);
+        self.call(move |c| {
+            c.execute(
+                "INSERT INTO workflows (id, name, description, graph, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (id) DO UPDATE SET \
+                 name = excluded.name, description = excluded.description, \
+                 graph = excluded.graph, updated_at = excluded.updated_at",
+                params![
+                    w.id.to_string(),
+                    w.name,
+                    w.description,
+                    graph,
+                    w.updated_at.to_string()
+                ],
+            )
+            .map_err(|e| match sql_err(&e) {
+                e if e.kind == PortErrorKind::Conflict => PortError::new(
+                    PortErrorKind::Conflict,
+                    format!("there already is a workflow called `{}`", w.name),
+                ),
+                e => e,
+            })?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_workflow(&self, id: WorkflowId) -> Result<Option<Workflow>, PortError> {
+        self.call(move |c| {
+            c.query_row(
+                &format!("SELECT {WORKFLOW_COLUMNS} FROM workflows WHERE id = ?1"),
+                [id.to_string()],
+                workflow_row,
+            )
+            .optional()
+            .map_err(|e| sql_err(&e))?
+            .transpose()
+        })
+        .await
+    }
+
+    async fn list_workflows(&self) -> Result<Vec<Workflow>, PortError> {
+        self.call(|c| {
+            let mut stmt = c
+                .prepare(&format!(
+                    "SELECT {WORKFLOW_COLUMNS} FROM workflows ORDER BY name"
+                ))
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt.query_map([], workflow_row).map_err(|e| sql_err(&e))?;
+            rows.map(|r| r.map_err(|e| sql_err(&e)).and_then(|w| w))
+                .collect()
+        })
+        .await
+    }
+
+    async fn delete_workflow(&self, id: WorkflowId) -> Result<bool, PortError> {
+        self.call(move |c| {
+            let gone = c
+                .execute("DELETE FROM workflows WHERE id = ?1", [id.to_string()])
+                .map_err(|e| sql_err(&e))?;
+            Ok(gone > 0)
+        })
+        .await
+    }
+
+    async fn save_run(&self, run: &WorkflowRun) -> Result<(), PortError> {
+        let (id, project, task) = (run.id, run.project, run.task);
+        let (at, data) = (run.created_at, json_text(run)?);
+        self.call(move |c| {
+            c.execute(
+                "INSERT INTO workflow_runs (id, project_id, task_id, created_at, data) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (id) DO UPDATE SET data = excluded.data",
+                params![
+                    id.to_string(),
+                    project.to_string(),
+                    task.to_string(),
+                    build_ts(at),
+                    data
+                ],
+            )
+            .map_err(|e| sql_err(&e))?;
+            Ok(())
+        })
+        .await
+    }
+
+    async fn get_run(&self, id: WorkflowRunId) -> Result<Option<WorkflowRun>, PortError> {
+        self.call(move |c| {
+            let data = c
+                .query_row(
+                    "SELECT data FROM workflow_runs WHERE id = ?1",
+                    [id.to_string()],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(|e| sql_err(&e))?;
+            data.map(|d| serde_json::from_str(&d).map_err(corrupt))
+                .transpose()
+        })
+        .await
+    }
+
+    async fn list_runs(
+        &self,
+        project: Option<ProjectId>,
+        task: Option<TaskId>,
+    ) -> Result<Vec<WorkflowRun>, PortError> {
+        self.call(move |c| {
+            let mut stmt = c
+                .prepare(
+                    "SELECT data FROM workflow_runs WHERE (?1 IS NULL OR project_id = ?1) \
+                     AND (?2 IS NULL OR task_id = ?2) ORDER BY created_at DESC, id DESC",
+                )
+                .map_err(|e| sql_err(&e))?;
+            let rows = stmt
+                .query_map(
+                    params![project.map(|p| p.to_string()), task.map(|t| t.to_string())],
+                    |r| r.get::<_, String>(0),
+                )
+                .map_err(|e| sql_err(&e))?;
+            rows.map(|r| serde_json::from_str(&r.map_err(|e| sql_err(&e))?).map_err(corrupt))
                 .collect()
         })
         .await

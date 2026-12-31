@@ -139,11 +139,19 @@ pub struct Sort {
     pub span: Range<usize>,
 }
 
+/// `group:project`: rows of one value stay together.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Group {
+    pub key: String,
+    pub span: Range<usize>,
+}
+
 /// A parsed query: clauses joined by `OR`, each a list of terms joined by `AND`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Query {
     pub clauses: Vec<Vec<Term>>,
     pub sort: Option<Sort>,
+    pub group: Option<Group>,
     /// `OR` with nothing on one side, `key:` without a value, ...: reported by validation.
     pub stray: Vec<(String, Range<usize>)>,
 }
@@ -218,6 +226,13 @@ impl Query {
                             });
                             continue;
                         }
+                        "group" if !neg => {
+                            q.group = Some(Group {
+                                key: v.to_ascii_lowercase(),
+                                span: tok.span.clone(),
+                            });
+                            continue;
+                        }
                         "is" => TermKind::Is(v.to_lowercase()),
                         "no" => TermKind::No(v.to_ascii_lowercase()),
                         _ => {
@@ -255,7 +270,7 @@ impl Query {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.clauses.is_empty() && self.sort.is_none()
+        self.clauses.is_empty() && self.sort.is_none() && self.group.is_none()
     }
 }
 
@@ -302,7 +317,7 @@ impl fmt::Display for Term {
     }
 }
 
-/// The canonical text of a query: parsing it gives the same clauses and sort.
+/// The canonical text of a query: parsing it gives the same clauses, grouping and sort.
 impl fmt::Display for Query {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut first = true;
@@ -317,6 +332,13 @@ impl fmt::Display for Query {
                 first = false;
                 write!(f, "{t}")?;
             }
+        }
+        if let Some(g) = &self.group {
+            if !first {
+                f.write_str(" ")?;
+            }
+            first = false;
+            write!(f, "group:{}", g.key)?;
         }
         if let Some(s) = &self.sort {
             if !first {
@@ -410,6 +432,8 @@ mod tests {
     fn display_is_canonical() {
         let q = Query::parse("Fix  -LABEL:Wip   OR \"two words\" sort:x");
         assert_eq!(q.to_string(), "fix -label:Wip OR \"two words\" sort:x-desc");
+        let q = Query::parse("sort:x GROUP:Project fix");
+        assert_eq!(q.to_string(), "fix group:project sort:x-desc");
         assert_eq!(kinds(&Query::parse(&q.to_string())), kinds(&q));
     }
 }

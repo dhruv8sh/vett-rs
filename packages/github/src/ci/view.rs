@@ -1,13 +1,13 @@
-//! Both surfaces' views and keys. The detail pane is below the table: logs need the width.
+//! The terminal's and the desktop's views and keys. The detail pane is below the table: logs need the width.
 
 use serde_json::{Value, json};
 use vett_sdk::Host;
 use vett_sdk::protocol::{Command, Error, Surface, ViewContext};
 use vett_ui::{
     Model, Page, TabPage, TableOpts, ViewState, block, button, col, command as cmd, copy, counts,
-    detail_open, dismiss, empty, fill, len, link, merge, nothing, notify, num, on_row, open_tab_at,
-    open_url, page, page_commands, paged, prune, run_page_command, s, scroll, span, table, text,
-    title, toolbar, with_toolbar,
+    detail_open, dismiss, empty, fill, len, link, merge, nothing, notify, num, on_phone, on_row,
+    open_tab_at, open_url, page, page_commands, paged, prune, run_page_command, s, scroll, span,
+    table, text, title, toolbar, with_toolbar,
 };
 
 use super::TAB;
@@ -71,7 +71,7 @@ pub(crate) fn commands() -> Vec<Command> {
 // ---------------------------------------------------------------- detail
 
 /// What was loaded of run `r`, if the last run loaded is this one.
-fn loaded(state: &ViewState, r: &Value) -> Option<Value> {
+pub(super) fn loaded(state: &ViewState, r: &Value) -> Option<Value> {
     Some(state.get("run"))
         .filter(|l| l["id"].is_string() && s(&l["id"]) == s(&r["id"]))
         .cloned()
@@ -110,7 +110,7 @@ fn tone(r: &Value) -> &'static str {
 }
 
 /// `✘ failure · attempt 2 · 4m 05s · pull_request · fix/login @ 8503a336 · PR #12`.
-fn about(r: &Value) -> Value {
+pub(super) fn about(r: &Value) -> Value {
     let mut parts = Vec::new();
     if num(&r["attempt"]).unwrap_or(1.0) > 1.0 {
         parts.push(format!("attempt {}", s(&r["attempt"])));
@@ -156,7 +156,7 @@ fn job(j: &Value, surface: Surface) -> Value {
     } else {
         let lines: Vec<&str> = log.lines().collect();
         let skip = match surface {
-            Surface::Gui => lines.len().saturating_sub(DESKTOP_LINES),
+            Surface::Gui | Surface::Mobile => lines.len().saturating_sub(DESKTOP_LINES),
             Surface::Tui => 0,
         };
         let mut shown = lines[skip..].join("\n");
@@ -164,16 +164,20 @@ fn job(j: &Value, surface: Surface) -> Value {
             shown = format!("… earlier lines are in the browser\n{shown}");
         }
         match surface {
-            Surface::Gui => text(shown, None),
+            Surface::Gui | Surface::Mobile => text(shown, None),
             // From its end; the wheel scrolls up.
             Surface::Tui => scroll(text(shown, None), Some(u16::MAX), None),
         }
     };
-    col(vec![head, body], vec![len(1), fill(1)])
+    match surface {
+        // The page scrolls, not the log in it.
+        Surface::Mobile => col(vec![head, body], Vec::new()),
+        _ => col(vec![head, body], vec![len(1), fill(1)]),
+    }
 }
 
 /// The failing jobs of a loaded run, one at a time.
-fn jobs(l: &Value, view: &ViewContext) -> Value {
+pub(super) fn jobs(l: &Value, view: &ViewContext) -> Value {
     if !empty(&l["error"]) {
         return text(
             format!("could not read the jobs: {}", s(&l["error"])),
@@ -186,6 +190,9 @@ fn jobs(l: &Value, view: &ViewContext) -> Value {
             let n = |k: &str| l[k].as_u64().unwrap_or(0);
             let going = n("going");
             let found = match n("jobs") {
+                0 if on_phone(view) => {
+                    "GitHub lists no jobs: the run on GitHub says why".to_owned()
+                }
                 0 => "GitHub lists no jobs: o opens the run, which says why".to_owned(),
                 jobs => format!("{}, none failing", count(jobs, "job")),
             };
@@ -200,7 +207,16 @@ fn jobs(l: &Value, view: &ViewContext) -> Value {
         many => {
             let pages = many
                 .iter()
-                .map(|j| TabPage::new(s(&j["name"]), Value::Null))
+                .enumerate()
+                .map(|(i, j)| {
+                    // Three names do not fit beside each other there; the job says its own.
+                    let title = if on_phone(view) {
+                        format!("Job {}", i + 1)
+                    } else {
+                        s(&j["name"])
+                    };
+                    TabPage::new(title, Value::Null)
+                })
                 .collect();
             let selected = ViewState::of(view).int("page").unwrap_or(1);
             paged(pages, selected, "page", |i| job(&many[i], view.surface))
@@ -209,21 +225,27 @@ fn jobs(l: &Value, view: &ViewContext) -> Value {
 }
 
 /// What to know or press, under the jobs.
-fn foot(r: &Value, l: Option<&Value>, surface: Surface) -> Option<String> {
+pub(super) fn foot(r: &Value, l: Option<&Value>, surface: Surface) -> Option<String> {
     let mut parts = Vec::new();
     if let Some(l) = l {
         let shown = l["failing"].as_array().map_or(0, Vec::len);
         if outdated(l, r) {
-            parts.push("the run has changed: enter loads it again".to_owned());
+            let how = match surface {
+                Surface::Mobile => "show its jobs again",
+                _ => "enter loads it again",
+            };
+            parts.push(format!("the run has changed: {how}"));
         }
         let failed = num(&l["failed"]).unwrap_or(0.0);
         if failed > num(&json!(shown)).unwrap_or(0.0) {
-            parts.push(format!(
-                "{shown} of {failed} failing jobs: o shows them all"
-            ));
+            let all = match surface {
+                Surface::Mobile => "GitHub has them all",
+                _ => "o shows them all",
+            };
+            parts.push(format!("{shown} of {failed} failing jobs: {all}"));
         }
         if surface == Surface::Tui && shown > 1 {
-            parts.push("[ ] next job".to_owned());
+            parts.push("{ } next job".to_owned());
         }
     }
     if surface == Surface::Tui {
@@ -266,7 +288,7 @@ fn detail(view: &ViewContext) -> Value {
 
 // ---------------------------------------------------------------- page
 
-fn only_failing(query: &str) -> bool {
+pub(super) fn only_failing(query: &str) -> bool {
     query.split_whitespace().any(|w| w == FAILING)
 }
 
@@ -280,7 +302,7 @@ fn toggled(query: &str) -> String {
 }
 
 /// How many fail and run, and which repositories could not be read.
-fn header(model: Model<'_>) -> Value {
+pub(super) fn header(model: Model<'_>) -> Value {
     let mut out = counts(model, &RULES);
     let problems = model.extras()["problems"].as_array();
     if let Some([first, rest @ ..]) = problems.map(Vec::as_slice)
@@ -299,9 +321,8 @@ fn header(model: Model<'_>) -> Value {
     out
 }
 
-/// What the highlighted run can do (desktop).
-fn actions(view: &ViewContext) -> Option<Value> {
-    let r = Model::of(view).focused()?;
+/// What `r`, the highlighted run, can do.
+pub(super) fn actions(view: &ViewContext, r: &Value) -> Vec<Value> {
     let act =
         |label: &str, action: &str| button(label, json!({ "action": action, "rows": [r["id"]] }));
     let l = loaded(&ViewState::of(view), r);
@@ -326,7 +347,22 @@ fn actions(view: &ViewContext) -> Option<Value> {
         items.push(button("Go to pull request", pull_request(r)));
     }
     items.push(link("Open on GitHub", s(&r["url"])));
-    toolbar(items)
+    items
+}
+
+/// The page's check box: only the failing runs, or all.
+pub(super) fn failing_filter(model: Model<'_>) -> Value {
+    let query = model.query();
+    let toggled = json!({ "query": toggled(query) });
+    vett_ui::filter("Failing", only_failing(query), toggled)
+}
+
+/// What the page says without a run.
+pub(super) fn no_runs(model: Model<'_>) -> String {
+    vett_ui::empty_text(
+        model,
+        "no workflow runs: push a branch of a project that uses GitHub Actions",
+    )
 }
 
 pub(crate) fn render(view: &ViewContext) -> Value {
@@ -348,30 +384,22 @@ pub(crate) fn render(view: &ViewContext) -> Value {
     let none = if failing && model.total() > 0 {
         "no failing runs (f: all runs)".to_owned()
     } else {
-        vett_ui::empty_text(
-            model,
-            "no workflow runs: push a branch of a project that uses GitHub Actions",
-        )
+        no_runs(model)
     };
     let body = page(Page {
         header: Some(header(model)),
         main: block(Some(&title(model, model.query())), table(&none, opts), None),
         detail: detail_open(view).then(|| detail(view)),
-        actions: gui.then(|| actions(view)).flatten(),
+        actions: model
+            .focused()
+            .filter(|_| gui)
+            .and_then(|r| toolbar(actions(view, r))),
         dir: Some("v"),
         ratio: Some(0.45),
         item_hints: (!gui).then(|| model.focused().is_some()),
         ..Page::default()
     });
-    let label = if failing { "Show all" } else { "Failing only" };
-    let top = gui
-        .then(|| {
-            toolbar(vec![button(
-                label,
-                json!({ "query": toggled(model.query()) }),
-            )])
-        })
-        .flatten();
+    let top = gui.then(|| toolbar(vec![failing_filter(model)])).flatten();
     prune(with_toolbar(top, body))
 }
 

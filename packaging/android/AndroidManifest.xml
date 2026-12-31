@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- VettActivity (a NativeActivity) loads libvett_mobile_app.so, which draws everything. -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="dev.vett.mobile"
+    android:versionCode="2"
+    android:versionName="0.4.1">
+    <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="34" />
+    <!-- Reaching the paired computer's daemon over the network. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+    <!-- allowBackup: the pairing's token and the kept pages stay on this phone. -->
+    <application android:label="vett" android:hasCode="true" android:extractNativeLibs="true"
+        android:allowBackup="false">
+        <activity android:name="dev.vett.mobile.VettActivity"
+            android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
+            android:exported="true"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboardHidden|keyboard|uiMode|density"
+            android:windowSoftInputMode="adjustResize|stateHidden"
+            android:launchMode="singleTask">
+            <meta-data android:name="android.app.lib_name" android:value="vett_mobile_app" />
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!-- The link `vett device pair` shows. It only fills in the pairing screen. -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="vett" android:host="pair" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

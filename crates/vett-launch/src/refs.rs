@@ -104,6 +104,43 @@ fn normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// The `context` files of a launch plan, then `attached`, each once; and a warning for each
+/// context file the worktree does not have.
+pub fn with_context(
+    worktree: &Path,
+    context: &[String],
+    attached: Vec<Attached>,
+) -> (Vec<Attached>, Vec<String>) {
+    let mut files = Vec::new();
+    let mut warnings = Vec::new();
+    for file in context {
+        if worktree.join(file).exists() {
+            files.push(attach(worktree, worktree, Path::new(file)));
+        } else {
+            warnings.push(format!(
+                "context file {file} does not exist in the worktree; not attached"
+            ));
+        }
+    }
+    files.extend(attached);
+    let mut seen: Vec<Attached> = Vec::new();
+    for a in files {
+        if !seen.contains(&a) {
+            seen.push(a);
+        }
+    }
+    (seen, warnings)
+}
+
+/// The task's issue first, then what the user wrote.
+pub fn with_issue(issue: Option<&str>, prompt: String) -> String {
+    match issue.map(str::trim) {
+        Some(issue) if !issue.is_empty() && prompt.is_empty() => issue.to_string(),
+        Some(issue) if !issue.is_empty() => format!("{issue}\n\n{prompt}"),
+        _ => prompt,
+    }
+}
+
 /// The prompt Claude Code receives: the user's text, then one line with every attached
 /// file's mention not already in the text.
 pub fn prompt_with(text: &str, attached: &[Attached]) -> String {

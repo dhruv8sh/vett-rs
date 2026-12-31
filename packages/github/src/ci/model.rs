@@ -30,6 +30,7 @@ pub(crate) fn tab() -> Value {
     json!({
         "title": "CI",
         "position": 23,
+        "surfaces": vett_ui::EVERYWHERE,
         "key": "id",
         "fields": [
             plain("id", "text"),
@@ -282,13 +283,11 @@ pub(crate) fn action(host: &Host, action: &str, rows: &[Value]) -> Result<Value,
                     "none of these runs has failed jobs to run again",
                 ));
             }
-            runs.into_iter()
-                .map(|r| {
-                    let args = json!({ "repo": r["repo"], "run": number(&r["run"])? });
-                    host.primitive("ci.rerun_failed", args)
-                })
-                .collect::<Result<Vec<_>, _>>()
-                .map(Value::Array)
+            let name = |r: &Value| format!("{} run {}", s(&r["repo"]), s(&r["run"]));
+            vett_ui::each(runs, name, |r| {
+                let args = json!({ "repo": r["repo"], "run": number(&r["run"])? });
+                host.primitive("ci.rerun_failed", args)
+            })
         }
         other => Err(Error::new("unknown_method", format!("no action `{other}`"))),
     }

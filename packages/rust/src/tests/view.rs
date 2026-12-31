@@ -95,7 +95,7 @@ fn toggle(view: &ViewContext, word: &str) -> Value {
     json!({ "query": toggled(Model::of(view).query(), word) })
 }
 
-fn tone(outcome: &str) -> Option<&'static str> {
+pub(super) fn tone(outcome: &str) -> Option<&'static str> {
     match outcome {
         "failed" | "unreadable" => Some("danger"),
         "flaky" => Some("warning"),
@@ -105,7 +105,7 @@ fn tone(outcome: &str) -> Option<&'static str> {
 }
 
 /// `failed (test timeout) · 1.2s · 2 retries`.
-fn headline(r: &Value) -> String {
+pub(super) fn headline(r: &Value) -> String {
     let s = |k: &str| ui::s(&r[k]);
     let mut parts = vec![if ui::empty(&r["kind"]) {
         s("outcome")
@@ -123,7 +123,7 @@ fn headline(r: &Value) -> String {
 }
 
 /// The failure and the end of the output, as one text that scrolls.
-fn failure(r: &Value) -> String {
+pub(super) fn failure(r: &Value) -> String {
     let outcome = ui::s(&r["outcome"]);
     let (message, output) = (ui::s(&r["message"]), ui::s(&r["output"]));
     let mut parts = Vec::new();
@@ -143,25 +143,29 @@ fn failure(r: &Value) -> String {
     parts.join("\n\n")
 }
 
-fn detail(r: Option<&Value>, surface: Surface) -> Value {
-    let Some(r) = r else {
-        return ui::block(Some("Test"), ui::nothing("no test selected"), None);
-    };
+/// Where the test and its result come from.
+pub(super) fn origin(r: &Value) -> String {
     let s = |k: &str| ui::s(&r[k]);
-    let outcome = s("outcome");
     let mut origin = Vec::new();
     if !ui::empty(&r["binary"]) {
         origin.push(format!("{} in {}", s("binary"), s("project")));
         origin.push(format!("profile {}", s("profile")));
     }
     if ui::empty(&r["written"]) {
-        origin.push(s("report"));
+        origin.push(ui::tilde(&s("report")));
     } else {
         origin.push(format!("report of {}", clock(&s("written"))));
     }
+    origin.join(" · ")
+}
+
+fn detail(r: Option<&Value>, surface: Surface) -> Value {
+    let Some(r) = r else {
+        return ui::block(Some("Test"), ui::nothing("no test selected"), None);
+    };
     let mut children = vec![
-        ui::text(headline(r), tone(&outcome)),
-        ui::text(origin.join(" · "), Some("muted")),
+        ui::text(headline(r), tone(&ui::s(&r["outcome"]))),
+        ui::text(origin(r), Some("muted")),
         ui::scroll(ui::text(failure(r), None), None, None),
     ];
     let mut sizes = vec![ui::len(1), ui::len(2), ui::fill(1)];
@@ -174,7 +178,7 @@ fn detail(r: Option<&Value>, surface: Surface) -> Value {
         children.push(ui::text(hint, Some("muted")));
         sizes.push(ui::len(1));
     }
-    ui::block(Some(&s("test")), ui::col(children, sizes), None)
+    ui::block(Some(&ui::s(&r["test"])), ui::col(children, sizes), None)
 }
 
 fn can_run(r: &Value) -> bool {
@@ -185,8 +189,8 @@ fn rerun(r: &Value) -> Value {
     json!({ "action": "rerun", "rows": [r["id"]] })
 }
 
-/// What the highlighted test can do (desktop buttons).
-fn actions(view: &ViewContext) -> Option<Value> {
+/// What the highlighted test can do (desktop and phone buttons).
+pub(super) fn actions(view: &ViewContext) -> Option<Value> {
     let r = Model::of(view).focused()?;
     let mut items = Vec::new();
     if can_run(r) {
@@ -199,19 +203,17 @@ fn actions(view: &ViewContext) -> Option<Value> {
     ui::toolbar(items)
 }
 
-/// The page's own actions (desktop buttons).
-fn toolbar(view: &ViewContext) -> Option<Value> {
+/// The page's own actions (desktop and phone buttons).
+pub(super) fn toolbar(view: &ViewContext) -> Option<Value> {
     let query = Model::of(view).query();
-    let label = |word, on, off| if has(query, word) { on } else { off };
+    let order = if has(query, SLOW) {
+        "Failed first"
+    } else {
+        "Slowest first"
+    };
     ui::toolbar(vec![
-        ui::button(
-            label(FAILED, "Show all", "Failing only"),
-            toggle(view, FAILED),
-        ),
-        ui::button(
-            label(SLOW, "Failed first", "Slowest first"),
-            toggle(view, SLOW),
-        ),
+        vett_ui::filter("Failing", has(query, FAILED), toggle(view, FAILED)),
+        ui::button(order, toggle(view, SLOW)),
     ])
 }
 
@@ -237,7 +239,7 @@ fn columns(view: &ViewContext, open: bool) -> Option<Vec<String>> {
     let keys: &[&str] = match view.surface {
         Surface::Tui if view.size.width < 100.0 => &["outcome", "test", "crate", "took"],
         Surface::Tui if open && !is_narrow(view) => &["outcome", "test", "took"],
-        Surface::Gui | Surface::Tui => return None,
+        _ => return None,
     };
     Some(keys.iter().map(|k| (*k).to_owned()).collect())
 }
@@ -248,7 +250,7 @@ fn is_narrow(view: &ViewContext) -> bool {
 }
 
 /// How to get results, instead of an empty table.
-fn setup(model: Model<'_>) -> Value {
+pub(super) fn setup(model: Model<'_>) -> Value {
     let mut text = missing(model);
     if model.extras()["projects"] == 0 {
         text.push(
@@ -263,10 +265,31 @@ fn setup(model: Model<'_>) -> Value {
     ui::scroll(ui::text(all, None), None, None)
 }
 
+/// Whether no project has a result, so that the page says how to get them.
+pub(super) fn no_results(model: Model<'_>) -> bool {
+    model.total() == 0 && !model.loading() && !model.failed()
+}
+
+pub(super) fn header(model: Model<'_>) -> Value {
+    if no_results(model) {
+        return ui::spans(vec![json!({ "text": "no test results", "dim": true })]);
+    }
+    let mut header = ui::counts(model, &RULES);
+    if let Some(spans) = header["spans"].as_array_mut() {
+        for note in missing(model) {
+            spans.push(json!({ "text": format!("  {note}"), "dim": true }));
+        }
+    }
+    header
+}
+
 pub(super) fn render(view: &ViewContext) -> Value {
+    if ui::on_phone(view) {
+        return super::mobile::render(view);
+    }
     let model = Model::of(view);
     let gui = view.surface == Surface::Gui;
-    let none = model.total() == 0 && !model.loading() && !model.failed();
+    let none = no_results(model);
     let narrow = is_narrow(view);
     let open = ui::detail_open(view) && !none;
     let body = if none {
@@ -288,21 +311,11 @@ pub(super) fn render(view: &ViewContext) -> Value {
     } else {
         model.query().to_owned()
     };
-    let mut header = if none {
-        ui::spans(vec![json!({ "text": "no test results", "dim": true })])
-    } else {
-        ui::counts(model, &RULES)
-    };
-    if !none && let Some(spans) = header["spans"].as_array_mut() {
-        for note in missing(model) {
-            spans.push(json!({ "text": format!("  {note}"), "dim": true }));
-        }
-    }
     ui::prune(ui::with_toolbar(
         (gui && !none).then(|| toolbar(view)).flatten(),
         ui::page(ui::Page {
             item_hints: (!gui).then(|| model.focused().is_some()),
-            header: Some(header),
+            header: Some(header(model)),
             main: ui::block(Some(&ui::title(model, &extra)), body, None),
             actions: gui.then(|| actions(view)).flatten(),
             detail: open.then(|| detail(model.focused(), view.surface)),

@@ -9,7 +9,7 @@ use serde::Serialize;
 use crate::caps::Caps;
 use crate::cx::{Cx, Initiator, Mode};
 use crate::effect::Effect;
-use crate::error::PrimError;
+use crate::error::{ErrKind, PrimError};
 use crate::journal::Entry;
 
 /// What the gate needs to know about a primitive.
@@ -63,6 +63,10 @@ pub fn to_json<T: Serialize + ?Sized>(v: &T) -> Result<serde_json::Value, PrimEr
 
 /// Decides how a call proceeds. Pure: no I/O, no allocation on success.
 pub fn gate(meta: Meta<'_>, cx: &Cx) -> Result<Route, PrimError> {
+    if !cx.reach().allows(meta.caps, meta.effect) {
+        let why = cx.reach().refusal(meta.full);
+        return Err(PrimError::new(ErrKind::Denied, why));
+    }
     let missing = meta.caps - cx.grant();
     if !missing.is_empty() {
         return Err(PrimError::denied(meta.full, missing));
@@ -153,8 +157,8 @@ mod tests {
 
     use super::*;
     use crate::cx::{Caller, Source};
-    use crate::error::ErrKind;
     use crate::journal::Journal;
+    use crate::reach::Reach;
     use crate::services::Services;
 
     fn cx(grant: Caps) -> Cx {
@@ -171,6 +175,25 @@ mod tests {
             caps,
             effect,
         }
+    }
+
+    #[test]
+    fn a_limited_reach_refuses_the_preview_and_the_confirmed_call_alike() {
+        let call = meta(Caps::STORE_WRITE, Effect::Write);
+        let phone = cx(Caps::all()).with_reach(Reach::Read);
+        for cx in [phone.clone(), phone.clone().with_mode(Mode::DryRun)] {
+            let e = gate(call, &cx).unwrap_err();
+            assert_eq!(e.kind, ErrKind::Denied);
+            assert!(e.message.contains("may only read"), "{e}");
+        }
+        assert_eq!(
+            gate(meta(Caps::STORE_READ, Effect::Read), &phone).unwrap(),
+            Route::Live
+        );
+        assert_eq!(
+            gate(call, &phone.nested().unwrap()).unwrap_err().kind,
+            ErrKind::Denied
+        );
     }
 
     #[test]

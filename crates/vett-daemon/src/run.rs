@@ -15,8 +15,9 @@ use vett_store_sqlite::SqliteStore;
 use vett_system::{SystemClock, UuidV7Ids};
 use vett_vcs_git::{GitReleases, GitVcs};
 
-use crate::agent::ClaudeLocator;
+use crate::agent::InstalledAgents;
 use crate::config::{Config, ConfigError};
+use crate::devices::{DeviceService, device_app};
 use crate::error::startup_error_body;
 use crate::listener::PeerCheckedListener;
 use crate::lock::{InstanceLock, LockError};
@@ -43,6 +44,7 @@ struct Started {
     listener: UnixListener,
     socket: SocketFile,
     _models_socket: SocketFile,
+    _sessions_socket: SocketFile,
     state: AppState,
 }
 
@@ -60,6 +62,7 @@ pub async fn run(opts: RunOptions) -> anyhow::Result<()> {
         listener,
         socket,
         _models_socket,
+        _sessions_socket,
         state,
     } = started;
     tracing::info!(socket = %socket.0.display(), pid = std::process::id(), "vett daemon listening");
@@ -81,9 +84,17 @@ pub async fn run(opts: RunOptions) -> anyhow::Result<()> {
         if let Some(s) = shutdown_state.packages.get() {
             s.stop().await;
         }
+        let sessions = shutdown_state.sessions.clone();
+        let _ = tokio::task::spawn_blocking(move || sessions.stop_all()).await;
     };
 
-    let served = axum::serve(PeerCheckedListener::new(listener), crate::app(state))
+    let devices = DeviceService::new(
+        state.paths.data_dir.join("devices"),
+        device_app(state.clone()),
+    );
+    devices.start_if_enabled().await;
+    let app = crate::app(state).merge(devices.admin_routes());
+    let served = axum::serve(PeerCheckedListener::new(listener), app)
         .with_graceful_shutdown(shutdown)
         .await;
     drop(socket);
@@ -97,6 +108,16 @@ pub fn preflight(paths: &Paths) -> Result<(), ErrorBody> {
     Config::load_user(paths)
         .map_err(|e| startup_error_body(&ConfigError(format!("{e:#}")).into()))?;
     vett_store_sqlite::check_schema(&paths.db_file()).map_err(crate::error::port_body)
+}
+
+/// Serves the agent sessions' socket.
+fn start_sessions(state: &AppState, paths: &Paths) -> anyhow::Result<SocketFile> {
+    let path = paths.sessions_socket();
+    let listener = crate::models_server::bind(&path)
+        .with_context(|| format!("cannot bind {}", path.display()))?;
+    let (host, shutdown) = (state.sessions.clone(), state.shutdown.subscribe());
+    tokio::spawn(crate::sessions::serve(listener, host, shutdown));
+    Ok(SocketFile(path))
 }
 
 /// Loads the packages and serves the tab-model socket.
@@ -157,13 +178,11 @@ async fn start(paths: &Paths, packages: Arc<dyn PackageHost>) -> anyhow::Result<
         builds: store.clone(),
         reviews: store.clone(),
         state: store.clone(),
-        costs: store,
-        agent: Arc::new(ClaudeLocator {
-            configured: config.agents.claude.clone(),
-            user_settings: config.agents.claude_user_settings,
-            codex: config.agents.codex.clone(),
-        }),
-        runner: Arc::new(vett_build::LocalRunner::new()),
+        costs: store.clone(),
+        workflows: store,
+        steps: None,
+        agent: Arc::new(InstalledAgents(config.agents.clone())),
+        runner: Arc::new(runner()),
         load: Arc::new(vett_system::SysinfoLoad::new()),
         forge: Arc::new(GhForge::new(config.tools.gh.clone())),
         vcs: Arc::new(GitVcs::new(config.tools.git.clone())),
@@ -216,6 +235,7 @@ async fn start(paths: &Paths, packages: Arc<dyn PackageHost>) -> anyhow::Result<
             "recovered reviews left running by the previous daemon"
         );
     }
+    state.start_workflows().await?;
     state.start_keep_awake();
     state.start_notifications();
     state.start_task_sync();
@@ -223,8 +243,9 @@ async fn start(paths: &Paths, packages: Arc<dyn PackageHost>) -> anyhow::Result<
     state.start_worktree_gc();
     state.enable_self_restart();
     state.start_updates();
+    let sessions_socket = start_sessions(&state, paths)?;
     let models_socket = start_packages(&state, paths, packages).await?;
-    if let Err(e) = state.agent.locate() {
+    if let Err(e) = state.agent.reviewer(vett_core::agents::DEFAULT) {
         tracing::info!(%e, "agent reviews are unavailable until the agent is installed");
     }
     Ok(Started {
@@ -232,6 +253,7 @@ async fn start(paths: &Paths, packages: Arc<dyn PackageHost>) -> anyhow::Result<
         listener,
         socket,
         _models_socket: models_socket,
+        _sessions_socket: sessions_socket,
         state,
     })
 }
@@ -268,6 +290,15 @@ fn record_startup_error(paths: &Paths, e: &anyhow::Error) {
         let _ = fs::rename(&tmp, &file);
     } else {
         let _ = fs::remove_file(&tmp);
+    }
+}
+
+/// Runs builds here. A `vett` they call is this one, not another build of it.
+fn runner() -> vett_build::LocalRunner {
+    let exe = std::env::current_exe().ok();
+    match exe.as_deref().and_then(std::path::Path::parent) {
+        Some(dir) => vett_build::LocalRunner::finding(dir),
+        None => vett_build::LocalRunner::new(),
     }
 }
 

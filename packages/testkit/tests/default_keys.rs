@@ -20,7 +20,7 @@ fn packages() -> Vec<(&'static str, Declaration)> {
         ("git", declare(vett_pkg_git::package())),
         ("github", declare(vett_pkg_github::package())),
         ("rust", declare(vett_pkg_rust::package())),
-        ("settings", declare(vett_pkg_settings::Settings)),
+        ("settings", declare(vett_pkg_settings::Settings::default())),
         ("tasks", declare(vett_pkg_tasks::Tasks)),
     ]
 }
@@ -98,6 +98,7 @@ fn conflicts(packages: &[(&str, Declaration)]) -> Vec<String> {
         }
     }
 
+    out.extend(resolved.problems.iter().cloned());
     for (tab, bindings) in &resolved.tabs {
         let mut used: BTreeMap<&str, &str> = BTreeMap::new();
         let mut verbs: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
@@ -115,9 +116,6 @@ fn conflicts(packages: &[(&str, Declaration)]) -> Vec<String> {
                 None => true,
                 // Closes, or passes on to clear the selection.
                 Some(&"select_none") => matches!(name, "close" | "esc"),
-                // `[` and `]` turn views of the page; `{` and `}` still turn the tab's pages.
-                Some(&"next_page") => key == "]" && matches!(name, "page_next" | "next_panel"),
-                Some(&"prev_page") => key == "[" && matches!(name, "page_prev" | "prev_panel"),
                 // `F` focuses projects there instead.
                 Some(&"focus_projects") => key == "P" && matches!(name, "post" | "parent"),
                 // The same verb.
@@ -150,6 +148,7 @@ fn a_conflicting_default_is_found() {
         match c.name.as_str() {
             "remove" => c.keys = vec!["D".into()],
             "sync" => c.keys = vec!["n".into()],
+            "next_panel" => c.keys = vec!["]".into()],
             _ => {}
         }
     }
@@ -158,6 +157,7 @@ fn a_conflicting_default_is_found() {
         "hides vett's `D`",
         "`n` runs both",
         "`remove` is not on `x`",
+        "`action:dashboard:projects:next_panel` cannot be on `]`",
     ] {
         assert!(found.contains(expected), "{expected}: {found}");
     }
@@ -207,4 +207,46 @@ fn tasks_and_builds_start_from_the_rows_of_other_packages() {
         assert_eq!(bound.action, action);
         assert!(bound.row && bound.from.is_some(), "{bound:?}");
     }
+}
+
+/// A click on a row shows its details on every page that has some, whatever `enter` does.
+#[test]
+fn one_command_of_a_page_is_for_clicks() {
+    let mut without = Vec::new();
+    for (package, d) in packages() {
+        for tab in d.tabs.keys() {
+            let clicks: Vec<_> = d
+                .commands
+                .iter()
+                .filter(|c| c.tab == *tab && c.on_click)
+                .collect();
+            match clicks[..] {
+                [] => without.push(format!("{package}:{tab}")),
+                [c] => assert!(
+                    c.on_item && !c.keys.is_empty(),
+                    "{package}:{tab}:{}",
+                    c.name
+                ),
+                _ => panic!("{package}:{tab} has several"),
+            }
+        }
+    }
+    assert_eq!(without, Vec::<String>::new());
+}
+
+/// `ctrl+1` and `alt+1` go to tabs; a bare digit is no package's.
+#[test]
+fn no_default_key_is_a_digit() {
+    let digits: Vec<String> = packages()
+        .into_iter()
+        .flat_map(|(package, d)| {
+            let of = d.commands.into_iter().filter(|c| {
+                let digit = |k: &String| k.len() == 1 && k.as_bytes()[0].is_ascii_digit();
+                c.keys.iter().any(digit)
+            });
+            of.map(|c| format!("{package}:{}:{}", c.tab, c.name))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    assert_eq!(digits, Vec::<String>::new());
 }

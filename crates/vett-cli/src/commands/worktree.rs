@@ -137,9 +137,7 @@ async fn open(ctx: &Ctx, target: &str) -> CmdResult {
         .map_err(|e| ErrorBody::new(ErrorCode::Invalid, format!("{e:#}")))?;
     let settings = apps::settings(ctx, Some(&row.project)).await;
     let term = super::launch::choose_terminal(settings.as_ref(), &config)?;
-    let shell = std::env::var_os("SHELL")
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| PathBuf::from("/bin/sh"), PathBuf::from);
+    let shell = apps::shell(settings.as_ref())?;
     let name = dir_name(&row.path);
     let plan = vett_launch::shell_plan(Path::new(&row.path), &name, &shell, &term);
     spawn(&plan)?;
@@ -246,7 +244,7 @@ async fn launch_plain(
     let launcher = registry
         .get(&launcher_id)
         .map_err(|e| super::launch::launch_error(&e))?;
-    let env = super::launch::build_env(ctx, settings.as_ref(), &config);
+    let env = super::launch::build_env(settings.as_ref(), &config);
 
     let name = dir_name(&row.path);
     let mode = Mode::Default;
@@ -260,6 +258,7 @@ async fn launch_plain(
         effort: None,
         model: None,
         persona: None,
+        note: None,
         env,
     };
     let prepared = launcher
@@ -276,7 +275,14 @@ async fn launch_plain(
             }
         })?;
 
-    let outcome = super::launch::execute_prepared(ctx, prepared).await?;
+    let to = vett_view::Hosting {
+        sessions: ctx.client.sessions(),
+        title: dir_name(&row.path),
+        task: None,
+        project: Some(row.project.clone()),
+        windows: true,
+    };
+    let (outcome, session) = super::launch::execute_prepared(ctx, prepared, to).await?;
     if ctx.json {
         output::print_json(&serde_json::json!({
             "path": row.path,
@@ -284,6 +290,7 @@ async fn launch_plain(
             "target": outcome.target,
             "terminal": outcome.target,
             "pid": outcome.pid,
+            "session": session,
         }));
     } else {
         out!(

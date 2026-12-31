@@ -7,9 +7,11 @@
 //!
 //! The only GUI: `vett-gui` (and `vett gui`) starts it.
 
+#[cfg(not(target_os = "android"))]
 pub mod app;
+pub mod cards;
 pub mod component;
-mod focus;
+pub mod focus;
 pub mod format;
 pub mod keys;
 pub mod launch;
@@ -26,6 +28,7 @@ use vett_paths::Paths;
 use vett_protocol::Surface;
 
 /// Runs the scripted shell's window.
+#[cfg(not(target_os = "android"))]
 pub fn run(paths: Paths, client: vett_client::Client) -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -42,15 +45,21 @@ pub fn run(paths: Paths, client: vett_client::Client) -> eframe::Result {
         Box::new(move |cc| {
             crate::theme::apply(&cc.egui_ctx);
             let (remote, events) = vett_view::Remote::new(client.clone(), Surface::Gui);
+            let sessions = client.sessions();
+            // Not one that starts the daemon: the session does that, once.
+            let asking = vett_client::Client::new(paths.socket());
             let factory = session::host_factory(remote.clone());
             let bridge = session::spawn(
                 cc.egui_ctx.clone(),
-                paths.models_socket(),
+                (paths.models_socket(), paths.data_dir.join("launchers")),
                 factory,
                 Some(client),
                 Some((remote, events)),
             );
-            Ok(Box::new(app::ScriptedApp::new(bridge)))
+            let mut app = app::ScriptedApp::new(bridge);
+            app.follow_agents(&cc.egui_ctx, sessions);
+            app.follow_workflows(&cc.egui_ctx, asking);
+            Ok(Box::new(app))
         }),
     )
 }

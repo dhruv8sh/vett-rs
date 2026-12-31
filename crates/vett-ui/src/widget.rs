@@ -146,6 +146,9 @@ pub fn title(model: Model<'_>, extra: &str) -> String {
     t
 }
 
+/// What [`counts`] says when no rule counts a row.
+pub const NOTHING_NEEDED: &str = "nothing needs attention";
+
 /// Rule counts as spans, `rules` being `(name, label, tone)`.
 pub fn counts(model: Model<'_>, rules: &[(&str, &str, &str)]) -> Value {
     let mut out = Vec::new();
@@ -164,11 +167,33 @@ pub fn counts(model: Model<'_>, rules: &[(&str, &str, &str)]) -> Value {
         } else if model.loading() {
             "loading…"
         } else {
-            "nothing needs attention"
+            NOTHING_NEEDED
         };
         out.push(json!({ "text": what, "dim": true }));
     }
     spans(out)
+}
+
+/// [`counts`], then what is missing from the rows: the summary's `notes`, a list of texts. A
+/// list that lacks a repository must not read as that repository having nothing.
+pub fn counts_noted(model: Model<'_>, rules: &[(&str, &str, &str)]) -> Value {
+    let mut line = counts(model, rules);
+    let notes = model.extras()["notes"].as_array();
+    let notes: Vec<String> = notes.into_iter().flatten().map(crate::s).collect();
+    if let (Some(first), Some(spans)) = (notes.first(), line["spans"].as_array_mut()) {
+        // Not "nothing needs you": that is not known.
+        if rules.iter().all(|(rule, ..)| model.rule_count(rule) == 0) {
+            spans.clear();
+        } else {
+            spans.push(json!({ "text": "  " }));
+        }
+        let more = match notes.len() - 1 {
+            0 => String::new(),
+            n => format!(" (and {n} more)"),
+        };
+        spans.push(json!({ "text": format!("{first}{more}"), "tone": "warning" }));
+    }
+    line
 }
 
 /// One sub-page of [`tabs`].
@@ -243,7 +268,12 @@ pub fn button(label: &str, effect: Value) -> Value {
     json!({ "type": "button", "label": label, "effect": effect })
 }
 
-/// Desktop only.
+/// Desktop only: a filter that is `on` or off, a check box that runs `effect` when clicked.
+pub fn filter(label: &str, on: bool, effect: Value) -> Value {
+    json!({ "type": "button", "label": label, "effect": effect, "checked": on })
+}
+
+/// Desktop only: a button that opens `url` in the browser.
 pub fn link(label: impl Into<String>, url: impl Into<String>) -> Value {
     json!({ "type": "link", "text": label.into(), "url": url.into() })
 }
@@ -262,10 +292,15 @@ pub fn master_detail(main: Value, detail: Option<Value>, dir: &str, ratio: f64) 
 }
 
 /// `pane` with the highlighted item's `actions` (a [`toolbar`]) inside it: under its title,
-/// or at its foot.
+/// or at its foot. What other packages add for the item comes first in it.
 pub fn with_actions(pane: Value, actions: Option<Value>, foot: bool) -> Value {
     let Some(actions) = actions else {
         return pane;
+    };
+    let actions = if actions["type"] == "row" {
+        crate::merge(actions, json!({ "item": true }))
+    } else {
+        actions
     };
     let boxed = pane["type"] == "block";
     let inner = if boxed {

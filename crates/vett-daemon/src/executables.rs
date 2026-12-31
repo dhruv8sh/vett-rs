@@ -88,6 +88,7 @@ impl Backend for Daemon {
             Mode::Live
         })
         .with_trace(context.trace())
+        .with_reach(context.reach())
         .with_depth(context.depth())
         .map_err(|e| Error::new(e.kind.as_str(), e.message.to_string()))?;
         // A primitive without arguments wants `null`; packages may well send `{}`, and the
@@ -286,7 +287,7 @@ impl PackageHost for ExecutableHost {
             Arc::downgrade(runtime),
             notices,
         ));
-        tokio::spawn(announce_projects(
+        tokio::spawn(announce(
             Arc::downgrade(&self.daemon),
             state.bus.subscribe(),
         ));
@@ -299,29 +300,29 @@ impl PackageHost for ExecutableHost {
     }
 }
 
-/// Tells the apps when projects or focus groups changed.
-async fn announce_projects(
-    daemon: Weak<Daemon>,
-    mut events: broadcast::Receiver<vett_core::event::Event>,
-) {
+/// Tells the apps when projects, focus groups or what they say of the daemon changed.
+async fn announce(daemon: Weak<Daemon>, mut events: broadcast::Receiver<vett_core::event::Event>) {
     use vett_core::event::EventKind as K;
     loop {
-        match events.recv().await {
-            Ok(e)
-                if !matches!(
-                    e.kind,
-                    K::ProjectRegistered | K::ProjectRemoved | K::FocusGroupsChanged
-                ) =>
-            {
-                continue;
+        let changed: &[PackageNotice] = match events.recv().await {
+            Ok(e) => match e.kind {
+                K::ProjectRegistered | K::ProjectRemoved | K::FocusGroupsChanged => {
+                    &[PackageNotice::Projects]
+                }
+                K::UpdateAvailable | K::Updated | K::KeepAwakeChanged => &[PackageNotice::Status],
+                _ => continue,
+            },
+            Err(broadcast::error::RecvError::Lagged(_)) => {
+                &[PackageNotice::Projects, PackageNotice::Status]
             }
-            Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
             Err(broadcast::error::RecvError::Closed) => return,
-        }
+        };
         let Some(daemon) = daemon.upgrade() else {
             return;
         };
-        let _ = daemon.notices.send(PackageNotice::Projects);
+        for notice in changed {
+            let _ = daemon.notices.send(notice.clone());
+        }
     }
 }
 
@@ -372,7 +373,7 @@ struct Generation {
 /// How `vett-host` carries `opts`: whoever built them already did the confirming.
 fn call_context(host: &HostContext, opts: CallOpts) -> Context {
     let trace = opts.trace.unwrap_or_else(|| host.journal.new_trace());
-    Context::for_call(opts.initiator, opts.mode == Mode::DryRun, trace)
+    Context::for_call(opts.initiator, opts.mode == Mode::DryRun, trace).with_reach(opts.reach)
 }
 
 impl Generation {

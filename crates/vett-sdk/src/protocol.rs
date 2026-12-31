@@ -75,9 +75,11 @@ impl std::error::Error for Error {}
 pub enum Surface {
     Tui,
     Gui,
+    /// A phone, drawn with egui as the desktop is, but narrow, touched and without keys.
+    Mobile,
 }
 
-/// The area to draw in: cells in the terminal, logical pixels on the desktop.
+/// The area to draw in: cells in the terminal, logical pixels on the desktop and a phone.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Size {
     pub width: f32,
@@ -333,6 +335,10 @@ pub struct Command {
     /// Acts on the highlighted row rather than the tab as a whole.
     #[serde(default)]
     pub on_item: bool,
+    /// Shows or hides the highlighted row's details (`state.detail`): a click on a row runs
+    /// it. One command of a tab, with a key.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_click: bool,
     /// What it applies to, the middle of `package:context:name`. Empty: `row` for an
     /// [`Command::on_item`] command, else `page`. A second tab of a package needs its own
     /// names (`run`, `runs`), and `detail` means the open detail pane.
@@ -360,6 +366,13 @@ impl Command {
     /// Its name in the package's actions, `context:name`.
     pub fn id(&self) -> String {
         format!("{}:{}", self.context(), self.name)
+    }
+
+    /// See [`Command::on_click`].
+    #[must_use]
+    pub fn clicked(mut self) -> Self {
+        self.on_click = true;
+        self
     }
 
     #[must_use]

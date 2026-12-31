@@ -185,7 +185,7 @@ struct Slot {
 }
 
 /// The review agent when a project's profile names none.
-pub const DEFAULT_PROVIDER: &str = "claude";
+pub const DEFAULT_PROVIDER: &str = crate::agents::DEFAULT;
 
 /// The setting that limits concurrent agent runs, globally and per project.
 pub const MAX_CONCURRENT: &str = "agent.max_concurrent";
@@ -945,14 +945,28 @@ impl ReviewService {
 
     /// Checks the start's overrides like the settings they override.
     async fn check_override(&self, project: ProjectId, over: &ProfileOverride) -> CoreResult<()> {
-        self.settings
+        let profile = self
+            .settings
             .profile(Some(project), AgentClass::Review)
-            .await?
-            .with(AgentClass::Review, over)
-            .map_err(|message| CoreError::Invalid {
-                message,
-                hint: None,
-            })?;
+            .await?;
+        let own = profile.agent.clone();
+        let asked =
+            profile
+                .with(AgentClass::Review, over)
+                .map_err(|message| CoreError::Invalid {
+                    message,
+                    hint: None,
+                })?;
+        // A queued review does not remember its agent: it runs on the project's.
+        if asked.agent != own {
+            return Err(CoreError::Invalid {
+                message: format!(
+                    "this project's reviews run on `{own}`, not `{}`",
+                    asked.agent
+                ),
+                hint: Some("change the project's `agent.review.agent` setting".to_string()),
+            });
+        }
         Ok(())
     }
 
@@ -1322,7 +1336,10 @@ impl ReviewService {
                 }
             },
         };
+        // As its limit is counted: the project's own agent, which a start cannot change.
+        let limits = self.project_limits(run.project, &mut HashMap::new()).await;
         let spec = ReviewSpec {
+            agent: limits.provider,
             model: run.model.clone(),
             max_comments: usize::try_from(max_comments).unwrap_or(1).max(1),
             cwd: worktree.clone(),

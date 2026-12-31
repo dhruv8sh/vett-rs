@@ -19,11 +19,12 @@ use vett_api::{
     PackageCommandReq, PackageEffectDto, PackageNotice, PackageOutcomeDto, PackageSourceReq,
     PackagesDto, UiDto, routes,
 };
-use vett_engine::ErrKind;
+use vett_engine::{ErrKind, Reach};
 use vett_host::files::{RootConfig, theme};
 use vett_host::{Context, Error, Host};
 use vett_sdk::protocol::{FrameRequest, ViewContext};
 
+use crate::devices::Asker;
 use crate::error::ApiError;
 use crate::executables::ExecutableHost;
 use crate::extract::ApiJson;
@@ -150,28 +151,33 @@ async fn source(
 
 async fn render(
     State(s): State<AppState>,
+    Asker(reach): Asker,
     ApiJson(view): ApiJson<ViewContext>,
 ) -> Result<Json<Value>, ApiError> {
     let host = host(&s)?;
-    let tree = host.render(view, Context::hook()).await;
+    let tree = host.render(view, Context::hook().with_reach(reach)).await;
     tree.map(Json).map_err(api_error)
 }
 
 async fn frame(
     State(s): State<AppState>,
+    Asker(reach): Asker,
     ApiJson(req): ApiJson<FrameRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let host = host(&s)?;
-    let reply = host.frame(req, Context::hook()).await;
+    let reply = host.frame(req, Context::hook().with_reach(reach)).await;
     reply.map(Json).map_err(api_error)
 }
 
 async fn command(
     State(s): State<AppState>,
+    Asker(reach): Asker,
     ApiJson(req): ApiJson<PackageCommandReq>,
 ) -> Result<Json<PackageOutcomeDto>, ApiError> {
     let host = host(&s)?;
-    let context = Context::person().with_confirmed(req.confirmed);
+    let context = Context::person()
+        .with_reach(reach)
+        .with_confirmed(req.confirmed);
     let result = host
         .command(req.command, req.args, req.view, context.clone())
         .await;
@@ -180,10 +186,13 @@ async fn command(
 
 async fn action_result(
     State(s): State<AppState>,
+    Asker(reach): Asker,
     ApiJson(req): ApiJson<PackageActionResultReq>,
 ) -> Result<Json<PackageOutcomeDto>, ApiError> {
     let host = host(&s)?;
-    let context = Context::person().with_confirmed(req.confirmed);
+    let context = Context::person()
+        .with_reach(reach)
+        .with_confirmed(req.confirmed);
     let result = host
         .action_result(req.view, req.result, context.clone())
         .await;
@@ -192,10 +201,12 @@ async fn action_result(
 
 async fn action(
     State(s): State<AppState>,
+    Asker(reach): Asker,
     ApiJson(req): ApiJson<PackageActionReq>,
 ) -> Result<Json<PackageOutcomeDto>, ApiError> {
     let host = host(&s)?;
     let context = Context::person()
+        .with_reach(reach)
         .with_confirmed(req.confirmed)
         .with_dry_run(req.dry_run);
     let result = host
@@ -207,10 +218,13 @@ async fn action(
 /// A bound key: the answer says what the parameters came to, for the confirmation.
 async fn act(
     State(s): State<AppState>,
+    Asker(reach): Asker,
     ApiJson(req): ApiJson<PackageActReq>,
 ) -> Result<Json<PackageOutcomeDto>, ApiError> {
     let host = host(&s)?;
-    let context = Context::person().with_confirmed(req.confirmed);
+    let context = Context::person()
+        .with_reach(reach)
+        .with_confirmed(req.confirmed);
     let done = host
         .act(
             &req.action,
@@ -233,6 +247,7 @@ async fn act(
 
 async fn events(
     State(s): State<AppState>,
+    Asker(reach): Asker,
 ) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, ApiError> {
     let host = host(&s)?;
     let notices = BroadcastStream::new(executables(&s)?.notices()).map(move |n| {
@@ -240,6 +255,10 @@ async fn events(
         let n = n.unwrap_or_else(|_| PackageNotice::Changed {
             generation: host.status().generation,
         });
+        // Pages a package opens open at the computer, once.
+        if reach != Reach::Everything && matches!(n, PackageNotice::Open { .. }) {
+            return None;
+        }
         Event::default().json_data(&n).ok()
     });
     let stopping = s.shutdown_requested();

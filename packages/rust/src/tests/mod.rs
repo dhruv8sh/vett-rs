@@ -6,6 +6,7 @@
 
 mod config;
 mod junit;
+mod mobile;
 mod model;
 mod view;
 

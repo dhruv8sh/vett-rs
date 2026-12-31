@@ -28,6 +28,7 @@ pub mod milestones;
 pub mod reviews;
 pub mod system;
 pub mod tasks;
+pub mod workflows;
 pub mod worktrees;
 
 /// Every domain's primitives.
@@ -40,6 +41,7 @@ pub const DOMAINS: &[&[PrimitiveDef]] = &[
     reviews::PRIMITIVES,
     system::PRIMITIVES,
     tasks::PRIMITIVES,
+    workflows::PRIMITIVES,
     worktrees::PRIMITIVES,
 ];
 
@@ -53,6 +55,7 @@ const DOMAIN_COVERAGE: &[&[(&str, Coverage)]] = &[
     reviews::COVERAGE,
     system::COVERAGE,
     tasks::COVERAGE,
+    workflows::COVERAGE,
     worktrees::COVERAGE,
 ];
 

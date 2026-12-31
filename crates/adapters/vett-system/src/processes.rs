@@ -9,6 +9,7 @@ use percent_encoding::percent_decode_str;
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
 use vett_core::Timestamp;
 use vett_core::agent::AgentProcess;
+use vett_core::agents::{self, AgentInfo, ProcessSignature};
 use vett_core::error::PortError;
 use vett_core::ports::Processes;
 
@@ -95,93 +96,29 @@ fn is_vscode_extension_spawned(ancestors: &[&ProcInfo]) -> bool {
     false
 }
 
-/// How one agent CLI's processes are recognised: the table that makes session detection
-/// adapter-driven. An agent adapter adds its row here; the launcher name is the agent's name.
-pub struct AgentSignature {
-    /// The launcher name sessions get (the agent's name, e.g. `claude`).
-    pub launcher: &'static str,
-    /// The launcher name when a VS Code extension spawned it; `None`: same as `launcher`.
-    pub vscode_launcher: Option<&'static str>,
-    /// Process names of the native binary.
-    pub names: &'static [&'static str],
-    /// Interpreters the CLI may run under (`node`, `python3`, ...).
-    pub interpreters: &'static [&'static str],
-    /// Under an interpreter: an argument whose file name is one of these...
-    pub scripts: &'static [&'static str],
-    /// ...or that ends with one of these.
-    pub script_suffixes: &'static [&'static str],
-}
-
-impl AgentSignature {
-    fn matches(&self, p: &ProcInfo) -> bool {
-        if self.names.contains(&p.name.as_str()) {
-            return true;
-        }
-        self.interpreters.contains(&p.name.as_str())
-            && p.cmd.iter().skip(1).any(|arg| {
-                file_name(arg)
-                    .and_then(OsStr::to_str)
-                    .is_some_and(|f| self.scripts.contains(&f))
-                    || self.script_suffixes.iter().any(|s| arg.ends_with(s))
-            })
+fn is_agent(signature: &ProcessSignature, p: &ProcInfo) -> bool {
+    if signature.names.contains(&p.name.as_str()) {
+        return true;
     }
+    signature.interpreters.contains(&p.name.as_str())
+        && p.cmd.iter().skip(1).any(|arg| {
+            file_name(arg)
+                .and_then(OsStr::to_str)
+                .is_some_and(|f| signature.scripts.contains(&f))
+                || signature.script_suffixes.iter().any(|s| arg.ends_with(s))
+        })
 }
 
-const PYTHON: &[&str] = &["python", "python3"];
-
-/// Every agent CLI vett recognises, tried in order.
-pub const AGENT_SIGNATURES: &[AgentSignature] = &[
-    AgentSignature {
-        launcher: "claude",
-        vscode_launcher: Some("vscode-claude"),
-        names: &["claude"],
-        interpreters: &["node"],
-        scripts: &["claude"],
-        script_suffixes: &["claude-code/cli.js"],
-    },
-    AgentSignature {
-        launcher: "codex",
-        vscode_launcher: Some("vscode-codex"),
-        names: &["codex", "codex-app-server"],
-        interpreters: &["node"],
-        scripts: &["codex"],
-        script_suffixes: &["codex/bin/codex.js"],
-    },
-    AgentSignature {
-        launcher: "gemini",
-        vscode_launcher: None,
-        names: &["gemini"],
-        interpreters: &["node"],
-        scripts: &["gemini"],
-        script_suffixes: &["@google/gemini-cli/dist/index.js"],
-    },
-    AgentSignature {
-        launcher: "opencode",
-        vscode_launcher: None,
-        names: &["opencode"],
-        interpreters: &["node", "bun"],
-        scripts: &["opencode"],
-        script_suffixes: &[],
-    },
-    AgentSignature {
-        launcher: "aider",
-        vscode_launcher: None,
-        names: &["aider"],
-        interpreters: PYTHON,
-        scripts: &["aider"],
-        script_suffixes: &[],
-    },
-];
-
-impl ProcessMatcher for AgentSignature {
+/// Sessions get the agent's name, or its VS Code launcher's when an extension spawned it.
+impl ProcessMatcher for AgentInfo {
     fn match_proc(&self, proc: &ProcInfo, ancestors: &[&ProcInfo]) -> Option<MatchedSession> {
-        if !self.matches(proc) {
+        if !is_agent(&self.process, proc) {
             return None;
         }
         let cwd = proc.cwd.clone()?;
-        let launcher = match self.vscode_launcher {
+        let launcher = match self.process.vscode_launcher {
             Some(vscode) if is_vscode_extension_spawned(ancestors) => vscode,
-            _ => self.launcher,
+            _ => self.name,
         };
         Some(MatchedSession {
             launcher,
@@ -204,9 +141,9 @@ fn vscode_folder_uri(proc: &ProcInfo) -> Option<PathBuf> {
     })
 }
 
-/// Default process matchers tried in order for agent processes: one per agent signature.
+/// Default process matchers tried in order for agent processes: one per agent of the catalog.
 pub fn default_matchers() -> Vec<&'static dyn ProcessMatcher> {
-    AGENT_SIGNATURES
+    agents::CATALOG
         .iter()
         .map(|s| s as &'static dyn ProcessMatcher)
         .collect()

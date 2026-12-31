@@ -5,6 +5,7 @@ mod build;
 mod config;
 mod cost;
 pub mod daemon;
+mod device;
 mod doctor;
 mod events;
 mod gh;
@@ -25,11 +26,13 @@ mod review;
 mod review_guide;
 mod run;
 mod selection_args;
+mod session;
 pub mod setup;
 mod status;
 mod task;
 mod tui;
 pub mod update;
+pub mod workflow;
 mod worktree;
 
 pub use selection_args::SelectionArgs;
@@ -47,7 +50,7 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
     let check_version = !matches!(
         command,
         Command::Daemon(_)
-            | Command::Stop
+            | Command::Stop { .. }
             | Command::Tui
             | Command::Gui(_)
             | Command::Update(_)
@@ -55,11 +58,11 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
     );
     let result = match command {
         Command::Daemon(args) => daemon::run(&ctx, args).await,
-        Command::Stop => {
+        Command::Stop { force } => {
             daemon::run(
                 &ctx,
                 crate::cli::DaemonArgs {
-                    command: Some(crate::cli::DaemonCommand::Stop),
+                    command: Some(crate::cli::DaemonCommand::Stop { force }),
                     detach: false,
                 },
             )
@@ -75,6 +78,8 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
         Command::Doctor(args) => doctor::run(&ctx, args).await,
         Command::Task { command } => task::run(&ctx, command).await,
         Command::Worktree { command } => worktree::run(&ctx, command).await,
+        Command::Session { command } => session::run(&ctx, command).await,
+        Command::Workflow { command } => workflow::run(&ctx, command).await,
         Command::Branch { command } => branch::run(&ctx, command).await,
         Command::Build { command } => build::run(&ctx, command).await,
         Command::Config { command } => config::run(&ctx, command).await,
@@ -87,12 +92,15 @@ pub async fn dispatch(json: bool, command: Command) -> CmdResult {
         Command::Cost(args) => cost::run(&ctx, args).await,
         Command::Gh { command } => gh::run(&ctx, command).await,
         Command::Notify { command } => notify::run(&ctx, command).await,
+        Command::Device { command } => device::run(&ctx, command).await,
         Command::Update(args) => update::run(&ctx, args).await,
         Command::Run(args) => run::run(&ctx, args).await,
         Command::Journal(args) => journal::run(&ctx, args).await,
         Command::Tui => tui::run(&ctx).await,
         Command::Gui(args) => gui::run(&ctx, args).await,
-        Command::Completions { .. } => unreachable!("main prints completions before dispatch"),
+        Command::Completions { .. } | Command::WorkflowStep { .. } => {
+            unreachable!("main does these before dispatch")
+        }
     };
     if check_version {
         crate::version::check(&ctx).await;

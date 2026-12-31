@@ -307,21 +307,21 @@ fn has_display() -> bool {
 }
 
 fn probe_tools(lookup: impl Fn(&str) -> Option<String>) -> Vec<ToolStatus> {
-    const SPEC: [(&str, bool, &str); 5] = [
+    let agents = vett_core::agents::usable().map(|a| (a.name, false, a.install_url));
+    [
         ("git", true, "https://git-scm.com/downloads"),
         ("gh", false, "https://cli.github.com"),
-        ("claude", false, "https://claude.com/claude-code"),
-        ("codex", false, "https://github.com/openai/codex"),
-        ("mise", false, "https://mise.jdx.dev"),
-    ];
-    SPEC.iter()
-        .map(|&(name, required, install_url)| ToolStatus {
-            name,
-            required,
-            path: lookup(name),
-            install_url,
-        })
-        .collect()
+    ]
+    .into_iter()
+    .chain(agents)
+    .chain([("mise", false, "https://mise.jdx.dev")])
+    .map(|(name, required, install_url)| ToolStatus {
+        name,
+        required,
+        path: lookup(name),
+        install_url,
+    })
+    .collect()
 }
 
 async fn check_gh_auth() -> bool {

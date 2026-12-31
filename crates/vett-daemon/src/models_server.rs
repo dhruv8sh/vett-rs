@@ -3,21 +3,26 @@
 //!
 //! A session starts with `hello`; the server answers `welcome`, the catalogue and the
 //! diagnostics. `subscribe` sends the tab's snapshot, then every delta; a subscriber that
-//! falls behind gets a fresh snapshot instead of a gap. Actions and confirmations run
-//! concurrently and answer by request id. A package reload resends the catalogue and
+//! falls behind gets a fresh snapshot instead of a gap. Until the tab was fetched for this
+//! session its snapshot is empty, at revision 0 (loading): what an earlier session left may
+//! be long out of date. Once it was, its rows stay while it is fetched again. Actions and confirmations run
+//! concurrently and answer by request id. The catalogue is that of the surface `hello` named:
+//! `mobile.ron` arranges a phone's. A package reload resends the catalogue and
 //! diagnostics and a snapshot for every subscribed tab.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::UnixListener;
 use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
+use vett_engine::Reach;
 use vett_protocol::framing::{LineDecoder, encode_line};
 use vett_protocol::{
-    ClientMsg, ErrorCode, PROTOCOL_VERSION, ProtocolError, ServerMsg, SessionId, TabId, Welcome,
+    ClientMsg, ErrorCode, ModelSnapshot, PROTOCOL_VERSION, ProtocolError, ServerMsg, SessionId,
+    Surface, TabId, Welcome,
 };
 
 use crate::packages::PackageRuntime;
@@ -52,7 +57,7 @@ pub async fn serve(
                         Ok(c) if c.uid() == uid => {
                             let id = SessionId(format!("s{next}"));
                             next += 1;
-                            tokio::spawn(session(stream, runtime.clone(), id, shutdown.clone()));
+                            tokio::spawn(session(stream, runtime.clone(), id, Reach::Everything, shutdown.clone()));
                         }
                         Ok(c) => tracing::warn!(uid = c.uid(), "rejected model client from another user"),
                         Err(e) => tracing::warn!(%e, "peer credential check failed"),
@@ -82,16 +87,61 @@ fn error(code: ErrorCode, message: impl Into<String>, tab: Option<TabId>) -> Ser
     })
 }
 
-/// Forwards a tab's deltas; on lag, sends a fresh snapshot and carries on.
-fn forward(runtime: &Arc<PackageRuntime>, tab: TabId, out: Out) -> Option<JoinHandle<()>> {
+/// The tabs fetched since a session began, whose rows it may show.
+#[derive(Clone, Default)]
+struct Fetched(Arc<Mutex<HashSet<TabId>>>);
+
+impl Fetched {
+    fn has(&self, tab: &TabId) -> bool {
+        let tabs = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        tabs.contains(tab)
+    }
+
+    fn add(&self, tab: TabId) {
+        let mut tabs = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        tabs.insert(tab);
+    }
+}
+
+/// Forwards a tab's deltas; on lag, sends a fresh snapshot and carries on. A tab not in
+/// `fetched` is loading until its next refresh ends, well or not.
+fn forward(
+    runtime: &Arc<PackageRuntime>,
+    tab: TabId,
+    out: Out,
+    fetched: Fetched,
+) -> Option<JoinHandle<()>> {
     let models = runtime.loaded().models.clone();
     let (snap, mut rx) = models.subscribe(&tab).ok()?;
-    if !send(&out, ServerMsg::Snapshot(snap)) {
+    let wait = !fetched.has(&tab);
+    let first = if wait {
+        ModelSnapshot {
+            columns: snap.columns,
+            ..ModelSnapshot::empty(tab.clone())
+        }
+    } else {
+        snap
+    };
+    if !send(&out, ServerMsg::Snapshot(first)) {
         return None;
     }
     // What the snapshot shows may be old (nobody watched the tab): refresh it now.
     runtime.schedule(tab.clone());
     Some(tokio::spawn(async move {
+        if wait {
+            // Every refresh publishes one delta, also when nothing changed or it failed.
+            if let Err(broadcast::error::RecvError::Closed) = rx.recv().await {
+                return;
+            }
+            let Ok((snap, again)) = models.subscribe(&tab) else {
+                return;
+            };
+            rx = again;
+            fetched.add(tab.clone());
+            if !send(&out, ServerMsg::Snapshot(snap)) {
+                return;
+            }
+        }
         loop {
             match rx.recv().await {
                 Ok(d) => {
@@ -114,33 +164,40 @@ fn forward(runtime: &Arc<PackageRuntime>, tab: TabId, out: Out) -> Option<JoinHa
     }))
 }
 
-fn hello_messages(runtime: &PackageRuntime, id: SessionId) -> Vec<ServerMsg> {
+fn hello_messages(runtime: &PackageRuntime, id: SessionId, surface: &Surface) -> Vec<ServerMsg> {
     vec![
         ServerMsg::Welcome(Welcome {
             version: PROTOCOL_VERSION,
             session: id,
             capabilities: vec!["actions".into(), "confirm".into()],
         }),
-        ServerMsg::Catalogue(runtime.loaded().models.catalogue()),
+        ServerMsg::Catalogue(runtime.loaded().models.catalogue_for(surface)),
         ServerMsg::Diagnostics {
             diagnostics: runtime.diagnostics(),
         },
     ]
 }
 
-async fn session(
-    stream: UnixStream,
+/// One client's session on `stream`. With less than [`Reach::Everything`] (a paired
+/// device's) its actions are held to that, and the daemon's own events stay here.
+pub(crate) async fn session<S>(
+    stream: S,
     runtime: Arc<PackageRuntime>,
     id: SessionId,
+    reach: Reach,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
-) {
-    let (mut rd, mut wr) = stream.into_split();
+) where
+    S: AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (mut rd, mut wr) = tokio::io::split(stream);
     let (out, mut outbox) = mpsc::channel::<ServerMsg>(OUTBOX);
     let writer = tokio::spawn(async move {
         while let Some(msg) = outbox.recv().await {
             match encode_line(&msg, MAX_LINE) {
                 Ok(line) => {
-                    if wr.write_all(&line).await.is_err() {
+                    let sent = wr.write_all(&line).await;
+                    // Over TLS a written line may still sit in a buffer.
+                    if sent.is_err() || wr.flush().await.is_err() {
                         return;
                     }
                 }
@@ -150,8 +207,10 @@ async fn session(
     });
     let mut dec = LineDecoder::new(MAX_LINE);
     let mut buf = vec![0u8; 64 << 10];
-    let mut greeted = false;
+    // Whose session it is, once it said so.
+    let mut surface: Option<Surface> = None;
     let mut subs: HashMap<TabId, JoinHandle<()>> = HashMap::new();
+    let fetched = Fetched::default();
     let mut generation = runtime.generation();
     let mut events = runtime.events();
     'session: loop {
@@ -164,7 +223,7 @@ async fn session(
                         Ok(m) => m,
                         Err(e) => { send(&out, error(ErrorCode::BadRequest, e.to_string(), None)); continue; }
                     };
-                    if !greeted {
+                    let Some(surface) = &surface else {
                         let ClientMsg::Hello(h) = msg else {
                             send(&out, error(ErrorCode::HandshakeRequired, "send `hello` first", None));
                             continue;
@@ -173,22 +232,22 @@ async fn session(
                             send(&out, error(ErrorCode::IncompatibleVersion, e.to_string(), None));
                             break 'session;
                         }
-                        greeted = true;
-                        for m in hello_messages(&runtime, id.clone()) { send(&out, m); }
+                        for m in hello_messages(&runtime, id.clone(), &h.client.surface) { send(&out, m); }
+                        surface = Some(h.client.surface);
                         continue;
-                    }
-                    if !handle(msg, &runtime, &out, &mut subs) { break 'session; }
+                    };
+                    if !handle(msg, &runtime, (surface, reach), &out, (&mut subs, &fetched)) { break 'session; }
                 }
             }
             r = generation.changed() => {
                 if r.is_err() { break; }
-                if greeted {
-                    send(&out, ServerMsg::Catalogue(runtime.loaded().models.catalogue()));
+                if let Some(surface) = &surface {
+                    send(&out, ServerMsg::Catalogue(runtime.loaded().models.catalogue_for(surface)));
                     send(&out, ServerMsg::Diagnostics { diagnostics: runtime.diagnostics() });
                     let tabs: Vec<TabId> = subs.keys().cloned().collect();
                     for tab in tabs {
                         if let Some(old) = subs.remove(&tab) { old.abort(); }
-                        match forward(&runtime, tab.clone(), out.clone()) {
+                        match forward(&runtime, tab.clone(), out.clone(), fetched.clone()) {
                             Some(h) => { subs.insert(tab, h); }
                             None => { send(&out, error(ErrorCode::UnknownTab, format!("tab `{tab}` is gone after a reload"), Some(tab))); }
                         }
@@ -196,7 +255,7 @@ async fn session(
                 }
             }
             e = events.recv() => match e {
-                Ok(m) => if greeted && !send(&out, m) { break },
+                Ok(m) => if surface.is_some() && reach == Reach::Everything && !send(&out, m) { break },
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
                 Err(broadcast::error::RecvError::Closed) => break,
             },
@@ -218,8 +277,9 @@ async fn session(
 fn handle(
     msg: ClientMsg,
     runtime: &Arc<PackageRuntime>,
+    (surface, reach): (&Surface, Reach),
     out: &Out,
-    subs: &mut HashMap<TabId, JoinHandle<()>>,
+    (subs, fetched): (&mut HashMap<TabId, JoinHandle<()>>, &Fetched),
 ) -> bool {
     match msg {
         ClientMsg::Hello(_) => {
@@ -232,10 +292,10 @@ fn handle(
             if let Some(old) = subs.remove(&tab) {
                 old.abort();
             }
-            if let Some(h) = forward(runtime, tab.clone(), out.clone()) {
+            if let Some(h) = forward(runtime, tab.clone(), out.clone(), fetched.clone()) {
                 subs.insert(tab, h);
             } else {
-                let known = runtime.loaded().models.catalogue().tabs;
+                let known = runtime.loaded().models.catalogue_for(surface).tabs;
                 let hint = vett_engine::suggest::hint(vett_engine::suggest::suggest(
                     &tab.0,
                     known.iter().map(|t| t.id.0.as_str()),
@@ -269,7 +329,7 @@ fn handle(
             let models = runtime.loaded().models.clone();
             let out = out.clone();
             tokio::spawn(async move {
-                let r = models.action(req).await;
+                let r = models.action_within(req, reach).await;
                 send(&out, ServerMsg::ActionResponse(r));
             });
         }
@@ -277,7 +337,7 @@ fn handle(
             let models = runtime.loaded().models.clone();
             let out = out.clone();
             tokio::spawn(async move {
-                let r = models.confirm(c).await;
+                let r = models.confirm_within(c, reach).await;
                 send(&out, ServerMsg::ActionResponse(r));
             });
         }

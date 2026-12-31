@@ -9,6 +9,7 @@
 
 mod host;
 mod manifest;
+mod phone;
 mod screen;
 mod states;
 

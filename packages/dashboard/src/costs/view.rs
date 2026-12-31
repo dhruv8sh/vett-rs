@@ -1,4 +1,4 @@
-//! Both surfaces' views and keys: the table of one grouping beside the total, the daily cap
+//! The terminal's and the desktop's views, and every surface's keys and details: the table of one grouping beside the total, the daily cap
 //! and the cost of each day.
 
 use serde_json::{Value, json};
@@ -9,7 +9,7 @@ use vett_ui::{
 };
 
 use super::TAB;
-use super::model::{GROUPS, MONTH, PERIODS, money, percent};
+use super::model::{GROUPS, MONTH, PERIODS, calls, digits, money, percent};
 use crate::view::Day;
 
 /// The components: the cost of the last days, and what turns the table to the focus.
@@ -78,9 +78,9 @@ pub(crate) fn commands() -> Vec<Command> {
 
 /// The grouping and period the query picks.
 #[derive(Clone, Copy)]
-struct Pick {
-    by: &'static str,
-    since: &'static str,
+pub(crate) struct Pick {
+    pub by: &'static str,
+    pub since: &'static str,
 }
 
 /// The one of `values` that `query` names with `key`; `None` without one or with several.
@@ -93,7 +93,7 @@ fn named(query: &str, key: &str, values: &[&'static str]) -> Option<&'static str
 }
 
 /// What `query` shows, when that is one grouping of one period and scope.
-fn pick(query: &str) -> Option<Pick> {
+pub(crate) fn pick(query: &str) -> Option<Pick> {
     if query.split_whitespace().any(|t| t == "OR") {
         return None;
     }
@@ -110,7 +110,7 @@ fn rest(query: &str) -> Vec<&str> {
     query.split_whitespace().filter(|t| !own(t)).collect()
 }
 
-fn focus(model: Model<'_>) -> Vec<&str> {
+pub(crate) fn focus(model: Model<'_>) -> Vec<&str> {
     let names = model.0["focus"].as_array();
     names
         .into_iter()
@@ -148,7 +148,7 @@ pub(crate) fn follow(view: &ViewContext) -> Option<String> {
     turned.then(|| query(model, pick.by, pick.since, &rest(now)))
 }
 
-fn period(since: &str) -> &'static str {
+pub(crate) fn period(since: &str) -> &'static str {
     match since {
         "today" => "today",
         "24h" => "last 24 hours",
@@ -188,7 +188,7 @@ fn cap(model: Model<'_>) -> &Value {
 }
 
 /// The setting behind [`cap`], on the Settings page.
-fn cap_setting(model: Model<'_>) -> Value {
+pub(crate) fn cap_setting(model: Model<'_>) -> Value {
     let scope = match (cap(model)["scope"].as_str(), &focus(model)[..]) {
         (Some("project"), [one]) if one.contains(char::is_whitespace) => format!("\"{one}\""),
         (Some("project"), [one]) => (*one).to_owned(),
@@ -272,7 +272,7 @@ fn cap_pair(model: Model<'_>) -> Value {
     }
 }
 
-fn facts(model: Model<'_>, pick: Option<Pick>) -> Vec<Value> {
+pub(crate) fn facts(model: Model<'_>, pick: Option<Pick>) -> Vec<Value> {
     let focus = focus(model);
     let mut out = Vec::new();
     if !focus.is_empty() {
@@ -281,10 +281,7 @@ fn facts(model: Model<'_>, pick: Option<Pick>) -> Vec<Value> {
     if let Some(p) = pick {
         let text = total(model, p.since).map_or_else(
             || "unknown".to_owned(),
-            |(calls, usd)| {
-                let calls_are = if calls == 1 { "call" } else { "calls" };
-                format!("{} for {} {calls_are}", money(usd), digits(calls))
-            },
+            |(n, usd)| format!("{} for {}", money(usd), calls(n)),
         );
         out.push(pair("total", format!("{text}, {}", period(p.since)), None));
     }
@@ -300,7 +297,7 @@ fn facts(model: Model<'_>, pick: Option<Pick>) -> Vec<Value> {
 }
 
 /// Why there are no days to draw, or the component that draws them.
-fn chart(view: &ViewContext) -> Value {
+pub(crate) fn chart(view: &ViewContext) -> Value {
     let model = Model::of(view);
     let focus = focus(model);
     let unread = model.extras()["daily"]["unread"].as_array();
@@ -323,17 +320,17 @@ fn chart(view: &ViewContext) -> Value {
         return nothing(format!("no agent cost in the last {} days", days.len()));
     }
     let drawn = ui::component(DAYS, &[]);
-    if view.surface == Surface::Gui {
+    if view.surface != Surface::Tui {
         return ui::merge(drawn, json!({ "height": crate::gui::COST }));
     }
     drawn
 }
 
-fn chart_title(view: &ViewContext) -> String {
+pub(crate) fn chart_title(view: &ViewContext) -> String {
     format!("Cost by day, last {} days", span(view))
 }
 
-fn note(model: Model<'_>) -> Option<Value> {
+pub(crate) fn note(model: Model<'_>) -> Option<Value> {
     let note = model.extras()["note"].as_str()?;
     let text = ui::text(format!("Not counted: {note}"), Some("muted"));
     Some(ui::merge(text, json!({ "wrap": true })))
@@ -368,7 +365,8 @@ fn columns(model: Model<'_>, by: &str) -> Vec<String> {
     out
 }
 
-fn empty_text(model: Model<'_>, since: &str) -> String {
+pub(crate) fn empty_text(view: &ViewContext, since: &str) -> String {
+    let model = Model::of(view);
     if model.total() == 0 {
         return "no agent calls in 30 days: start a review to see its cost".to_owned();
     }
@@ -377,6 +375,9 @@ fn empty_text(model: Model<'_>, since: &str) -> String {
     }
     match since {
         MONTH => "no agent calls in the last 30 days".to_owned(),
+        // A phone's toolbar says how to change it.
+        "today" if ui::on_phone(view) => "no agent calls today".to_owned(),
+        _ if ui::on_phone(view) => format!("no agent calls in the {}", period(since)),
         "today" => "no agent calls today: p shows a longer period".to_owned(),
         _ => format!(
             "no agent calls in the {}: p shows another period",
@@ -385,20 +386,33 @@ fn empty_text(model: Model<'_>, since: &str) -> String {
     }
 }
 
+/// What shows in place of the rows while the query is not one to show.
+pub(crate) fn instead(view: &ViewContext, pick: Option<Pick>) -> Option<Value> {
+    let model = Model::of(view);
+    // The table is what says that it loads, or why it could not.
+    if model.loading() || model.failed() {
+        return None;
+    }
+    if follow(view).is_some() {
+        return Some(ui::component(FOLLOW, &[]));
+    }
+    // Rows of several groupings under each other would count every call again.
+    pick.is_none().then(|| {
+        nothing(if ui::on_phone(view) {
+            "pick what to group by and a period"
+        } else {
+            "the query must name one by:, since: and scope:; l sets them"
+        })
+    })
+}
+
 fn table(view: &ViewContext, pick: Option<Pick>) -> Value {
     let model = Model::of(view);
     let gui = view.surface == Surface::Gui;
-    // The table is what says that it loads, or why it could not.
-    let known = !model.loading() && !model.failed();
-    if known && follow(view).is_some() {
-        return block(Some("Costs"), ui::component(FOLLOW, &[]), None);
+    if let Some(text) = instead(view, pick) {
+        return block(Some("Costs"), text, None);
     }
     let Some(p) = pick else {
-        if known {
-            // Rows of several groupings under each other would count every call again.
-            let text = "the query must name one by:, since: and scope:; l sets them";
-            return block(Some("Costs"), nothing(text), None);
-        }
         return block(
             Some("Costs"),
             ui::table("no agent calls", TableOpts::default()),
@@ -406,7 +420,7 @@ fn table(view: &ViewContext, pick: Option<Pick>) -> Value {
         );
     };
     let table = ui::table(
-        &empty_text(model, p.since),
+        &empty_text(view, p.since),
         TableOpts {
             columns: Some(columns(model, p.by)),
             align: gui.then_some("left"),
@@ -440,48 +454,50 @@ fn switches(pick: Option<Pick>) -> Value {
     ui::spans(out)
 }
 
-/// The same as buttons, and the way to the cap (desktop).
-fn toolbar(view: &ViewContext, pick: Option<Pick>) -> Option<Value> {
+/// What to pick from: a label, whether it is the one shown, and the effect that shows it.
+type Choices = Vec<(String, bool, Value)>;
+
+/// The groupings and the periods.
+pub(crate) fn choices(view: &ViewContext, pick: Option<Pick>) -> (Choices, Choices) {
     let model = Model::of(view);
     let (by, since) = pick.map_or(DEFAULT, |p| (p.by, p.since));
     let kept = rest(model.query());
-    let choice = |label: String, on: bool, query: String| {
-        let mut b = button(&label, json!({ "query": query }));
+    let groups = GROUPS.iter().map(|g| {
+        let on = pick.is_some_and(|p| p.by == *g);
+        let query = query(model, g, since, &[]);
+        ((*g).to_owned(), on, json!({ "query": query }))
+    });
+    let periods = PERIODS.iter().map(|p| {
+        let on = pick.is_some_and(|now| now.since == *p);
+        let mut label = period(p).to_owned();
+        label[..1].make_ascii_uppercase();
+        let query = query(model, by, p, &kept);
+        (label, on, json!({ "query": query }))
+    });
+    (groups.collect(), periods.collect())
+}
+
+/// The same as buttons, and the way to the cap (desktop).
+fn toolbar(view: &ViewContext, pick: Option<Pick>) -> Option<Value> {
+    let choice = |label: &str, on: bool, effect: Value| {
+        let mut b = button(label, effect);
         if on {
             b["variant"] = json!("primary");
         }
         b
     };
-    let mut items: Vec<Value> = GROUPS
-        .iter()
-        .map(|g| {
-            let on = pick.is_some_and(|p| p.by == *g);
-            choice(format!("By {g}"), on, query(model, g, since, &[]))
-        })
+    let (groups, periods) = choices(view, pick);
+    let groups = groups.into_iter();
+    let mut items: Vec<Value> = groups
+        .map(|(g, on, effect)| choice(&format!("By {g}"), on, effect))
         .collect();
-    items.extend(PERIODS.iter().map(|p| {
-        let on = pick.is_some_and(|now| now.since == *p);
-        let mut label = period(p).to_owned();
-        label[..1].make_ascii_uppercase();
-        choice(label, on, query(model, by, p, &kept))
-    }));
-    items.push(button("Daily cap…", cap_setting(model)));
+    let periods = periods.into_iter();
+    items.extend(periods.map(|(label, on, effect)| choice(&label, on, effect)));
+    items.push(button("Daily cap…", cap_setting(Model::of(view))));
     ui::toolbar(items)
 }
 
-fn digits(n: u64) -> String {
-    let plain = n.to_string();
-    let mut out = String::new();
-    for (i, c) in plain.chars().enumerate() {
-        if i > 0 && (plain.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(c);
-    }
-    out
-}
-
-fn detail(r: &Value) -> Value {
+pub(crate) fn detail(r: &Value) -> Value {
     let by = s(&r["by"]);
     let mut pairs = vec![pair(&by, s(&r[&by]), None)];
     if by != "project" {

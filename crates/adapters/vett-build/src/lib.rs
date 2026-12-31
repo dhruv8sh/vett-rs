@@ -1,9 +1,10 @@
 //! Runs build commands locally: `sh -c` in a new process group, output appended to a log file.
 
+use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::process::ExitStatusExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,12 +25,35 @@ pub use ssh::{SshHost, SshRemoteRunner};
 pub const KILL_GRACE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Default, Clone)]
-pub struct LocalRunner;
+pub struct LocalRunner {
+    /// The search path of the commands; none: this process's.
+    path: Option<OsString>,
+}
 
 impl LocalRunner {
     pub fn new() -> Self {
-        Self
+        Self::default()
     }
+
+    /// Commands that call programs in `dir` find those, also when this process's search path
+    /// lacks it. One that has it stays as it is.
+    #[must_use]
+    pub fn finding(dir: &Path) -> Self {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        Self {
+            path: with(dir, &path),
+        }
+    }
+}
+
+/// `path` with `dir` first; `None`: it is in it.
+fn with(dir: &Path, path: &OsStr) -> Option<OsString> {
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(path).collect();
+    if dirs.iter().any(|d| d == dir) {
+        return None;
+    }
+    dirs.insert(0, dir.to_owned());
+    std::env::join_paths(dirs).ok()
 }
 
 pub(crate) fn signal_group(pgid: Option<Pid>, signal: Signal) {
@@ -75,7 +99,11 @@ impl BuildRunner for LocalRunner {
         let err = out
             .try_clone()
             .map_err(|e| PortError::internal(format!("cannot open {}: {e}", log.display())))?;
-        let mut child = tokio::process::Command::new("sh")
+        let mut sh = tokio::process::Command::new("sh");
+        if let Some(path) = &self.path {
+            sh.env("PATH", path);
+        }
+        let mut child = sh
             .arg("-c")
             .arg(command)
             .current_dir(cwd)
@@ -123,5 +151,18 @@ impl BuildRunner for LocalRunner {
             cancel: Box::new(move || trigger.notify_one()),
             done,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_directory_is_put_first_unless_the_path_has_it() {
+        let path = OsStr::new("/usr/bin:/bin");
+        assert_eq!(with(Path::new("/bin"), path), None);
+        let own = with(Path::new("/opt/vett"), path);
+        assert_eq!(own.as_deref(), Some(OsStr::new("/opt/vett:/usr/bin:/bin")));
     }
 }

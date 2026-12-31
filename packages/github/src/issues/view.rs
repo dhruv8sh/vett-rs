@@ -1,15 +1,18 @@
 //! Both surfaces' views and keys.
 
 use serde_json::{Value, json};
+use vett_sdk::Host;
 use vett_sdk::protocol::{Command, Error, Surface, ViewContext};
 use vett_ui::{
-    Model, Page, TableOpts, ViewState, block, button, copy, counts, detail_open, dismiss,
-    draft_wizard, empty, field_spec, form, kv, link, merge, nothing, notify, on_row, open,
-    open_url, page, pair, prune, s, table, title, toolbar, v, with_toolbar,
+    Model, Page, TableOpts, ViewState, block, button, copy, detail_open, dismiss, draft_wizard,
+    empty, field_spec, form, group_menu, link, merge, nothing, notify, on_one, on_phone, on_row,
+    on_rows, open, open_url, page, pair, prune, s, sort_menu, table, title, toolbar, v,
+    with_toolbar,
 };
 
-use super::TAB;
-use crate::{milestones, prs};
+use super::{TAB, mobile};
+use crate::filters::{self, Filter};
+use crate::{issue_text, milestones, prs, tasks};
 
 /// The wizard showing a drafted issue.
 pub(crate) const CONFIRM: &str = "new_confirm";
@@ -26,13 +29,69 @@ const FILTERS: [(&str, &str, &[&str], &str); 3] = [
     ("blocked", "is:blocked", &["is:ready"], "Blocked"),
 ];
 
+/// What the rows can be put under: what it is called, its field.
+const GROUPS: [(&str, &str); 6] = [
+    ("Project", "project"),
+    ("Milestone", "milestone"),
+    ("Assignee", "assignees"),
+    ("Author", "author"),
+    ("Work", "work"),
+    ("Board status", "status"),
+];
+
+/// The orders to choose from: what it is called, its `sort:`.
+const ORDERS: [(&str, &str); 8] = [
+    ("Recently updated", "updated-desc"),
+    ("Longest untouched", "updated-asc"),
+    ("Highest number", "number-desc"),
+    ("Lowest number", "number-asc"),
+    ("Title", "title-asc"),
+    ("Project", "project-asc"),
+    ("Author", "author-asc"),
+    ("Milestone", "milestone-asc"),
+];
+
+/// The filters with a list of values.
+pub(super) const MENUS: [Filter; 5] = [
+    Filter {
+        label: "Assignee",
+        field: "assignees",
+        words: &["assignee", "assignees"],
+        names: &[],
+    },
+    Filter {
+        label: "Author",
+        field: "author",
+        words: &["author", "by"],
+        names: &[],
+    },
+    Filter {
+        label: "Label",
+        field: "labels",
+        words: &["label", "labels"],
+        names: &[],
+    },
+    Filter {
+        label: "Milestone",
+        field: "milestone",
+        words: &["milestone"],
+        names: &[],
+    },
+    Filter {
+        label: "Status",
+        field: "status",
+        words: &["status"],
+        names: &[],
+    },
+];
+
 /// Command, key, short name, help, and whether it acts on the highlighted issue.
 const KEYS: [(&str, &str, &str, &str, bool); 14] = [
     (
         "inspect",
         "enter",
         "inspect",
-        "show or hide the issue's details: parent, blockers and what it blocks",
+        "open the issue: description, comments, parent and blockers; again closes it",
         true,
     ),
     (
@@ -127,6 +186,7 @@ pub(crate) fn commands() -> Vec<Command> {
         .map(|(name, key, short, help, on_item)| {
             vett_ui::command(TAB, name, key, short, help, *on_item)
         })
+        .chain([tasks::key(TAB)])
         .collect()
 }
 
@@ -137,6 +197,19 @@ fn cell(r: &Value, key: &str) -> String {
 /// `owner/name#12`.
 fn reference(r: &Value) -> String {
     format!("{}#{}", cell(r, "repo"), cell(r, "number"))
+}
+
+/// The issue the query asks for, as going to one does (`repo:o/web number:12`), when it is not
+/// among the open ones: its name and where it is.
+fn elsewhere(model: Model<'_>) -> Option<(String, String)> {
+    if model.loading() || !model.rows().is_empty() {
+        return None;
+    }
+    let word = |key: &str| model.query().split(' ').find_map(|w| w.strip_prefix(key));
+    let (repo, number) = (word("repo:")?, word("number:")?);
+    number.parse::<u64>().ok()?;
+    let url = format!("https://github.com/{repo}/issues/{number}");
+    Some((format!("{repo}#{number}"), url))
 }
 
 // ---------------------------------------------------------------- filters
@@ -166,40 +239,46 @@ fn filter(view: &ViewContext, name: &str) -> Option<Value> {
 
 // ---------------------------------------------------------------- panes
 
-/// What the last load could not get.
-fn notes(model: Model<'_>) -> Vec<String> {
-    let notes = model.extras()["notes"].as_array();
-    notes.into_iter().flatten().map(s).collect()
-}
-
 /// The counts, then what is missing from the rows.
-fn header(model: Model<'_>) -> Value {
-    let mut line = counts(model, &RULES);
-    let notes = notes(model);
-    if let (Some(first), Some(spans)) = (notes.first(), line["spans"].as_array_mut()) {
-        if RULES.iter().all(|(rule, ..)| model.rule_count(rule) == 0) {
-            spans.clear();
-        } else {
-            spans.push(json!({ "text": "  " }));
-        }
-        let more = match notes.len() - 1 {
-            0 => String::new(),
-            n => format!(" (and {n} more)"),
-        };
-        spans.push(json!({ "text": format!("{first}{more}"), "tone": "warning" }));
-    }
-    line
+pub(super) fn header(model: Model<'_>) -> Value {
+    vett_ui::counts_noted(model, &RULES)
 }
 
-fn empty_text(model: Model<'_>) -> String {
+pub(super) fn empty_text(view: &ViewContext) -> String {
+    let model = Model::of(view);
     let query = model.query();
+    let phone = on_phone(view);
+    let rest = |key: &str, tick: &str, what: &str| {
+        if phone {
+            format!("untick {tick} for {what}")
+        } else {
+            format!("{key} shows {what}")
+        }
+    };
+    if let Some((issue, _)) = elsewhere(model) {
+        let how = if view.surface == Surface::Tui {
+            "o opens it"
+        } else {
+            "open it"
+        };
+        return format!("{issue} is not among the open issues: {how} on GitHub");
+    }
     if model.total() > 0 {
         return if has(query, "is:ready") {
-            "nothing here is ready to start: s shows the rest".to_owned()
+            format!(
+                "nothing here is ready to start: {}",
+                rest("s", "Ready to start", "the rest")
+            )
         } else if has(query, "is:blocked") {
-            "nothing here is blocked: b shows the rest".to_owned()
+            format!(
+                "nothing here is blocked: {}",
+                rest("b", "Blocked", "the rest")
+            )
         } else if has(query, "is:mine") {
-            "no open issues assigned to you: a shows everyone's".to_owned()
+            format!(
+                "no open issues assigned to you: {}",
+                rest("a", "Mine", "everyone's")
+            )
         } else {
             vett_ui::empty_text(model, "")
         };
@@ -208,7 +287,8 @@ fn empty_text(model: Model<'_>) -> String {
         return "no GitHub repository yet: add a project with one on the Project List tab"
             .to_owned();
     }
-    "no open issues: n creates one".to_owned()
+    let new = if phone { "New issue" } else { "n" };
+    format!("no open issues: {new} creates one")
 }
 
 /// The columns that fit. The detail pane shows the rest.
@@ -254,7 +334,7 @@ fn work(r: &Value) -> (&'static str, Option<&'static str>) {
     }
 }
 
-fn detail(view: &ViewContext) -> Value {
+pub(super) fn detail(view: &ViewContext) -> Value {
     let Some(r) = Model::of(view).focused() else {
         return block(Some("Issue"), nothing("no issue selected"), None);
     };
@@ -280,10 +360,11 @@ fn detail(view: &ViewContext) -> Value {
         pair("labels", or("labels", "none"), None),
         pair("board", or("status", "not on a board"), None),
         pair("PRs", cell(r, "prs"), None),
+        pair("task", cell(r, "task"), None),
         pair("author", cell(r, "author"), None),
         pair("URL", cell(r, "url"), None),
     ]);
-    block(Some(&format!("Issue {}", reference(r))), kv(pairs), None)
+    issue_text::pane(view, r, &format!("Issue {}", reference(r)), pairs)
 }
 
 // ---------------------------------------------------------------- wizards
@@ -321,35 +402,36 @@ fn new_issue(model: Model<'_>) -> Value {
             json!({ "options": projects, "value": projects.first(), "required": true }),
         ),
         text("title", "title (empty: the agent drafts the issue)"),
-        text("description", "what is it about"),
-        text("labels", "labels"),
+        field_spec("description", "what is it about", "area", json!({})),
+        text("labels", milestones::LABELS),
         text("milestone", "milestone"),
     ];
     let form = form("new", fields, "Create issue", "new", None);
     block(Some("New issue"), form, None)
 }
 
-fn wizard(view: &ViewContext) -> Option<Value> {
+pub(super) fn wizard(view: &ViewContext) -> Option<Value> {
     let model = Model::of(view);
     let state = ViewState::of(view);
     let mode = state.mode()?;
     if mode == "new" {
         return Some(new_issue(model));
     }
-    let r = target(model)?;
+    let r = match model.target() {
+        Some(r) => r,
+        None if matches!(mode, "comment" | "blocker") || model.action_rows().is_empty() => {
+            return None;
+        }
+        None => &Value::Null,
+    };
     let (fields, label) = match mode {
         "assign" => (prs::assign_fields(), "Assign"),
         "comment" => (prs::comment_fields(), "Post comment"),
         _ => milestones::item_fields(r, mode)?,
     };
-    let n = model.action_rows().len();
-    let what = if n > 1 {
-        format!("{n} issues")
-    } else {
-        reference(r)
-    };
+    let what = model.about(reference, "issue");
     let now = |key: &str| {
-        if n > 1 || empty(&r[key]) {
+        if empty(&r[key]) {
             String::new()
         } else {
             format!(": {}", cell(r, key))
@@ -370,25 +452,14 @@ fn wizard(view: &ViewContext) -> Option<Value> {
     ))
 }
 
-/// The issue a form is about: the one selected, else the highlighted one.
-fn target(model: Model<'_>) -> Option<&Value> {
-    match model.selected().as_slice() {
-        [id] => model.row(id),
-        _ => None,
-    }
-    .or_else(|| model.focused())
-}
-
 /// Opens the wizard `mode`, which takes one issue or every selected one.
-fn open_form(view: &ViewContext, mode: &str) -> Value {
-    let model = Model::of(view);
-    let Some(r) = target(model) else {
-        return notify("no issue selected");
-    };
-    if matches!(mode, "comment" | "blocker") && model.action_rows().len() > 1 {
-        return notify(format!("{mode} takes one issue: esc clears the selection"));
+pub(super) fn open_form(view: &ViewContext, mode: &str) -> Value {
+    let opens = |r: &Value| open(view, mode, values(r, mode));
+    if matches!(mode, "comment" | "blocker") {
+        on_one(view, "issue", opens)
+    } else {
+        on_rows(view, "issue", opens)
     }
-    open(view, mode, values(r, mode))
 }
 
 /// The prefill of the wizard `mode`.
@@ -396,48 +467,85 @@ fn values(r: &Value, mode: &str) -> Value {
     match mode {
         "milestone" => json!({ "milestone": cell(r, "milestone") }),
         "parent" => json!({ "parent": cell(r, "parent") }),
-        "blocker" => json!({ "blocked": true }),
-        _ => json!({}),
+        "blocker" => json!({ "by": "", "blocked": true }),
+        "comment" => json!({ "body": "" }),
+        "assign" => json!({ "add": "" }),
+        _ => json!({ "edit": "" }),
     }
 }
 
 // ---------------------------------------------------------------- pages
 
-/// What the highlighted issue can do (desktop).
-fn actions(view: &ViewContext) -> Option<Value> {
-    let r = Model::of(view).focused()?;
-    let opens = |label: &str, mode: &str| button(label, open_form(view, mode));
-    toolbar(vec![
-        opens("Comment…", "comment"),
-        opens("Assign…", "assign"),
-        opens("Set milestone…", "milestone"),
-        opens("Edit labels…", "labels"),
-        opens("Set parent…", "parent"),
-        opens("Edit blockers…", "blocker"),
-        button("Copy URL", copy(&cell(r, "url"))),
-        link("Open on GitHub", cell(r, "url")),
-    ])
+/// Opens the form of a new issue, or says why there is none.
+fn open_new(view: &ViewContext) -> Value {
+    if Model::of(view).extras()["projects"] == json!([]) {
+        return notify(empty_text(view));
+    }
+    let empty = json!({ "title": "", "description": "", "labels": "", "milestone": "" });
+    open(view, "new", empty)
 }
 
-/// A new issue and the quick filters (desktop).
-fn tools(view: &ViewContext) -> Option<Value> {
+/// The form with the issue an agent drafted.
+pub(super) fn drafted(view: &ViewContext) -> Option<Value> {
+    draft_wizard(view, CONFIRM, "The drafted issue", "Create issue", "new")
+}
+
+/// What the highlighted issue can do (desktop and phone).
+pub(super) fn actions(view: &ViewContext) -> Vec<Value> {
+    let Some(r) = Model::of(view).focused() else {
+        return Vec::new();
+    };
+    let opens = |label: &str, mode: &str| button(label, open_form(view, mode));
+    let mut items = Vec::new();
+    if !issue_text::shown(view, detail_open(view)) {
+        let load = json!({ "action": issue_text::ACTION, "rows": [r["id"]] });
+        items.push(merge(
+            button("Show description", load),
+            json!({ "variant": "primary" }),
+        ));
+    }
+    if !(on_phone(view) && mobile::others_selected(view)) {
+        items.extend([
+            opens("Comment…", "comment"),
+            opens("Assign…", "assign"),
+            opens("Set milestone…", "milestone"),
+            opens("Edit labels…", "labels"),
+            opens("Set parent…", "parent"),
+            opens("Edit blockers…", "blocker"),
+        ]);
+    }
+    items.extend(tasks::go(r));
+    items.extend([
+        button("Copy URL", copy(&cell(r, "url"))),
+        link("Open on GitHub", cell(r, "url")),
+    ]);
+    items
+}
+
+/// A new issue and the quick filters (desktop and phone).
+pub(super) fn tools(view: &ViewContext) -> Vec<Value> {
     let query = Model::of(view).query();
     let mut items = vec![merge(
-        button("New issue…", open(view, "new", json!({}))),
+        button("New issue…", open_new(view)),
         json!({ "variant": "primary" }),
     )];
+    if let Some((issue, url)) = elsewhere(Model::of(view)) {
+        items.push(link(format!("Open {issue} on GitHub"), url));
+    }
     items.extend(FILTERS.iter().map(|(_, term, instead, label)| {
-        let label = if has(query, term) {
-            format!("✔ {label}")
-        } else {
-            (*label).to_owned()
-        };
-        button(&label, json!({ "query": toggled(query, term, instead) }))
+        let effect = json!({ "query": toggled(query, term, instead) });
+        vett_ui::filter(label, has(query, term), effect)
     }));
-    toolbar(items)
+    items.push(group_menu(view, &GROUPS));
+    items.push(sort_menu(view, &ORDERS));
+    items.extend(filters::menus(view, &MENUS));
+    items
 }
 
 pub(crate) fn render(view: &ViewContext) -> Value {
+    if on_phone(view) {
+        return mobile::render(view);
+    }
     let model = Model::of(view);
     let gui = view.surface == Surface::Gui;
     let opts = TableOpts {
@@ -449,38 +557,38 @@ pub(crate) fn render(view: &ViewContext) -> Value {
         header: Some(header(model)),
         main: block(
             Some(&title(model, model.query())),
-            table(&empty_text(model), opts),
+            table(&empty_text(view), opts),
             None,
         ),
         detail: detail_open(view).then(|| detail(view)),
-        actions: gui.then(|| actions(view)).flatten(),
-        wizard: draft_wizard(view, CONFIRM, "The drafted issue", "Create issue", "new")
-            .or_else(|| wizard(view)),
+        // Text wants more room than facts.
+        ratio: issue_text::shown(view, detail_open(view)).then_some(0.5),
+        actions: gui.then(|| toolbar(actions(view))).flatten(),
+        wizard: drafted(view).or_else(|| wizard(view)),
         item_hints: (!gui).then(|| model.focused().is_some()),
         ..Page::default()
     });
-    let top = gui.then(|| tools(view)).flatten();
+    let top = gui.then(|| toolbar(tools(view))).flatten();
     prune(with_toolbar(top, body))
 }
 
 // ---------------------------------------------------------------- keys
 
-pub(crate) fn command(name: &str, view: &ViewContext) -> Result<Value, Error> {
+pub(crate) fn command(host: &Host, name: &str, view: &ViewContext) -> Result<Value, Error> {
     if let Some(effects) = filter(view, name) {
         return Ok(effects);
     }
     let on_issue = |f: &dyn Fn(&Value) -> Value| on_row(view, "issue", f);
     Ok(prune(match name {
-        "inspect" => ViewState::of(view).set(json!({ "detail": !detail_open(view) })),
+        "inspect" => issue_text::inspect(host, view, detail_open(view))?,
         "close" => dismiss(view, detail_open(view)),
-        "open" => on_issue(&|r| open_url(&cell(r, "url"))),
+        "open" => match elsewhere(Model::of(view)) {
+            Some((_, url)) => open_url(&url),
+            None => on_issue(&|r| open_url(&cell(r, "url"))),
+        },
+        "task" => on_issue(&tasks::show),
         "copy_url" => on_issue(&|r| copy(&cell(r, "url"))),
-        "new" => {
-            if Model::of(view).extras()["projects"] == json!([]) {
-                return Ok(notify(empty_text(Model::of(view))));
-            }
-            open(view, "new", json!({}))
-        }
+        "new" => open_new(view),
         "labels" | "milestone" | "assign" | "comment" | "blocker" | "parent" => {
             open_form(view, name)
         }

@@ -3,12 +3,14 @@
 use serde_json::{Value, json};
 use vett_sdk::protocol::{Command, Surface, ViewContext};
 use vett_ui::{
-    self as ui, Model, Page, TableOpts, ViewState, button, command, kv, merge, notify, on_row,
-    pair, s, text,
+    self as ui, Model, Page, TableOpts, ViewState, button, command, merge, notify, on_row, pair, s,
+    text,
 };
 
 use super::TAB;
+use super::mobile;
 use super::shown::{self, Shown};
+use crate::{issue_text, tasks};
 
 /// The component with the columns.
 pub(super) const COLUMNS: &str = "columns";
@@ -26,7 +28,7 @@ pub(super) fn commands() -> Vec<Command> {
             "inspect",
             "enter",
             "inspect",
-            "show or hide the item's details",
+            "open the item: description, comments and blockers; again closes it",
             true,
         ),
         c(
@@ -74,18 +76,19 @@ pub(super) fn commands() -> Vec<Command> {
             "switch between columns and a table",
             false,
         ),
+        tasks::key(TAB),
     ]
 }
 
 /// Whether the page is a table: as chosen, else on a narrow terminal.
-fn as_table(view: &ViewContext) -> bool {
+pub(super) fn as_table(view: &ViewContext) -> bool {
     ViewState::of(view)
         .bool("table")
         .unwrap_or(view.surface == Surface::Tui && view.size.width < NARROW)
 }
 
 /// Closed until asked for: the columns want the width.
-fn detail_shown(view: &ViewContext) -> bool {
+pub(super) fn detail_shown(view: &ViewContext) -> bool {
     ViewState::of(view).bool("detail").unwrap_or(false)
 }
 
@@ -132,7 +135,7 @@ pub(super) fn move_to(view: &ViewContext, row: &Value, status: &str) -> Value {
 }
 
 /// The status before or after that of `row`.
-fn neighbour(view: &ViewContext, row: &Value, on: bool) -> Option<String> {
+pub(super) fn neighbour(view: &ViewContext, row: &Value, on: bool) -> Option<String> {
     let statuses = shown::statuses(shown::board(view)?);
     let now = s(&row["status"]);
     let to = match statuses.iter().position(|x| *x == now) {
@@ -219,19 +222,24 @@ pub(super) fn action_result(view: &ViewContext, result: &Value) -> Value {
     }
 }
 
-fn close(view: &ViewContext) -> Value {
+/// Whether there is a failure, or a move that is not answered, to put away.
+pub(super) fn stuck(view: &ViewContext) -> bool {
     let state = ViewState::of(view);
-    let stuck = ["failed", "moving"].iter().any(|k| match state.get(k) {
+    ["failed", "moving"].iter().any(|k| match state.get(k) {
         Value::Object(m) => !m.is_empty(),
         other => !other.is_null(),
-    });
-    if state.mode().is_none() && stuck {
+    })
+}
+
+pub(super) fn close(view: &ViewContext) -> Value {
+    let state = ViewState::of(view);
+    if state.mode().is_none() && stuck(view) {
         return json!({ "state": state.with(json!({}), &["failed", "moving"]) });
     }
     ui::dismiss(view, detail_shown(view))
 }
 
-fn choose(view: &ViewContext) -> Value {
+pub(super) fn choose(view: &ViewContext) -> Value {
     let about = Model::of(view).extras();
     match shown::choices(about).len() {
         0 => notify("no view to choose: vett reads the table views of a board"),
@@ -249,18 +257,36 @@ fn now(view: &ViewContext) -> Option<String> {
         .map(|c| c.label)
 }
 
+/// A click on the card of item `id`: highlights it and opens it, or closes it when it is the
+/// highlighted one and open. As a click on a table's row does.
+pub(super) fn clicked(view: &ViewContext, id: &str) -> Value {
+    let on = Model::of(view).focused().is_some_and(|r| s(&r["id"]) == id);
+    let then = if on && issue_text::shown(view, detail_shown(view)) {
+        ViewState::of(view).set(json!({ "detail": false }))
+    } else {
+        json!({ "action": issue_text::ACTION, "rows": [id] })
+    };
+    ui::merge(ui::highlight(id), then)
+}
+
+/// The table in place of the columns, or the columns again.
+pub(super) fn other_layout(view: &ViewContext) -> Value {
+    ViewState::of(view).set(json!({ "table": !as_table(view) }))
+}
+
 pub(super) fn run_command(name: &str, view: &ViewContext) -> Option<Value> {
-    let state = ViewState::of(view);
     let beside = |right: bool| {
         if as_table(view) {
             return ui::pass();
+        }
+        if ui::on_phone(view) {
+            return mobile::beside(view, right);
         }
         let shown = Shown::of(view);
         let to = shown.as_ref().and_then(|b| b.beside(right));
         to.map_or(json!({}), ui::highlight)
     };
     Some(ui::prune(match name {
-        "inspect" => state.set(json!({ "detail": !detail_shown(view) })),
         "close" => close(view),
         "column_prev" => beside(false),
         "column_next" => beside(true),
@@ -268,8 +294,9 @@ pub(super) fn run_command(name: &str, view: &ViewContext) -> Option<Value> {
         "move_on" => step(view, true),
         "open" => on_row(view, "item", |r| ui::open_url(&s(&r["url"]))),
         "copy_url" => on_row(view, "item", |r| ui::copy(&s(&r["url"]))),
+        "task" => on_row(view, "item", tasks::show),
         "view" => choose(view),
-        "layout" => state.set(json!({ "table": !as_table(view) })),
+        "layout" => other_layout(view),
         _ => return None,
     }))
 }
@@ -277,7 +304,7 @@ pub(super) fn run_command(name: &str, view: &ViewContext) -> Option<Value> {
 // ---------------------------------------------------------------- drawing
 
 /// What an empty table says.
-fn nothing_there(view: &ViewContext) -> String {
+pub(super) fn nothing_there(view: &ViewContext) -> String {
     let about = Model::of(view).extras();
     let Some(board) = shown::board(view) else {
         let repos = about["repos"].as_array().map_or(0, Vec::len);
@@ -289,13 +316,20 @@ fn nothing_there(view: &ViewContext) -> String {
     };
     let label = s(&board["label"]);
     match shown::view_of(board) {
-        Some(v) => format!("no issues in the view {v} of {label}: v shows another view"),
+        Some(v) => {
+            let key = if ui::on_phone(view) {
+                "Choose view"
+            } else {
+                "v"
+            };
+            format!("no issues in the view {v} of {label}: {key} shows another view")
+        }
         None => format!("{label} has no table view, the only kind vett reads: add one on GitHub"),
     }
 }
 
 /// The line above the items: what is wrong, else what to know.
-fn header(view: &ViewContext) -> Value {
+pub(super) fn header(view: &ViewContext) -> Value {
     let (model, state) = (Model::of(view), ViewState::of(view));
     let about = model.extras();
     if model.failed() {
@@ -336,7 +370,7 @@ fn header(view: &ViewContext) -> Value {
     }
 }
 
-fn detail(view: &ViewContext) -> Value {
+pub(super) fn detail(view: &ViewContext) -> Value {
     let Some(r) = Model::of(view).focused() else {
         return ui::block(Some("Item"), ui::nothing("no item selected"), None);
     };
@@ -352,7 +386,7 @@ fn detail(view: &ViewContext) -> Value {
     } else {
         format!("#{parent}")
     };
-    let facts = kv(vec![
+    let facts = vec![
         pair("title", s(&r["title"]), None),
         pair("status", status, None),
         pair("priority", s(&r["priority"]), None),
@@ -363,12 +397,13 @@ fn detail(view: &ViewContext) -> Value {
         pair("blocked by", s(&r["blocked_by"]), Some("warning")),
         pair("parent", parent, None),
         pair("pull requests", s(&r["prs"]), None),
+        pair("task", s(&r["task"]), None),
         pair("board", s(&r["board"]), None),
         pair("project", s(&r["project"]), None),
         pair("url", s(&r["url"]), Some("muted")),
-    ]);
+    ];
     let title = format!("{}#{}", s(&r["repo"]), s(&r["number"]));
-    ui::block(Some(&title), facts, None)
+    issue_text::pane(view, r, &title, facts)
 }
 
 /// What the highlighted item can do (desktop).
@@ -384,22 +419,24 @@ fn actions(view: &ViewContext) -> Option<Value> {
             ));
         }
     }
-    let details = if detail_shown(view) {
-        "Hide details"
+    let details = if issue_text::shown(view, detail_shown(view)) {
+        let hide = ViewState::of(view).set(json!({ "detail": false }));
+        button("Hide details", hide)
     } else {
-        "Details"
+        let load = json!({ "action": issue_text::ACTION, "rows": [r["id"]] });
+        button("Details", load)
     };
-    let toggled = ViewState::of(view).set(json!({ "detail": !detail_shown(view) }));
+    items.extend(tasks::go(r));
     items.extend([
         button("Open on GitHub", ui::open_url(&url)),
         button("Copy URL", ui::copy(&url)),
-        button(details, toggled),
+        details,
     ]);
     ui::toolbar(items)
 }
 
 /// The form that chooses the board and view.
-fn wizard(view: &ViewContext) -> Option<Value> {
+pub(super) fn wizard(view: &ViewContext) -> Option<Value> {
     if ViewState::of(view).mode() != Some(SHOW) {
         return None;
     }
@@ -417,7 +454,19 @@ fn wizard(view: &ViewContext) -> Option<Value> {
     Some(ui::block(Some("Show a view"), form, Some("info")))
 }
 
+/// The board and its view.
+pub(super) fn board_name(view: &ViewContext) -> String {
+    let shown = shown::board(view).map(|b| match shown::view_of(b) {
+        Some(v) => format!("{} · {v}", s(&b["label"])),
+        None => s(&b["label"]),
+    });
+    shown.unwrap_or_default()
+}
+
 pub(super) fn render(view: &ViewContext) -> Value {
+    if ui::on_phone(view) {
+        return mobile::render(view);
+    }
     let model = Model::of(view);
     let gui = view.surface == Surface::Gui;
     let table = as_table(view);
@@ -437,17 +486,15 @@ pub(super) fn render(view: &ViewContext) -> Value {
             },
         )
     };
-    let shown = shown::board(view).map(|b| match shown::view_of(b) {
-        Some(v) => format!("{} · {v}", s(&b["label"])),
-        None => s(&b["label"]),
-    });
-    let title = ui::title(model, &shown.unwrap_or_default());
+    let title = ui::title(model, &board_name(view));
     let page = ui::page(Page {
         header: Some(header(view)),
         main: ui::block(Some(&title), items, None),
         detail,
         actions: gui.then(|| actions(view)).flatten(),
         wizard: wizard(view),
+        // Text wants more room than facts.
+        ratio: issue_text::shown(view, detail_shown(view)).then_some(0.5),
         wizard_size: Some(50),
         item_hints: (!gui).then(|| model.focused().is_some()),
         ..Page::default()
@@ -457,7 +504,7 @@ pub(super) fn render(view: &ViewContext) -> Value {
             let layout = if table { "Columns" } else { "Table" };
             ui::toolbar(vec![
                 button("Choose view…", choose(view)),
-                button(layout, ViewState::of(view).set(json!({ "table": !table }))),
+                button(layout, other_layout(view)),
             ])
         })
         .flatten();

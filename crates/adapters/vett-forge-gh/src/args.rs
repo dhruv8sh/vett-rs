@@ -510,6 +510,27 @@ pub fn review_threads_args(repo: &RepoSlug, numbers: &[u64]) -> Vec<String> {
     ]
 }
 
+/// The reviews of pull request `number` and its review threads with their comments.
+pub fn pr_feedback_args(repo: &RepoSlug, number: u64) -> Vec<String> {
+    let query = "query($owner: String!, $name: String!, $number: Int!) { \
+        repository(owner: $owner, name: $name) { pullRequest(number: $number) { \
+        reviews(last: 30) { pageInfo { hasPreviousPage } nodes { author { login } state body } } \
+        reviewThreads(last: 100) { pageInfo { hasPreviousPage } nodes { isResolved path line \
+        comments(first: 20) { nodes { author { login } body } } } } } } }";
+    vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={query}"),
+        "-f".into(),
+        format!("owner={}", repo.owner),
+        "-f".into(),
+        format!("name={}", repo.name),
+        "-F".into(),
+        format!("number={number}"),
+    ]
+}
+
 pub fn labels_args(repo: &RepoSlug) -> Vec<String> {
     vec![
         "label".into(),

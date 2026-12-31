@@ -3,12 +3,17 @@
 
 mod board;
 mod ci;
+mod filters;
+mod issue_text;
 mod issues;
+mod merge_method;
 mod milestones;
+mod notes;
 mod prs;
 mod releases;
 mod reviews;
 mod stacks;
+mod tasks;
 mod train;
 
 pub use board::Board;
@@ -39,12 +44,12 @@ pub fn package_in(dir: Option<PathBuf>) -> Parts {
         .with(
             &[REQUESTS, RUNS, DRAFTS],
             &["start_reviews", "set_review_guide", "forget_review_guide"],
-            Reviews,
+            Reviews::default(),
         )
         .with(
             &["milestones", "items"],
             &["new_milestone", "new_issue", "draft_issue"],
-            Milestones,
+            Milestones::default(),
         )
         .with(&["stacks"], &[], Stacks::default())
         .with(&["train"], &[], train::Train::new(train))

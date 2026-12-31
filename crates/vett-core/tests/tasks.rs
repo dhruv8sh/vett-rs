@@ -85,7 +85,7 @@ async fn create_makes_branch_worktree_row_and_events() {
         .unwrap();
 
     assert_eq!(task.slug, "fix-the-login-page");
-    assert_eq!(task.branch, "vett/fix-the-login-page");
+    assert_eq!(task.branch, "fix/the-login-page");
     assert_eq!(
         task.base, "main",
         "defaults to the project's default branch"
@@ -163,7 +163,7 @@ async fn duplicate_slug_is_a_conflict() {
 #[tokio::test]
 async fn existing_branch_is_a_conflict_and_creates_nothing() {
     let h = harness().await;
-    h.vcs.add_branch("/src/widget", "vett/fix-login");
+    h.vcs.add_branch("/src/widget", "fix/login");
     let err = h
         .tasks
         .create(new(h.widget, "fix login"))
@@ -512,11 +512,11 @@ async fn sync_prs_follows_pull_requests_to_review_and_done() {
     h.store.update_task(&t).await.unwrap();
 
     h.forge
-        .add_pr(task_pr(10, ItemState::Merged, "vett/merged-one"));
+        .add_pr(task_pr(10, ItemState::Merged, "feat/merged-one"));
     h.forge
-        .add_pr(task_pr(11, ItemState::Open, "vett/open-one"));
+        .add_pr(task_pr(11, ItemState::Open, "feat/open-one"));
     h.forge
-        .add_pr(task_pr(12, ItemState::Closed, "vett/closed-one"));
+        .add_pr(task_pr(12, ItemState::Closed, "feat/closed-one"));
     // Matched by number although its branch is another.
     h.forge.add_pr(task_pr(40, ItemState::Merged, "renamed"));
 
@@ -576,8 +576,7 @@ async fn sync_prs_records_the_pr_of_a_task_already_in_review() {
         .set_status(task.id, TaskStatus::InReview)
         .await
         .unwrap();
-    h.forge
-        .add_pr(task_pr(7, ItemState::Open, "vett/fix-login"));
+    h.forge.add_pr(task_pr(7, ItemState::Open, "fix/login"));
     let report = h.tasks.sync_prs(None).await.unwrap();
     assert_eq!(report.moved, Vec::new());
     let task = h.store.get_task(task.id).await.unwrap().unwrap();
@@ -589,8 +588,7 @@ async fn sync_prs_records_the_pr_of_a_task_already_in_review() {
 async fn sync_prs_skips_a_project_whose_prs_cannot_be_read() {
     let h = harness().await;
     let task = h.tasks.create(new(h.widget, "Fix login")).await.unwrap();
-    h.forge
-        .add_pr(task_pr(7, ItemState::Merged, "vett/fix-login"));
+    h.forge.add_pr(task_pr(7, ItemState::Merged, "fix/login"));
     h.forge.fail_repo(
         "acme/widget",
         PortError::new(PortErrorKind::Unavailable, "gh is down"),
@@ -637,7 +635,7 @@ async fn a_task_from_an_issue_takes_its_title_and_keeps_the_link() {
 
     assert_eq!(task.name, "Login fails on Safari");
     assert_eq!(task.slug, "login-fails-on-safari");
-    assert_eq!(task.branch, "vett/login-fails-on-safari");
+    assert_eq!(task.branch, "fix/login-fails-on-safari");
     assert_eq!(task.issue, Some(42));
     assert_eq!(h.store.get_task(task.id).await.unwrap(), Some(task));
 }
@@ -754,8 +752,8 @@ async fn sync_prs_marks_a_task_done_when_its_branch_merged_without_a_pr() {
     let abandoned = h.tasks.create(new(h.widget, "Gave up")).await.unwrap();
     let unmerged = h.tasks.create(new(h.widget, "Pending")).await.unwrap();
     h.tasks.abandon(abandoned.id, true, false).await.unwrap();
-    h.vcs.set_merged("/src/widget", "vett/landed");
-    h.vcs.set_merged("/src/widget", "vett/gave-up");
+    h.vcs.set_merged("/src/widget", "feat/landed");
+    h.vcs.set_merged("/src/widget", "feat/gave-up");
 
     let report = h.tasks.sync_prs(None).await.unwrap();
     let mut moved: Vec<(String, TaskStatus, Option<u64>)> = report
@@ -786,8 +784,7 @@ async fn sync_prs_never_reopens_an_abandoned_task_for_an_open_pr() {
     let h = harness().await;
     let task = h.tasks.create(new(h.widget, "Fix login")).await.unwrap();
     h.tasks.abandon(task.id, false, false).await.unwrap();
-    h.forge
-        .add_pr(task_pr(7, ItemState::Open, "vett/fix-login"));
+    h.forge.add_pr(task_pr(7, ItemState::Open, "fix/login"));
     assert_eq!(h.tasks.sync_prs(None).await.unwrap().moved, Vec::new());
     let task = h.store.get_task(task.id).await.unwrap().unwrap();
     assert_eq!(task.status, TaskStatus::Abandoned);
@@ -1018,6 +1015,21 @@ async fn delete_refuses_unmerged_branch_unless_forced() {
     assert!(gone.branch_deleted);
     assert_eq!(gone.branch_error, None);
     assert!(!h.vcs.branches("/src/widget").contains(&t.branch));
+}
+
+#[tokio::test]
+async fn a_deleted_task_can_be_created_again_unless_its_branch_has_work() {
+    let h = harness().await;
+    let t = h.tasks.create(new(h.widget, "again")).await.unwrap();
+    let gone = h.tasks.delete(t.id, true, false, false).await.unwrap();
+    assert!(gone.branch_deleted);
+    let t = h.tasks.create(new(h.widget, "again")).await.unwrap();
+
+    h.vcs.set_branch_unmerged("/src/widget", &t.branch);
+    let gone = h.tasks.delete(t.id, true, false, false).await.unwrap();
+    assert!(!gone.branch_deleted);
+    assert!(h.vcs.branches("/src/widget").contains(&t.branch));
+    assert!(h.store.get_task(t.id).await.unwrap().is_none());
 }
 
 #[tokio::test]

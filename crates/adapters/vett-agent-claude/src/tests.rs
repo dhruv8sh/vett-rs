@@ -63,6 +63,7 @@ fn fixture(script: &str) -> Fixture {
     git(&work, &["commit", "-qam", "head"]);
     let head = git(&work, &["rev-parse", "HEAD"]);
     let spec = ReviewSpec {
+        agent: "claude".into(),
         cwd: work,
         input,
         base_rev: base,

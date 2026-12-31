@@ -88,6 +88,7 @@ pub fn snap(rev: u64, ids: &[&str]) -> ModelSnapshot {
             kind: ValueKind::String,
             sortable: true,
             width: None,
+            cut_middle: false,
         }],
         rows: ids.iter().map(|i| row(i, "open")).collect(),
         total: ids.len() as u64,

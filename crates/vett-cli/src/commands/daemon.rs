@@ -11,8 +11,8 @@ use crate::output;
 
 pub async fn run(ctx: &Ctx, args: DaemonArgs) -> CmdResult {
     match (args.command, args.detach) {
-        (Some(DaemonCommand::Stop), _) => {
-            let stopped = stop(ctx).await?;
+        (Some(DaemonCommand::Stop { force }), _) => {
+            let stopped = stop(ctx, force).await?;
             if ctx.json {
                 output::print_json(&StopDto { stopped });
             } else if stopped {
@@ -26,7 +26,7 @@ pub async fn run(ctx: &Ctx, args: DaemonArgs) -> CmdResult {
             if !force {
                 vett_daemon::preflight(&ctx.paths).map_err(refuse_restart)?;
             }
-            let stopped = stop(ctx).await?;
+            let stopped = stop(ctx, force).await?;
             // The client starts a daemon when none is running.
             let health: HealthDto = ctx.client.get(routes::HEALTH).await?;
             if ctx.json {
@@ -100,17 +100,20 @@ const STOP_WAIT: Duration = Duration::from_secs(45);
 
 /// Asks the daemon to shut down. If it does not answer or does not exit, and it still holds
 /// the instance lock, sends it SIGTERM (and SIGCONT). "Stopped" means the process released
-/// the lock, which it does only by exiting.
-async fn stop(ctx: &Ctx) -> Result<bool, ErrorBody> {
+/// the lock, which it does only by exiting. A daemon with agents running in it refuses, unless
+/// `force`.
+async fn stop(ctx: &Ctx, force: bool) -> Result<bool, ErrorBody> {
     let pid_file = ctx.paths.pid_file();
     let client = ctx
         .plain_client
         .clone()
         .with_timeouts(STOP_REQUEST_TIMEOUT, STOP_REQUEST_TIMEOUT);
-    let asked = match client
-        .post_empty::<serde_json::Value>(routes::SHUTDOWN)
-        .await
-    {
+    let route = if force {
+        routes::SHUTDOWN
+    } else {
+        routes::SHUTDOWN_UNLESS_AGENTS
+    };
+    let asked = match client.post_empty::<serde_json::Value>(route).await {
         Ok(_) => true,
         Err(ClientError::DaemonUnavailable { .. }) => false,
         Err(e) => return Err(e.into()),

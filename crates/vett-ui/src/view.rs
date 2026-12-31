@@ -4,6 +4,7 @@ use serde_json::Value;
 use vett_sdk::protocol::{Surface, ViewContext};
 
 use crate::command::notify;
+use crate::phone::on_phone;
 
 /// The model of a [`ViewContext`]: the filtered rows and the list state.
 #[derive(Debug, Clone, Copy)]
@@ -54,6 +55,28 @@ impl<'a> Model<'a> {
             return self.focused_id().map(str::to_owned).into_iter().collect();
         }
         selected
+    }
+
+    /// The one row a form acts on, as long as it is shown: the selected one, else the
+    /// highlighted one. `None` with several selected, and when the selected one is not among
+    /// the rows shown. A form's title and prefill come from this row, not from
+    /// [`Model::focused`], which a selection makes a different one.
+    pub fn target(self) -> Option<&'a Value> {
+        match self.selected().as_slice() {
+            [] => self.focused(),
+            [id] => self.row(id),
+            _ => None,
+        }
+    }
+
+    /// What a form acts on, for its title: `one(row)`, or `3 selected issues` (`noun` is
+    /// `issue`).
+    pub fn about(self, one: impl FnOnce(&Value) -> String, noun: &str) -> String {
+        match (self.target(), self.action_rows().len()) {
+            (Some(row), _) => one(row),
+            (None, 1) => format!("the selected {noun}"),
+            (None, n) => format!("{n} selected {noun}s"),
+        }
     }
 
     pub fn title(self) -> &'a str {
@@ -120,6 +143,38 @@ pub fn on_row(view: &ViewContext, what: &str, f: impl FnOnce(&Value) -> Value) -
     }
 }
 
+/// The row a form for one `what` is about ([`Model::target`]), or why there is none.
+pub fn the_one<'a>(view: &'a ViewContext, what: &str) -> Result<&'a Value, String> {
+    let model = Model::of(view);
+    let clear = if on_phone(view) {
+        "hold each in the list to deselect it"
+    } else {
+        "esc clears the selection"
+    };
+    model
+        .target()
+        .ok_or_else(|| match model.action_rows().len() {
+            0 => format!("no {what} selected"),
+            1 => format!("the selected {what} is not on the screen: go to it, or {clear}"),
+            n => format!("this takes one {what} and {n} are selected: {clear}"),
+        })
+}
+
+/// `f(row)` for the one row a form acts on, or a notice why there is none ([`the_one`]).
+pub fn on_one(view: &ViewContext, what: &str, f: impl FnOnce(&Value) -> Value) -> Value {
+    the_one(view, what).map_or_else(notify, f)
+}
+
+/// `f(row)` to open a form that acts on every selected row: `row` is the one it acts on, or
+/// `null` when those are several, which share no values to start from.
+pub fn on_rows(view: &ViewContext, what: &str, f: impl FnOnce(&Value) -> Value) -> Value {
+    let model = Model::of(view);
+    if model.action_rows().is_empty() {
+        return notify(format!("no {what} selected"));
+    }
+    f(model.target().unwrap_or(&Value::Null))
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -132,5 +187,21 @@ mod tests {
         let hidden = json!({ "total": 3 });
         assert_eq!(empty_text(Model(&none), "n creates one"), "n creates one");
         assert!(empty_text(Model(&hidden), "n creates one").starts_with("nothing matches"));
+    }
+
+    #[test]
+    fn a_form_is_about_the_selected_row_and_not_the_highlighted_one() {
+        let model = |selected: Value| {
+            json!({
+                "focused": { "id": "a" }, "rows": [{ "id": "a" }, { "id": "b" }],
+                "selected": selected,
+            })
+        };
+        let about = |m: &Value| Model(m).about(|r| crate::s(&r["id"]), "issue");
+        assert_eq!(about(&model(json!([]))), "a");
+        assert_eq!(about(&model(json!(["b"]))), "b");
+        assert_eq!(about(&model(json!(["a", "b"]))), "2 selected issues");
+        assert_eq!(about(&model(json!(["hidden"]))), "the selected issue");
+        assert!(Model(&model(json!(["hidden"]))).target().is_none());
     }
 }

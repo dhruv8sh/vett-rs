@@ -322,8 +322,8 @@ impl PackageRuntime {
 
     /// Refreshes every watched tab.
     fn refresh_all(self: &Arc<Self>) {
-        for t in self.loaded().models.catalogue().tabs {
-            self.schedule(t.id);
+        for tab in self.loaded().models.ids() {
+            self.schedule(tab);
         }
     }
 

@@ -4,6 +4,7 @@ pub mod agent;
 pub mod bus;
 pub mod config;
 mod convert;
+pub mod devices;
 mod disk;
 mod error;
 mod extract;
@@ -17,7 +18,9 @@ pub mod prims;
 pub(crate) mod routes;
 mod run;
 pub mod selection_fs;
+mod sessions;
 pub mod state;
+pub mod steps;
 
 pub use error::startup_error_body;
 pub use lock::LockError;

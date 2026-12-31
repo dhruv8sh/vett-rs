@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use vett_core::agents;
 
 #[derive(Debug, Parser)]
 #[command(
@@ -23,7 +24,11 @@ pub enum Command {
     /// Run the background daemon, or control it
     Daemon(DaemonArgs),
     /// Stop the running background daemon (`vett daemon stop`)
-    Stop,
+    Stop {
+        /// Stop it even while agents run in it, which ends them
+        #[arg(long)]
+        force: bool,
+    },
     /// Show daemon status
     Status,
     /// List profiles and personas, and choose default profiles
@@ -60,6 +65,24 @@ pub enum Command {
         #[command(subcommand)]
         command: WorktreeCommand,
     },
+    /// List, show and stop the agents running in the daemon
+    ///
+    /// An agent launched from anywhere runs in the daemon, and terminals only show it: closing
+    /// one leaves the agent at work.
+    Session {
+        #[command(subcommand)]
+        command: SessionCommand,
+    },
+    /// Let agents take a task through a workflow of steps, and save workflows
+    ///
+    /// Without --workflow an agent suggests the steps. Nothing runs before you approve it.
+    Workflow {
+        #[command(subcommand)]
+        command: crate::commands::workflow::WorkflowCommand,
+    },
+    /// Runs the agent of a workflow's step (the daemon starts it in a session)
+    #[command(hide = true)]
+    WorkflowStep { dir: PathBuf },
     /// Clean up local branches safely
     Branch {
         #[command(subcommand)]
@@ -119,6 +142,11 @@ pub enum Command {
     Notify {
         #[command(subcommand)]
         command: NotifyCommand,
+    },
+    /// Let paired phones use this machine's daemon over the local network (off by default)
+    Device {
+        #[command(subcommand)]
+        command: DeviceCommand,
     },
     /// Update vett to the newest release (or `--to` a tag), or `--rollback` to the previous one
     #[command(after_help = crate::commands::update::UPDATE_HELP)]
@@ -236,6 +264,34 @@ pub enum GhCommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum DeviceCommand {
+    /// Listen for paired phones on the local network, now and whenever the daemon runs
+    Enable {
+        /// The TCP port to listen on (default: the last one used, at first 7643)
+        #[arg(long)]
+        port: Option<u16>,
+    },
+    /// Stop listening and end every phone's connection; paired phones stay paired
+    Disable,
+    /// Show a link and a one-time code for the vett phone app
+    Pair {
+        /// Let the phone act too: run the packages' actions, which change things
+        #[arg(long)]
+        write: bool,
+        /// Also let the phone start coding agents here (implies --write)
+        #[arg(long)]
+        launch: bool,
+        /// What to call the phone (default: the name it sends)
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// List paired phones
+    List,
+    /// Unpair a phone, by id or name, and end its connections
+    Revoke { device: String },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum NotifyCommand {
     /// Send one test notification through the daemon (whatever the settings say)
     Test,
@@ -293,11 +349,15 @@ pub struct DaemonArgs {
 #[derive(Debug, Subcommand)]
 pub enum DaemonCommand {
     /// Stop the running daemon
-    Stop,
+    Stop {
+        /// Stop it even while agents run in it, which ends them
+        #[arg(long)]
+        force: bool,
+    },
     /// Stop the running daemon and start a new one (e.g. after installing a new vett)
     Restart {
         /// Stop the running daemon even when this vett could not start a new one (e.g. the
-        /// database is from a newer vett)
+        /// database is from a newer vett), or while agents run in it, which ends them
         #[arg(long)]
         force: bool,
     },
@@ -482,11 +542,11 @@ pub enum WorktreeCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum BranchCommand {
-    /// Delete local `vett/*` branches that are safe to delete: their pull request merged or
+    /// Delete the local branches of tasks that are safe to delete: their pull request merged or
     /// closed, no commits beyond the default branch, or every commit on a remote. Linked
     /// tasks move to `done` (merged) or `abandoned`
     Prune {
-        /// Consider every local branch, not only `vett/*` ones (never the default one)
+        /// Consider every local branch, not only those of tasks (never the default one)
         #[arg(long)]
         all: bool,
         /// Also delete branches with unpushed commits and no open pull request, and branches
@@ -507,7 +567,7 @@ pub enum BranchCommand {
 
 #[derive(Debug, Subcommand)]
 pub enum TaskCommand {
-    /// Create a task: a branch `vett/<slug>` and a worktree for it
+    /// Create a task: a branch `<type>/<slug>` (`fix/login`) and a worktree for it
     New(Box<TaskNewArgs>),
     /// List tasks, most urgent first, then most recently updated
     List {
@@ -559,7 +619,7 @@ pub enum TaskCommand {
         #[arg(long)]
         project: Option<String>,
     },
-    /// Open an interactive Claude Code session for a task in a new terminal window
+    /// Open an interactive agent session for a task in a new terminal window
     #[command(after_help = LAUNCH_HELP)]
     Launch(Box<TaskLaunchArgs>),
     /// Remove the worktrees abandoned (and, with --done, done) tasks left behind (branches are kept)
@@ -599,7 +659,8 @@ pub enum TaskCommand {
         /// Keep the task's worktree on disk
         #[arg(long)]
         keep_worktree: bool,
-        /// Also delete the task's local branch
+        /// Also delete the task's local branch when it has commits (merged, or with --force);
+        /// one without commits of its own goes with the worktree anyway
         #[arg(long)]
         delete_branch: bool,
         /// Remove the worktree even if it has local changes (they are lost)
@@ -641,7 +702,7 @@ pub struct TaskNewArgs {
     /// Paths (globs) this task is expected to change; repeatable
     #[arg(long = "owns", value_name = "GLOB")]
     pub owns: Vec<String>,
-    /// Then open a Claude Code session for it (see `vett task launch --help`)
+    /// Then open an agent session for it (see `vett task launch --help`)
     #[arg(long)]
     pub launch: bool,
     #[command(flatten)]
@@ -656,6 +717,8 @@ Opens an interactive session for the task using --via LAUNCHER (default: `agent.
 initially `claude`). Built-in launchers: `claude`, `codex` (terminal CLIs), `vscode-claude`, and
 `vscode-codex` (VS Code + extension chat window, prompt copied to clipboard). See `vett launcher list`.
 
+The prompt is put in the agent's input, not sent: press Enter there to send it.
+
 Files become `@path` references in the prompt; terminal CLI launchers also pass `--add-dir` for
 files outside the worktree. The project's context.launch files are attached too (--no-context leaves
 them out). Without -p or --prompt-file, a terminal opens the editor (apps.editor, $VISUAL, $EDITOR).
@@ -667,6 +730,22 @@ gnome-terminal, xterm. VS Code launchers use `apps.vscode` (default `code`).
 
 --mode bypassPermissions lets a terminal CLI agent run any command without asking: on a terminal
 you must type `yes`; without one, --i-understand-bypass is required (--yes is not enough).";
+
+#[derive(Debug, Subcommand)]
+pub enum SessionCommand {
+    /// List the agents running in the daemon
+    List,
+    /// Show an agent in this terminal; `ctrl+\\` leaves it running
+    Attach {
+        /// Its id, or its task when that has one session
+        session: String,
+    },
+    /// Stop an agent
+    Stop {
+        /// Its id, or its task when that has one session
+        session: String,
+    },
+}
 
 #[derive(Debug, Subcommand)]
 pub enum LauncherCommand {
@@ -706,8 +785,8 @@ pub struct LaunchArgs {
     /// The model, e.g. `opus` (default: the project's `agent.launch.model`)
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
-    /// The agent (`claude` or `codex`)
-    #[arg(long, value_name = "AGENT", value_parser = clap::builder::PossibleValuesParser::new(["claude", "codex"]))]
+    /// The agent
+    #[arg(long, value_name = "AGENT", value_parser = clap::builder::PossibleValuesParser::new(agents::INTERACTIVE))]
     pub agent: Option<String>,
     /// Launcher front-end (`claude`, `codex`, `vscode-claude`, `vscode-codex`, ...)
     #[arg(long, value_name = "LAUNCHER")]
@@ -1142,8 +1221,8 @@ pub struct ReviewStartArgs {
     /// The model, e.g. `opus` (default: each project's `agent.review.model`)
     #[arg(long, value_name = "MODEL")]
     pub model: Option<String>,
-    /// The agent (only `claude`)
-    #[arg(long, value_name = "AGENT", value_parser = clap::builder::PossibleValuesParser::new(["claude"]))]
+    /// The agent
+    #[arg(long, value_name = "AGENT", value_parser = clap::builder::PossibleValuesParser::new(agents::REVIEWERS))]
     pub agent: Option<String>,
     /// Project (name, id, root path or owner/repo); default for `N`: the current directory's project
     #[arg(long)]
@@ -1780,8 +1859,8 @@ creating anything; elsewhere pass --yes.";
 /// The agent that drafts the text.
 #[derive(Debug, Args, Default, Clone, PartialEq, Eq)]
 pub struct AuthorArgs {
-    /// The agent: `claude` or `codex`
-    #[arg(long, value_name = "AGENT", value_parser = clap::builder::PossibleValuesParser::new(["claude", "codex"]))]
+    /// The agent
+    #[arg(long, value_name = "AGENT", value_parser = clap::builder::PossibleValuesParser::new(agents::WRITERS))]
     pub agent: Option<String>,
     /// The model (default: the project's `agent.pr_issue.model`)
     #[arg(long, value_name = "MODEL")]

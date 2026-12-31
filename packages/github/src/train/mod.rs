@@ -2,6 +2,7 @@
 //! repository. The first of each says whether it is ready, and merging it is always the
 //! person's decision.
 
+mod mobile;
 mod model;
 mod store;
 mod view;
@@ -61,7 +62,11 @@ impl Package for Train {
     }
 
     fn render(&self, _host: &Host, view: ViewContext) -> Result<Value, Error> {
-        Ok(view::render(&view))
+        Ok(if vett_ui::on_phone(&view) {
+            mobile::render(&view)
+        } else {
+            view::render(&view)
+        })
     }
 
     fn command(

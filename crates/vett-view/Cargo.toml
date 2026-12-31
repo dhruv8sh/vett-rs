@@ -21,8 +21,10 @@ serde_path_to_error = "0.1.20"
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 vett-engine.workspace = true
+vett-launch.workspace = true
 vett-protocol.workspace = true
 vett-query.workspace = true
+vett-session.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true

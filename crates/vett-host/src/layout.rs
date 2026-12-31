@@ -1,4 +1,5 @@
-//! Which tab each page shows in: `tabs` of `vett.ron` over the pages the packages offer.
+//! Which tab each page shows in: `tabs` of `vett.ron`, and of `mobile.ron` for a phone, over
+//! the pages the packages offer.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -15,6 +16,8 @@ pub struct Offered {
     pub shortcut: Option<String>,
     /// The tab its package puts it in: with its other pages of the same.
     pub tab: Option<String>,
+    /// Whether it can be drawn on a phone.
+    pub phone: bool,
 }
 
 impl Offered {
@@ -32,9 +35,11 @@ impl Offered {
 /// A tab of the bar.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Placed {
-    /// From `vett.ron`; else its first page's.
+    /// As written; else its first page's.
     pub title: Option<String>,
     pub shortcut: Option<String>,
+    /// From `mobile.ron`.
+    pub icon: Option<String>,
     /// `package:page`, at least one.
     pub pages: Vec<String>,
 }
@@ -43,19 +48,50 @@ pub struct Placed {
 /// package's pages together, in the package's order. What a package puts in one tab, and
 /// `tabs` has no page of, gets that tab after the others, by the position of its first page.
 pub fn arrange(tabs: &[TabEntry], offered: &[Offered]) -> (Vec<Placed>, Vec<String>) {
+    arrange_where(tabs, offered, |_| true)
+}
+
+/// The tabs of the phone app, as [`arrange`]: `mobile` over the pages a phone can show, or
+/// without it those of `tabs` (whose problems are [`arrange`]'s to tell).
+pub fn arrange_phone(
+    mobile: Option<&[TabEntry]>,
+    tabs: &[TabEntry],
+    offered: &[Offered],
+) -> (Vec<Placed>, Vec<String>) {
+    if let Some(mobile) = mobile {
+        return arrange_where(mobile, offered, |o| o.phone);
+    }
+    let on_phone = |id: &String| offered.iter().any(|o| o.phone && o.id() == *id);
+    let mut placed = arrange(tabs, offered).0;
+    for tab in &mut placed {
+        tab.pages.retain(on_phone);
+    }
+    placed.retain(|tab| !tab.pages.is_empty());
+    (placed, Vec::new())
+}
+
+/// [`arrange`] with the pages that are `shown`.
+fn arrange_where(
+    tabs: &[TabEntry],
+    offered: &[Offered],
+    shown: fn(&Offered) -> bool,
+) -> (Vec<Placed>, Vec<String>) {
     let mut problems = Vec::new();
     let mut placed: Vec<Placed> = Vec::new();
     let mut used: BTreeSet<String> = BTreeSet::new();
     let mut mentioned: BTreeSet<(&str, Option<&str>)> = BTreeSet::new();
     for entry in tabs {
-        let (title, shortcut, pages) = match entry {
-            TabEntry::Page(page) => (None, None, std::slice::from_ref(page)),
-            TabEntry::Tab(t) => (Some(t.title.clone()), t.key.clone(), t.pages.as_slice()),
-        };
-        let mut tab = Placed {
-            title,
-            shortcut,
-            pages: Vec::new(),
+        let (mut tab, pages) = match entry {
+            TabEntry::Page(page) => (Placed::default(), std::slice::from_ref(page)),
+            TabEntry::Tab(t) => {
+                let tab = Placed {
+                    title: Some(t.title.clone()),
+                    shortcut: t.key.clone(),
+                    icon: t.icon.clone(),
+                    pages: Vec::new(),
+                };
+                (tab, t.pages.as_slice())
+            }
         };
         for written in pages {
             let Some(Place::Page { package, page }) = reference::place(written) else {
@@ -71,6 +107,12 @@ pub fn arrange(tabs: &[TabEntry], offered: &[Offered]) -> (Vec<Placed>, Vec<Stri
                 problems.push(format!("tabs: no running package has `{written}`"));
                 continue;
             };
+            if !shown(o) {
+                problems.push(format!(
+                    "tabs: `{written}` is not for phones: its tab's `surfaces` lacks \"mobile\""
+                ));
+                continue;
+            }
             mentioned.insert(o.own_tab());
             if used.insert(id.clone()) {
                 tab.pages.push(id);
@@ -84,14 +126,14 @@ pub fn arrange(tabs: &[TabEntry], offered: &[Offered]) -> (Vec<Placed>, Vec<Stri
             placed.push(tab);
         }
     }
-    for o in offered {
+    for o in offered.iter().filter(|o| shown(o)) {
         if mentioned.contains(&o.own_tab()) && !used.contains(&o.id()) {
             problems.push(format!("tabs: `page:{}` is in no tab", o.id()));
         }
     }
     let mut rest: Vec<(i64, Placed)> = Vec::new();
     let mut of_package: BTreeMap<(&str, Option<&str>), usize> = BTreeMap::new();
-    for o in offered {
+    for o in offered.iter().filter(|o| shown(o)) {
         if mentioned.contains(&o.own_tab()) {
             continue;
         }
@@ -156,6 +198,7 @@ mod tests {
             position,
             shortcut: shortcut.map(str::to_owned),
             tab: None,
+            phone: true,
         })
         .to_vec()
     }
@@ -306,6 +349,7 @@ mod tests {
     fn equal_positions_go_by_name_whatever_the_order_offered() {
         let page = |package: &str| Offered {
             tab: None,
+            phone: true,
             package: package.into(),
             page: "main".into(),
             position: 5,
@@ -347,6 +391,7 @@ mod tests {
             position,
             shortcut: None,
             tab: Some(tab.into()),
+            phone: true,
         };
         let mut all = vec![
             page("prs", 20, "Pull requests"),
@@ -360,6 +405,7 @@ mod tests {
             position: 50,
             shortcut: None,
             tab: None,
+            phone: true,
         });
         let pages = |tabs: &[TabEntry]| {
             let (placed, problems) = arrange(tabs, &all);
@@ -389,5 +435,93 @@ mod tests {
             ]
         );
         assert_eq!(problems, ["tabs: `page:github:requests` is in no tab"]);
+    }
+
+    /// The phone's tabs as `title[icon]=page,page`, and the problems. `runs` and `prs` are
+    /// not for phones.
+    fn on_phone(mobile: Option<&str>, tabs: &str) -> (Vec<String>, Vec<String>) {
+        let parse = |tabs: &str| {
+            crate::files::ron_options()
+                .from_str::<crate::files::MobileConfig>(&format!("(tabs: [{tabs}])"))
+                .unwrap()
+                .tabs
+                .unwrap()
+        };
+        let mut offered = offered();
+        for o in &mut offered {
+            o.phone = !["runs", "prs"].contains(&o.page.as_str());
+        }
+        let (placed, problems) =
+            arrange_phone(mobile.map(parse).as_deref(), &parse(tabs), &offered);
+        let shown = placed
+            .into_iter()
+            .map(|t| {
+                format!(
+                    "{}[{}]={}",
+                    t.title.unwrap_or_default(),
+                    t.icon.unwrap_or_default(),
+                    t.pages.join(",")
+                )
+            })
+            .collect();
+        (shown, problems)
+    }
+
+    #[test]
+    fn without_mobile_ron_a_phone_has_what_it_can_show_of_vett_ron() {
+        for (tabs, wanted) in [
+            ("", vec!["[]=reviews:requests", "[]=tasks:tasks"]),
+            (
+                r#"(title: "Work", pages: ["page:prs:prs", "page:tasks:tasks"]),
+                   (title: "Gone", pages: ["page:reviews:runs"]), "page:nobody:x""#,
+                // `requests` is in no tab of vett.ron, so in none here.
+                vec!["Work[]=tasks:tasks"],
+            ),
+        ] {
+            assert_eq!(on_phone(None, tabs), (strings(&wanted), vec![]), "{tabs}");
+        }
+    }
+
+    fn strings(of: &[&str]) -> Vec<String> {
+        of.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn mobile_ron_places_the_pages_of_a_phone_and_says_what_it_cannot() {
+        let vett = r#""page:reviews:requests", "page:tasks:tasks""#;
+        for (mobile, tabs, problem) in [
+            ("", vec!["[]=reviews:requests", "[]=tasks:tasks"], None),
+            (
+                r#"(title: "All", icon: "x", pages: ["page:tasks:tasks", "page:reviews:requests"])"#,
+                vec!["All[x]=tasks:tasks,reviews:requests"],
+                None,
+            ),
+            (
+                r#""page:tasks:tasks", "page:prs:prs""#,
+                vec!["[]=tasks:tasks", "[]=reviews:requests"],
+                Some("`page:prs:prs` is not for phones"),
+            ),
+            (
+                r#""page:tasks:tasks", "page:tasks:gone""#,
+                vec!["[]=tasks:tasks", "[]=reviews:requests"],
+                Some("no running package has `page:tasks:gone`"),
+            ),
+            (
+                r#""page:tasks:tasks", "page:tasks:tasks""#,
+                vec!["[]=tasks:tasks", "[]=reviews:requests"],
+                Some("`page:tasks:tasks` is placed twice"),
+            ),
+        ] {
+            let (got, problems) = on_phone(Some(mobile), vett);
+            assert_eq!(got, strings(&tabs), "{mobile}");
+            assert_eq!(
+                problems.len(),
+                usize::from(problem.is_some()),
+                "{problems:?}"
+            );
+            if let Some(problem) = problem {
+                assert!(problems[0].contains(problem), "{problems:?}");
+            }
+        }
     }
 }

@@ -3,21 +3,21 @@
 use serde_json::{Value, json};
 use vett_sdk::protocol::{Surface, ViewContext};
 use vett_ui::{
-    Model, Page, TableOpts, ViewState, block, button, col, component, counts, detail_open,
-    draft_wizard, empty, field_spec, fill, form, kv, len, link, markdown, nothing, num, open, page,
-    pair, prune, s, table, text, title, toolbar, with_toolbar,
+    Model, Page, TableOpts, ViewState, block, button, col, component, detail_open, draft_wizard,
+    empty, field_spec, fill, form, kv, len, link, markdown, nothing, num, on_phone, page, pair,
+    prune, s, table, text, title, toolbar, with_toolbar,
 };
 
-use super::commands::edit_values;
-use super::{ITEMS, MILESTONES};
+use super::commands::run;
+use super::tabs::due_tone;
+use super::{ITEMS, MILESTONES, mobile};
 
-const MILESTONE_RULES: [(&str, &str, &str); 3] = [
+pub(super) const MILESTONE_RULES: [(&str, &str, &str); 2] = [
     ("overdue", "Overdue", "danger"),
-    ("high_open", "P0/P1 open", "warning"),
     ("done", "Ready to close", "success"),
 ];
 
-const ITEM_RULES: [(&str, &str, &str); 2] = [
+pub(super) const ITEM_RULES: [(&str, &str, &str); 2] = [
     ("blocked", "Blocked", "warning"),
     ("no_pr", "No PR", "muted"),
 ];
@@ -33,11 +33,13 @@ pub(crate) fn day(cell: &Value) -> String {
     s(cell).chars().take(10).collect()
 }
 
-/// Whether the detail pane is open: the milestones' starts open everywhere, the items'
+/// Whether the detail pane is open: the milestones' starts open but on a phone, the items'
 /// only on the desktop.
 pub(crate) fn detail_shown(view: &ViewContext) -> bool {
     if view.tab == MILESTONES {
-        ViewState::of(view).bool("detail").unwrap_or(true)
+        ViewState::of(view)
+            .bool("detail")
+            .unwrap_or(!on_phone(view))
     } else {
         detail_open(view)
     }
@@ -158,13 +160,13 @@ pub(crate) fn progress(r: &Value) -> Progress {
     }
 }
 
-fn milestone_detail(r: Option<&Value>, surface: Surface) -> Value {
+pub(super) fn milestone_detail(r: Option<&Value>, surface: Surface) -> Value {
     let Some(r) = r else {
         return block(Some("Milestone"), nothing("no milestone selected"), None);
     };
-    let (overdue, due_text) = due(r);
+    let (_, due_text) = due(r);
+    let due_tone = due_tone(&r["due"], &r["state"], jiff::Timestamp::now());
     let state = s(&r["state"]);
-    let high = num(&r["high"]).unwrap_or(0.0);
     let mut children = vec![
         component(PROGRESS, &[]),
         kv(vec![
@@ -172,14 +174,14 @@ fn milestone_detail(r: Option<&Value>, surface: Surface) -> Value {
             pair("project", s(&r["project"]), None),
             pair("title", s(&r["title"]), None),
             pair("state", state.clone(), state_tone(&state)),
-            pair("due", due_text, overdue.then_some("danger")),
-            pair("p0/p1", s(&r["high"]), (high > 0.0).then_some("warning")),
+            pair("due", due_text, due_tone),
             pair("url", s(&r["url"]), None),
         ]),
     ];
     let height = match surface {
         Surface::Tui => super::tui::HEIGHT,
         Surface::Gui => super::gui::HEIGHT,
+        Surface::Mobile => super::gui::PHONE_HEIGHT,
     };
     let mut sizes = vec![len(height), fill(1)];
     if !empty(&r["description"]) {
@@ -214,6 +216,11 @@ fn input(key: &str, label: &str, extra: Value) -> Value {
     field_spec(key, label, "text", extra)
 }
 
+/// Text of several lines.
+fn area(key: &str, label: &str, extra: Value) -> Value {
+    field_spec(key, label, "area", extra)
+}
+
 fn check(key: &str, label: &str, value: bool) -> Value {
     field_spec(key, label, "check", json!({ "value": value }))
 }
@@ -244,18 +251,18 @@ fn new_milestone(model: Model<'_>) -> Value {
                 json!({ "value": "minor" }),
             ),
             input("due_on", "due (YYYY-MM-DD)", json!({})),
-            input("description", "description", json!({})),
+            area("description", "description", json!({})),
         ],
         "Create milestone",
         None,
     )
 }
 
-fn milestone_wizard(model: Model<'_>, mode: &str) -> Option<Value> {
+pub(super) fn milestone_wizard(model: Model<'_>, mode: &str) -> Option<Value> {
     if mode == "new" {
         return Some(new_milestone(model));
     }
-    let r = model.focused()?;
+    let r = model.target()?;
     let name = s(&r["title"]);
     Some(match mode {
         "edit" => wizard(
@@ -269,7 +276,7 @@ fn milestone_wizard(model: Model<'_>, mode: &str) -> Option<Value> {
                     json!({ "value": day(&r["due"]) }),
                 ),
                 check("clear_due", "clear the due date", false),
-                input(
+                area(
                     "description",
                     "description",
                     json!({ "value": s(&r["description"]) }),
@@ -313,7 +320,7 @@ fn milestone_wizard(model: Model<'_>, mode: &str) -> Option<Value> {
             &format!("New issue in {name}"),
             "issue",
             vec![
-                input(
+                area(
                     "description",
                     "what is it about",
                     json!({ "required": true }),
@@ -323,13 +330,18 @@ fn milestone_wizard(model: Model<'_>, mode: &str) -> Option<Value> {
                     "title (empty: the agent drafts the issue)",
                     json!({}),
                 ),
-                input("labels", "labels", json!({})),
+                input("labels", LABELS, json!({})),
             ],
             "Create issue",
             None,
         ),
         _ => return None,
     })
+}
+
+/// The form with the issue an agent drafted.
+pub(super) fn drafted(view: &ViewContext) -> Option<Value> {
+    draft_wizard(view, CONFIRM, "The drafted issue", "Create issue", "issue")
 }
 
 fn glyph(state: &str) -> &'static str {
@@ -340,7 +352,7 @@ fn glyph(state: &str) -> &'static str {
     }
 }
 
-fn item_detail(r: Option<&Value>, surface: Surface) -> Value {
+pub(super) fn item_detail(r: Option<&Value>, surface: Surface) -> Value {
     let Some(r) = r else {
         return block(Some("Item"), nothing("no item selected"), None);
     };
@@ -360,6 +372,7 @@ fn item_detail(r: Option<&Value>, surface: Surface) -> Value {
         pair("parent", prefixed("#", &r["parent"]), None),
         pair("blocked by", s(&r["blocked_by"]), Some("warning")),
         pair("PRs", s(&r["prs"]), None),
+        pair("task", s(&r["task"]), None),
         pair("URL", s(&r["url"]), None),
     ])];
     let mut sizes = vec![fill(1)];
@@ -374,6 +387,18 @@ fn item_detail(r: Option<&Value>, surface: Surface) -> Value {
     block(Some(&heading), col(children, sizes), None)
 }
 
+/// How several labels are typed, one of them maybe with spaces.
+pub(crate) const LABELS: &str = "labels (quote one with spaces)";
+
+/// The field of a label edit.
+pub(crate) fn label_field() -> Value {
+    input(
+        "edit",
+        "+add -remove (quote one with spaces)",
+        json!({ "required": true }),
+    )
+}
+
 /// The fields and submit label of the form of an item's action `mode`, prefilled from `r`.
 pub(crate) fn item_fields(r: &Value, mode: &str) -> Option<(Vec<Value>, &'static str)> {
     Some(match mode {
@@ -385,15 +410,12 @@ pub(crate) fn item_fields(r: &Value, mode: &str) -> Option<(Vec<Value>, &'static
             )],
             "Set milestone",
         ),
-        "labels" => (
-            vec![input("edit", "+add -remove", json!({ "required": true }))],
-            "Change labels",
-        ),
+        "labels" => (vec![label_field()], "Change labels"),
         "parent" => (
             vec![input(
                 "parent",
-                "parent issue #",
-                json!({ "value": s(&r["parent"]), "required": true }),
+                "parent issue # (empty: none)",
+                json!({ "value": s(&r["parent"]) }),
             )],
             "Set parent",
         ),
@@ -408,44 +430,59 @@ pub(crate) fn item_fields(r: &Value, mode: &str) -> Option<(Vec<Value>, &'static
     })
 }
 
-fn item_wizard(model: Model<'_>, mode: &str) -> Option<Value> {
-    let r = model.focused()?;
-    let what = format!("{}#{}", s(&r["repo"]), s(&r["number"]));
+pub(super) fn item_wizard(model: Model<'_>, mode: &str) -> Option<Value> {
+    // Several share no values to start from; blockers are of one.
+    let r = match model.target() {
+        Some(r) => r,
+        None if mode == "blocker" || model.action_rows().is_empty() => return None,
+        None => &Value::Null,
+    };
+    let what = model.about(|r| format!("{}#{}", s(&r["repo"]), s(&r["number"])), "item");
+    let now = |key: &str| {
+        if empty(&r[key]) {
+            String::new()
+        } else {
+            format!(": {}", s(&r[key]))
+        }
+    };
     let (fields, label) = item_fields(r, mode)?;
     let heading = match mode {
         "milestone" => format!("Milestone of {what}"),
-        "labels" => format!("Labels of {what}: {}", s(&r["labels"])),
+        "labels" => format!("Labels of {what}{}", now("labels")),
         "parent" => format!("Parent of {what}"),
-        _ => format!("Blockers of {what}: {}", s(&r["blocked_by"])),
+        _ => format!("Blockers of {what}{}", now("blocked_by")),
     };
     Some(wizard(&heading, mode, fields, label, None))
 }
 
-fn primary(label: &str, effect: Value) -> Value {
+pub(super) fn primary(label: &str, effect: Value) -> Value {
     vett_ui::merge(button(label, effect), json!({ "variant": "primary" }))
 }
 
-fn github(r: &Value) -> Option<Value> {
+pub(super) fn github(r: &Value) -> Option<Value> {
     (!empty(&r["url"])).then(|| link("Open on GitHub", s(&r["url"])))
 }
 
 /// What the highlighted milestone can do (desktop).
 fn milestone_actions(view: &ViewContext) -> Option<Value> {
-    let r = Model::of(view).focused()?;
+    let model = Model::of(view);
+    let r = model.focused()?;
+    let does = |name: &str| run(view, name).unwrap_or_default();
     let mut items = vec![
-        button("Edit…", open(view, "edit", edit_values(r))),
-        button("New issue…", open(view, "issue", json!({}))),
+        button("Show items", does("items")),
+        button("Edit…", does("edit")),
+        button("New issue…", does("issue")),
     ];
+    if num(&r["open"]).unwrap_or(0.0) > 0.0 && !others(model, r).is_empty() {
+        items.push(button("Move open items…", does("roll")));
+    }
     items.push(if s(&r["state"]) == "closed" {
         button(
             "Reopen milestone",
             json!({ "action": "reopen", "rows": [r["id"]] }),
         )
     } else {
-        button(
-            "Close milestone…",
-            open(view, "close", json!({ "roll_to": "", "force": false })),
-        )
+        button("Close milestone…", does("close"))
     });
     items.extend(github(r));
     toolbar(items)
@@ -454,11 +491,17 @@ fn milestone_actions(view: &ViewContext) -> Option<Value> {
 /// What the highlighted issue or pull request can do (desktop).
 fn item_actions(view: &ViewContext) -> Option<Value> {
     let r = Model::of(view).focused()?;
-    let milestone = json!({ "milestone": s(&r["milestone"]) });
+    let does = |name: &str| run(view, name).unwrap_or_default();
     let mut items = vec![
-        button("Set milestone…", open(view, "milestone", milestone)),
-        button("Edit labels…", open(view, "labels", json!({}))),
+        button("Set milestone…", does("milestone")),
+        button("Edit labels…", does("labels")),
     ];
+    // Pull requests have no parents or blockers.
+    if s(&r["kind"]) != "pr" {
+        items.push(button("Set parent…", does("parent")));
+        items.push(button("Edit blockers…", does("blocker")));
+    }
+    items.extend(crate::tasks::go(r));
     items.extend(github(r));
     toolbar(items)
 }
@@ -469,6 +512,13 @@ pub(crate) fn render(view: &ViewContext) -> Option<Value> {
         ITEMS => false,
         _ => return None,
     };
+    if on_phone(view) {
+        return Some(if milestones {
+            mobile::milestones(view)
+        } else {
+            mobile::items(view)
+        });
+    }
     let model = Model::of(view);
     let state = ViewState::of(view);
     let mode = state.mode().unwrap_or("");
@@ -491,7 +541,9 @@ pub(crate) fn render(view: &ViewContext) -> Option<Value> {
                     &["number", "title"]
                 },
             ),
-            ..TableOpts::default()
+            // The colour of `due` says it, and the counts over the table.
+            show_tags: milestones.then_some(false),
+            tint: milestones.then_some(false),
         },
     );
     let detail = detail_shown(view).then(|| {
@@ -507,13 +559,12 @@ pub(crate) fn render(view: &ViewContext) -> Option<Value> {
         (true, false) => item_actions(view),
     };
     let body = page(Page {
-        header: Some(counts(model, rules)),
+        header: Some(vett_ui::counts_noted(model, rules)),
         main: block(Some(&title(model, model.query())), rows, None),
         detail,
         actions,
         wizard: if milestones {
-            draft_wizard(view, CONFIRM, "The drafted issue", "Create issue", "issue")
-                .or_else(|| milestone_wizard(model, mode))
+            drafted(view).or_else(|| milestone_wizard(model, mode))
         } else {
             item_wizard(model, mode)
         },
@@ -523,8 +574,8 @@ pub(crate) fn render(view: &ViewContext) -> Option<Value> {
     let top = (gui && milestones)
         .then(|| {
             toolbar(vec![primary(
-                "New milestone",
-                open(view, "new", json!({ "bump": "minor" })),
+                "New milestone…",
+                run(view, "new").unwrap_or_default(),
             )])
         })
         .flatten();

@@ -150,6 +150,9 @@ pub struct Submit {
     pub action: String,
     #[serde(default)]
     pub args: Option<serde_json::Value>,
+    /// What it says while the action runs.
+    #[serde(default)]
+    pub progress: Option<vett_view::SubmitProgress>,
 }
 
 /// One page of a `tabs` widget.

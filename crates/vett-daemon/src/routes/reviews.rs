@@ -148,7 +148,12 @@ pub async fn start(
         return Err(ApiError::invalid("no pull requests to review"));
     }
     // A missing agent fails the request rather than every review it would queue.
-    s.agent.locate()?;
+    let global = s
+        .settings
+        .profile(None, vett_core::settings::AgentClass::Review)
+        .await?;
+    s.agent
+        .reviewer(req.agent.as_deref().unwrap_or(&global.agent))?;
     let mut guides = GuidePlan::all(convert::guide_selection(req.guide));
     guides.request = convert::selection_request(req.selection)?;
     for (selector, selection) in req.guides {

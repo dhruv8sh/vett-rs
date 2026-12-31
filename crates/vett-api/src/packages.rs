@@ -30,6 +30,9 @@ pub struct BindingDto {
     /// Shown with the item rather than the tab.
     #[serde(default)]
     pub item: bool,
+    /// A click on a row runs it, to show or hide the row's details.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub on_click: bool,
     /// The package whose action it is, when not the page's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<String>,
@@ -130,7 +133,7 @@ pub struct PackagesDto {
 pub struct UiDto {
     /// Built-in list behaviour (`up`, `down`, ...) to keys.
     pub builtins: std::collections::BTreeMap<String, Vec<String>>,
-    /// Shell behaviour (`next_tab`, `help`, ...) to keys.
+    /// Shell behaviour (`next_page`, `help`, ...) to keys.
     pub global: std::collections::BTreeMap<String, Vec<String>>,
     /// `theme.ron` as JSON.
     pub theme: Value,
@@ -227,6 +230,9 @@ pub enum PackageNotice {
     Changed { generation: u64 },
     /// Projects or focus groups changed: fetch them again.
     Projects,
+    /// There is a newer vett, a restart is pending, or the machine is kept awake or no longer:
+    /// fetch the status again.
+    Status,
     /// What a newer daemon says.
     #[serde(other)]
     Other,

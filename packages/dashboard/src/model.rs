@@ -7,6 +7,8 @@ use vett_sdk::Host;
 use vett_sdk::protocol::Error;
 use vett_ui::{column, declared_action, field, prune, rule, s};
 
+use crate::view::money;
+
 const ACTIVE_TASK: [&str; 5] = ["planned", "claimed", "in_progress", "in_review", "blocked"];
 
 const SUMMED: [&str; 11] = [
@@ -46,6 +48,7 @@ pub(crate) fn tab() -> Value {
         "icon": "home",
         "shortcut": "o",
         "position": 10,
+        "surfaces": vett_ui::EVERYWHERE,
         "key": "id",
         "fields": fields,
         "columns": [
@@ -57,8 +60,8 @@ pub(crate) fn tab() -> Value {
             column("builds", "builds", Some(6)),
             column("reviews_running", "reviews", Some(7)),
             column("drafts", "drafts", Some(6)),
-            column("cost_today", "$-burned", Some(8)),
-            column("last_activity", "Busy?", Some(4)),
+            column("cost_today", "$ today", Some(8)),
+            column("last_activity", "active", Some(6)),
         ],
         "rules": [
             rule("attention", "Needs attention", "danger", "is:attention"),
@@ -76,6 +79,19 @@ pub(crate) fn tab() -> Value {
         // Cost and the GitHub budget change without events.
         "refresh_every": "1m",
     })
+}
+
+/// A project's tasks in words, for a card, which has no heading to say what a number is.
+fn work(tasks: u64, blocked: u64) -> String {
+    let tasks = match tasks {
+        0 => "no tasks".to_owned(),
+        1 => "1 task".to_owned(),
+        n => format!("{n} tasks"),
+    };
+    if blocked == 0 {
+        return tasks;
+    }
+    format!("{tasks} · {blocked} blocked")
 }
 
 /// A primitive's result, or `None` when it fails: one unavailable source (GitHub down, no
@@ -113,6 +129,10 @@ fn bump(counts: &mut Counts, project: &Value, key: &str) {
     }
 }
 
+/// How far back events are read, and how many are shown, of all projects and of each.
+const EVENTS: u32 = 500;
+const RECENT: usize = 12;
+
 pub(crate) fn source(host: &Host) -> Result<Vec<Value>, Error> {
     let mut counts = Counts::new();
     for t in list(host, "task.list", json!({})) {
@@ -144,7 +164,7 @@ pub(crate) fn source(host: &Host) -> Result<Vec<Value>, Error> {
     }
     // The newest event per project, by project id.
     let mut last: HashMap<String, Value> = HashMap::new();
-    for e in list(host, "event.list", json!({ "limit": 500 })) {
+    for e in list(host, "event.list", json!({ "limit": EVENTS })) {
         if !e["project"].is_null() {
             last.insert(s(&e["project"]), e["at"].clone());
         }
@@ -192,6 +212,8 @@ pub(crate) fn source(host: &Host) -> Result<Vec<Value>, Error> {
                 "reviews_queued": n("queued"),
                 "reviews_running": n("running"),
                 "drafts": n("drafted"),
+                "work": work(n("tasks"), n("blocked")),
+                "spent": format!("{} today", money(&spent("today_total"))),
                 "cost_today": spent("today_total"),
                 "cost_week": spent("week_total"),
             }))
@@ -268,13 +290,23 @@ pub(crate) fn summary(host: &Host, rows: &[Value]) -> Value {
             })
         })
         .collect();
-    let events: Vec<Value> = list(host, "event.list", json!({ "limit": 12 }))
+    let events: Vec<Value> = list(host, "event.list", json!({ "limit": EVENTS }))
         .iter()
         .rev()
         .map(|e| {
             json!({ "at": e["at"], "kind": e["kind"], "project": names.get(&s(&e["project"])) })
         })
         .collect();
+    // A quiet project's last events are not among the newest of all.
+    let mut recent: HashMap<&str, Vec<&Value>> = HashMap::new();
+    for e in &events {
+        if let Some(project) = e["project"].as_str() {
+            let its = recent.entry(project).or_default();
+            if its.len() < RECENT {
+                its.push(e);
+            }
+        }
+    }
 
     let github = attempt(host, "system.github_limits", json!({})).map(|g| {
         let (rest, graphql) = (&g["rest"], &g["graphql"]);
@@ -294,7 +326,8 @@ pub(crate) fn summary(host: &Host, rows: &[Value]) -> Value {
         "cost": cost,
         "builds": builds,
         "reviews": reviews,
-        "events": events,
+        "events": events[..events.len().min(RECENT)],
+        "recent": recent,
         "github": github,
         "daemon": daemon,
     }))
@@ -325,18 +358,14 @@ pub(crate) fn action(
     let mut take = |k: &str| a.remove(k).unwrap_or(Value::Null);
     match action {
         "task" => {
-            let issue = match take("issue") {
-                Value::String(n) => n
-                    .strip_prefix('#')
-                    .unwrap_or(&n)
-                    .trim()
-                    .parse::<u64>()
-                    .map_or(Value::Null, Value::from),
-                other => other,
+            let issue = vett_ui::typed_number("issue", &take("issue"))?;
+            // A phone's form names it: the rows may be a selection made before.
+            let project = match take("project") {
+                Value::Null => first(rows)?["project"].clone(),
+                named => named,
             };
-            let project = first(rows)?["project"].clone();
-            host.primitive(
-                "task.create",
+            vett_ui::create_task(
+                host,
                 prune(json!({
                     "name": take("name"),
                     "project": project,

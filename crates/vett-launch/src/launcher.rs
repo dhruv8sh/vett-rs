@@ -3,6 +3,7 @@
 //! Built-in launchers (`claude`, `codex`, `vscode-claude`, `vscode-codex`)
 //! implement [`Launcher`] and register in [`LauncherRegistry`].
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -11,19 +12,21 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use crate::apps;
 use crate::clipboard;
 use crate::mode::Mode;
 use crate::refs::{self, Attached};
 use crate::terminal::{Terminal, TerminalError};
 use crate::{Plan, PromptTooLong, spawn};
 
-/// How a launcher delivers the initial prompt to the agent or editor.
+/// How a launcher delivers the initial prompt to the agent or editor. It is only put in the
+/// input: the person reads it, and sends it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptDelivery {
     /// Passed directly as a CLI argument.
     CliArg,
+    /// Pasted into the agent's input by the daemon that runs it.
+    Paste,
     /// Encoded in a URI / deep link.
     DeepLink,
     /// Copied to the system clipboard (with a file fallback when headless).
@@ -36,6 +39,7 @@ impl PromptDelivery {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::CliArg => "cli_arg",
+            Self::Paste => "paste",
             Self::DeepLink => "deep_link",
             Self::Clipboard => "clipboard",
             Self::None => "none",
@@ -64,6 +68,20 @@ pub struct LauncherCapabilities {
     pub supports_add_dir: bool,
 }
 
+impl LauncherCapabilities {
+    /// An agent's CLI in a terminal that takes everything vett can pass.
+    pub const TERMINAL: Self = Self {
+        interactive: true,
+        headless: false,
+        prompt_delivery: PromptDelivery::CliArg,
+        supports_mode: true,
+        supports_effort: true,
+        supports_model: true,
+        supports_persona: true,
+        supports_add_dir: true,
+    };
+}
+
 /// Machine environment and configured app paths supplied by the caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaunchEnv {
@@ -71,16 +89,10 @@ pub struct LaunchEnv {
     pub terminal: Option<Terminal>,
     /// Why no terminal was resolved (surfaced only by terminal-based launchers).
     pub terminal_error: Option<TerminalError>,
-    /// Directory for temporary launcher scripts and prompt fallback files.
-    pub script_dir: PathBuf,
-    /// Path or program name for `claude` (default `claude`).
-    pub claude_bin: PathBuf,
-    /// Path or program name for `codex` (default `codex`).
-    pub codex_bin: PathBuf,
+    /// Agents' programs by agent name; see [`Self::program`].
+    pub programs: BTreeMap<String, PathBuf>,
     /// VS Code CLI command from `apps.vscode` (default `code`).
     pub vscode_cmd: String,
-    /// Browser / URL opener command from `apps.browser` (default OS opener).
-    pub browser_cmd: Option<String>,
     /// Milliseconds to wait after opening a VS Code workspace window before triggering the
     /// extension URI so the window is focused and the extension host is active.
     pub uri_delay_ms: u64,
@@ -91,18 +103,23 @@ impl Default for LaunchEnv {
         Self {
             terminal: None,
             terminal_error: None,
-            script_dir: PathBuf::from("/tmp"),
-            claude_bin: PathBuf::from("claude"),
-            codex_bin: PathBuf::from("codex"),
+            programs: BTreeMap::new(),
             vscode_cmd: "code".to_string(),
-            browser_cmd: None,
             uri_delay_ms: 1500,
         }
     }
 }
 
+impl LaunchEnv {
+    /// The program of the agent `agent`: the configured one, else its name on `PATH`.
+    pub fn program(&self, agent: &str) -> PathBuf {
+        let set = self.programs.get(agent).cloned();
+        set.unwrap_or_else(|| PathBuf::from(agent))
+    }
+}
+
 /// Generic input to any [`Launcher`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaunchInput {
     pub task: String,
     pub worktree: PathBuf,
@@ -115,6 +132,8 @@ pub struct LaunchInput {
     pub effort: Option<String>,
     pub model: Option<String>,
     pub persona: Option<String>,
+    /// Tells the agent which vett task it works on; none in a worktree without one.
+    pub note: Option<String>,
     pub env: LaunchEnv,
 }
 
@@ -144,6 +163,32 @@ impl LaunchInput {
         }
     }
 
+    /// [`Self::full_prompt`] after the task's note, for an agent that can be told of its task
+    /// in no other way.
+    pub fn noted_prompt(&self) -> String {
+        let prompt = self.full_prompt();
+        match &self.note {
+            Some(note) if prompt.is_empty() => format!("{note}\n\n"),
+            Some(note) => format!("{note}\n\n{prompt}"),
+            None => prompt,
+        }
+    }
+
+    /// What was asked for that a launcher with `can` does not pass on.
+    pub fn ignored(&self, can: &LauncherCapabilities) -> Vec<String> {
+        let mut out = Vec::new();
+        if !can.supports_mode && self.mode != Mode::Default {
+            out.push(format!("mode={}", self.mode.as_str()));
+        }
+        if let Some(effort) = self.effort.as_ref().filter(|_| !can.supports_effort) {
+            out.push(format!("effort={effort}"));
+        }
+        if let Some(model) = self.model.as_ref().filter(|_| !can.supports_model) {
+            out.push(format!("model={model}"));
+        }
+        out
+    }
+
     pub fn title(&self) -> String {
         format!("vett: {}", self.task)
     }
@@ -169,10 +214,6 @@ pub enum LaunchStep {
     },
     /// Waits briefly so a newly opened GUI window can take focus before a URI fires.
     DelayMs(u64),
-    OpenUrl {
-        url: String,
-        browser: Option<String>,
-    },
     CopyClipboard {
         text: String,
         task: String,
@@ -253,6 +294,8 @@ impl LaunchError {
 /// Plug-and-play launcher interface for terminal CLIs, IDE extensions and desktop apps.
 pub trait Launcher: Send + Sync {
     fn id(&self) -> &str;
+    /// The agent it opens, by its name in vett's catalog of agents.
+    fn agent(&self) -> &str;
     fn description(&self) -> &str;
     fn source(&self) -> LauncherSource;
     fn capabilities(&self) -> &LauncherCapabilities;
@@ -304,6 +347,30 @@ impl LauncherRegistry {
 }
 
 impl PreparedLaunch {
+    /// Hands every agent that would run in a window to `host`: the window then runs what it
+    /// answers, and there is none for `None`.
+    pub fn host_agents<E>(
+        &mut self,
+        mut host: impl FnMut(&Plan) -> Result<Option<Vec<OsString>>, E>,
+    ) -> Result<(), E> {
+        let mut steps = Vec::new();
+        for step in std::mem::take(&mut self.steps) {
+            let LaunchStep::SpawnTerminal(plan) = step else {
+                steps.push(step);
+                continue;
+            };
+            if let Some(command) = host(&plan)? {
+                let plan = plan.showing(&command);
+                self.commands = vec![plan.window()];
+                steps.push(LaunchStep::SpawnTerminal(plan));
+            } else {
+                self.commands = vec![self.agent_argv.clone()];
+            }
+        }
+        self.steps = steps;
+        Ok(())
+    }
+
     /// Executes every step in order, returning the first process pid (if any) and any
     /// runtime warnings (for example if clipboard copy fell back to a file).
     pub fn execute(&self, fallback_dir: &Path) -> Result<LaunchOutcome, LaunchError> {
@@ -345,19 +412,6 @@ impl PreparedLaunch {
                     if *ms > 0 {
                         std::thread::sleep(std::time::Duration::from_millis(*ms));
                     }
-                }
-                LaunchStep::OpenUrl { url, browser } => {
-                    let argv = apps::browser_argv(browser.as_deref(), url).map_err(|message| {
-                        LaunchError::Invalid {
-                            message,
-                            hint: Some("check `apps.browser` setting".to_string()),
-                        }
-                    })?;
-                    let (prog, rest) = argv.split_first().ok_or_else(|| LaunchError::Invalid {
-                        message: "empty browser command".to_string(),
-                        hint: None,
-                    })?;
-                    spawn_detached(Path::new(prog), rest, Path::new("/"), &[])?;
                 }
                 LaunchStep::CopyClipboard { text, task, notice } => match clipboard::copy(text) {
                     Ok(()) => {
@@ -443,7 +497,8 @@ fn run_command_with_timeout(
     for (k, v) in env {
         cmd.env(k, v);
     }
-    let mut child = cmd.spawn().map_err(|e| LaunchError::DependencyMissing {
+    let child = crate::clipboard::spawn_retrying_busy(|| cmd.spawn());
+    let mut child = child.map_err(|e| LaunchError::DependencyMissing {
         message: format!("cannot start `{}`: {e}", program.display()),
         hint: None,
     })?;
@@ -483,6 +538,9 @@ mod tests {
 
     impl Launcher for DummyLauncher {
         fn id(&self) -> &str {
+            self.0
+        }
+        fn agent(&self) -> &str {
             self.0
         }
         fn description(&self) -> &str {

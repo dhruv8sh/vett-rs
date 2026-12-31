@@ -24,6 +24,20 @@ pub enum CellAlign {
     Right,
 }
 
+/// One entry of a `menu`: runs `effect`, as a button's, when picked.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MenuItem {
+    pub label: String,
+    pub effect: Json,
+    /// A choice that is on or off: the ones that are on have a check mark.
+    #[serde(default)]
+    pub checked: Option<bool>,
+    /// `danger` for what cannot be undone.
+    #[serde(default)]
+    pub tone: Option<Tone>,
+}
+
 /// A button's emphasis.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -165,6 +179,8 @@ pub struct Submit {
     pub action: String,
     /// Merged with the field values (these win).
     pub args: Option<Json>,
+    /// What it says while the action runs.
+    pub progress: Option<vett_view::SubmitProgress>,
 }
 
 /// One page of a `tabs` widget.
@@ -200,6 +216,9 @@ pub enum GuiWidget {
         #[serde(default)]
         sizes: Option<Vec<Size>>,
         gap: Option<f32>,
+        /// The highlighted item's toolbar: what other packages add for it comes first.
+        #[serde(default)]
+        item: bool,
     },
     Block {
         child: Node,
@@ -233,6 +252,19 @@ pub enum GuiWidget {
         /// Colour each row's text by its rule tag's tone (default true).
         #[serde(default)]
         tint: Option<bool>,
+    },
+    /// The model's rows, one card each, for a phone.
+    Cards {
+        /// The column whose cell is the title.
+        title: String,
+        /// The columns whose cells are on each line below it.
+        lines: Vec<Vec<String>>,
+        /// Show the rule tag (default true).
+        show_tags: Option<bool>,
+        /// Text when no row passes.
+        empty: Option<String>,
+        /// Only the rows with these ids, such as those of one column of a board.
+        only: Option<Vec<String>>,
     },
     List {
         items: Vec<ListItem>,
@@ -277,6 +309,20 @@ pub enum GuiWidget {
         label: String,
         effect: Json,
         /// `primary`, `secondary` (default), `ghost` or `danger`; default from the label.
+        #[serde(default)]
+        variant: Option<ButtonVariant>,
+        /// A filter that is on or off, drawn as a check box instead of a button.
+        #[serde(default)]
+        checked: Option<bool>,
+    },
+    /// A button that opens a list to pick from: actions, or the values of a filter.
+    Menu {
+        label: String,
+        items: Vec<MenuItem>,
+        /// What a filter is set to, shown after the label.
+        #[serde(default)]
+        value: Option<String>,
+        /// As a button's; not from the label.
         #[serde(default)]
         variant: Option<ButtonVariant>,
     },
@@ -406,6 +452,13 @@ impl GuiWidget {
         out
     }
 
+    /// Whether it draws the highlighted item's toolbar.
+    pub fn has_item_toolbar(&self) -> bool {
+        let mut found = false;
+        self.walk(&mut |w| found |= matches!(w, GuiWidget::Row { item: true, .. }));
+        found
+    }
+
     /// Calls `f` on every widget drawn, depth first.
     pub fn walk<'a>(&'a self, f: &mut impl FnMut(&'a GuiWidget)) {
         f(self);
@@ -472,6 +525,10 @@ mod tests {
             json!({ "type": "empty", "text": "nothing" }),
             json!({ "type": "button", "label": "Open", "effect": { "open_tab": "prs" } }),
             json!({ "type": "link", "text": "docs", "url": "https://x" }),
+            json!({ "type": "menu", "label": "More", "variant": "ghost", "items": [
+                { "label": "Close", "effect": { "action": "close" }, "tone": "danger" } ] }),
+            json!({ "type": "menu", "label": "Status", "value": "Done", "items": [
+                { "label": "Done", "effect": { "query": "" }, "checked": true } ] }),
             json!({ "type": "tabs", "selected": 2, "select": { "state_key": "page" }, "pages": [
                 { "title": "A", "child": { "type": "hints" } },
                 { "title": "B", "badge": "3", "tone": "danger", "child": { "type": "hints" } },

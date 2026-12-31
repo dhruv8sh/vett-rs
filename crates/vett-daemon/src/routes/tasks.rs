@@ -96,7 +96,7 @@ pub async fn suggest_base(
         .with(AgentClass::Helper, &over)
         .map_err(ApiError::invalid)?;
     // Before gathering anything: without an agent there is nothing to ask.
-    let advisor = s.agent.advisor()?;
+    let advisor = s.agent.advisor(&profile.agent)?;
     s.costs.gate(Some(project.id), req.force_over_cap).await?;
     let reference = issue.as_ref().map_or_else(
         || format!("base:{}", project.name),
@@ -321,6 +321,7 @@ pub async fn launch_plan(
         persona: prepared.persona_text,
         context: prepared.context_files.into_iter().map(|g| g.path).collect(),
         issue,
+        note: Some(vett_core::task::task_note(&task)),
         warnings,
         project_root,
     }))

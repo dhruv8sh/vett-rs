@@ -32,6 +32,7 @@ const IDLE: Busy = Busy {
     builds_running: 0,
     builds_queued: 0,
     helpers: 0,
+    agents: 0,
 };
 
 #[test]
@@ -117,11 +118,13 @@ fn the_reason_names_every_kind_of_work() {
         builds_running: 2,
         builds_queued: 0,
         helpers: 1,
+        agents: 2,
     };
-    assert_eq!(busy.total(), 7);
+    assert_eq!(busy.total(), 9);
     assert_eq!(
         busy.reason().unwrap(),
-        "1 review running, 3 reviews queued, 2 builds running, 1 agent call running"
+        "1 review running, 3 reviews queued, 2 builds running, 1 agent call running, \
+         2 agent sessions open"
     );
     assert_eq!(IDLE.reason(), None);
 }

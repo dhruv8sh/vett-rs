@@ -31,6 +31,7 @@ vett.ron          what loads, and where the other files are
 config.ron        settings (was config.toml)
 keymaps.ron       key bindings
 theme.ron         look
+mobile.ron        the phone app's tabs
 packages/<name>/  package.ron, config.ron, the binary
 ```
 
@@ -44,6 +45,7 @@ daemon creates the missing ones when it starts.
     keymaps: "keymaps.ron",
     config: "config.ron",
     theme: "theme.ron",
+    mobile: "mobile.ron",
     packages: [
         (name: "reviews", enabled: true),
         (name: "guard", projects: ["owner/name", "~/work/thing"]),
@@ -89,8 +91,11 @@ tabs: [
 ```
 
 The order is that of the bar. A string is a tab with that one page; a tab with several shows a
-switcher (under the bar in the TUI, under the header in the desktop app): `[` and `]` turn the pages (`{` and `}` on a page that uses those keys
-itself, and the switcher names the pair that works), and a digit picks one. `key` is pressed
+switcher (under the bar in the TUI, under the header in the desktop app): `[` and `]` turn the pages, and go on in
+the next or previous tab after the last or first. `[` and `]` never reach a package: vett takes them
+first, on every page, and leaves out (and reports) a binding of a package or of `keymaps.ron` that
+puts anything else on them. For the views inside a page, such as the parts of a detail pane, use `{`
+and `}` (`vett_ui::page_commands`). `key` is pressed
 with `ctrl`. Tabs do not nest.
 
 `ctrl+enter` sends a form from any of its fields, in a popup also when none has the keys. A
@@ -121,6 +126,42 @@ A package lists its pages in `package.ron`, in the order its own tab shows them:
 another version: its own pages are shown, and the diagnostics say to rebuild it). Without `pages`, every
 declared one is offered. Views go to a page with
 `{"open_tab": "page:github:runs"}` or `{"open_tab": {"tab": "page:…", "query": "…"}}`.
+
+### mobile.ron
+
+Which tabs the phone app shows, and which pages are in each:
+
+```ron
+(
+    tabs: [
+        "page:github:prs",
+        (title: "Work", icon: "tasks", pages: ["page:tasks:tasks", "page:git:worktrees"]),
+    ],
+)
+```
+
+`tabs` works as in `vett.ron`: the order is that of the app, a string is a tab with one page, a tab
+the list has no page of comes at the end, and the same mistakes are reported. It differs in this:
+
+- A tab has no `key`, as a phone has none. It may have an `icon`, a name the app knows; without one
+  it has its first page's.
+- Only pages for a phone count ([On a phone](#on-a-phone)); naming another is reported.
+- A page may be here and in no tab of `vett.ron`: then only the phone shows it, and the other way
+  round.
+
+Without `tabs`, or without the file, the phone has the tabs of `vett.ron`, with only their pages for
+a phone. The terminal and the desktop never read this file.
+
+A phone gets its tabs when it connects, and again whenever this file, `vett.ron` or the packages
+change: added, removed, approved, or with other pages. After a mistake that makes the file
+unreadable, such as half an edit, the phone keeps the tabs it had, and the diagnostics say where the
+mistake is.
+
+For frontends: the models socket sends each client the catalogue of the surface in its `hello`, and
+a phone takes its tabs from there. In `GET /v1/packages` the `parent`, `position`, `tab_title`,
+`shortcut` and `icon` of a page are those of the terminal and the desktop; its place on a phone is
+under `mobile` (`position`, `parent`, `tab_title`, `icon`, and `only` when no tab of `vett.ron` has
+the page). A page without `mobile` is not on the phone.
 
 ### keymaps.ron
 
@@ -172,17 +213,15 @@ References start with the kind of thing they name, and groups with the kind of p
 | `action:PACKAGE:PAGE:ACTION` | an action, on the tab (page) with that id |
 | `shell:list:VERB` | `up`, `down`, `top`, `bottom`, `page_up`, `page_down`, `select`, `select_all`, `clear`, `query` |
 | `page:PACKAGE:PAGE` | a page: go there |
-| `shell:tab:VERB` | `next`, `prev` (`tab`, `shift+tab`) |
-| `shell:switch:VERB` | `next`, `prev` page of the tab (`]`, `[`) |
-| `shell:switch_alt:VERB` | the same (`}`, `{`), for pages that use `[` and `]` themselves |
+| `shell:switch:VERB` | `next`, `prev` page, and from the last or first page the next or previous tab (`]`, `[`) |
 | `shell:app:VERB` | `projects`, `diagnostics`, `refresh`, `help`, `quit` |
 
 A `page:` group holds the keys of the page and of its rows, and wins over the
 `package:context` groups for the same page. A `pane:` group applies while the detail pane is
 open. The earlier spelling (`package:context`, `package:context:action`, `vett:list:…`,
 `vett:shell:…`) still works, in one file with the new one; diagnostics and `vett doctor` list
-what it is called now. `"]": "vett:shell:next_tab"` and `"[": "vett:shell:prev_tab"`, which
-vett used to write into every file, are ignored: those keys turn pages now. `accepts` takes `"page:github:prs"` and `"page:github:*"`
+what it is called now. Lines for `shell:tab:…` and `vett:shell:next_tab` (`tab`,
+`shift+tab`), which vett used to write into every file, are ignored: `[` and `]` switch tabs too. `accepts` takes `"page:github:prs"` and `"page:github:*"`
 too. `page`, `pane`, `action`, `shell`, `global` and `vett` cannot be package names.
 
 The file is created with vett's own keys, and each package's groups are added the first time
@@ -203,9 +242,10 @@ binding. Its `quit` does nothing while a wizard is open.
 | `k` `j` `g` `G` (or arrows, `home`, `end`), `pageup`/`ctrl+u`, `pagedown`/`ctrl+d` | move |
 | `space`, `ctrl+a`, `esc` | select, select all, close what is open and then clear the selection |
 | `/` | edit the query |
-| `tab`, `shift+tab` | next, previous tab |
-| `]` `[`, `}` `{` | next, previous page of the tab, or view of the page |
+| `]` `[` | next, previous page; past the last page of a tab the next tab, before the first the previous one |
+| `}` `{` | next, previous view inside the page, where it has several |
 | `ctrl+1`..`ctrl+9`, `ctrl+<tab's letter>` (or `alt+`) | go to a tab |
+| ``ctrl+` `` (desktop) | show or hide the terminal; while it has the keyboard it gets every other key |
 | `P` or `F`, `D`, `r` or `f5`, `?`, `q` `ctrl+c` `ctrl+q` | focus projects, diagnostics, reload, help, quit |
 
 First-party packages give one verb one key: `enter` inspect, `o` open in the browser, `t`
@@ -274,7 +314,9 @@ nothing about the order they start in, and two packages may depend on each other
 its own actions on those pages: `to` is a page, `action` one of `actions` (`page:name`, or the
 name alone when only one page has it), `params` as in `keymaps.ron`. The action then takes that
 page's rows without `accepts`. Its key comes after the page's own in the hints, `?` lists it
-under the package's name, and the desktop app shows a button for it above the page.
+under the package's name, and the desktop app shows a button for it: first in the highlighted item's
+toolbar (the `row` with `"item": true`, which `vett_ui::with_actions` draws), else above the
+page. A filter is `vett_ui::filter`, a check box, not a button.
 
 | Case | Result |
 |---|---|
@@ -287,6 +329,21 @@ Approving a package shows both, and asking for more of either needs a new approv
 
 The packages vett ships use this: Tasks adds `l` (new task) to pull requests, review requests
 and milestone items, and Rust adds `b` (build) to tasks and worktrees.
+
+### On a phone
+
+A page is also on a phone when its tab says so: `"surfaces": vett_ui::EVERYWHERE`
+([`mobile.ron`](#mobileron) says in which tab). The view call
+then has `Surface::Mobile`, a size in points (about 360 to 430 wide) and no keys. Build the page with
+`vett_ui::phone`: rows as `vett_ui::cards` (with `only`, a list of ids, for some of them), and the detail or a form in place of the list, with a way
+back. Everything a page can do there needs a button. `launch` opens windows on the computer, so a
+phone's page leaves it out. Components are drawn by `Package::component` as on the desktop, in a
+phone's width, but each step of a scroll is a picture the computer sends: a list there is
+`cards`. `vett_pkg_testkit::check_every_state` checks all of this.
+
+A phone paired to only read may draw pages and use their buttons, but the daemon refuses it every
+action and every primitive that changes something. It cannot see what a package changes by its own
+means, such as a file it writes itself: do that in an action, never in a view or a view's command.
 
 ## Actions
 
@@ -425,16 +482,71 @@ query, focused projects, form values, extras and the drawing area's size.
 A form whose id equals `state.mode` is a wizard: it is cleared and closed once its action
 succeeds, and takes the keys when it appears.
 
+A form acts on the selected rows, or on the highlighted one when none is selected. Those can be
+different rows, so take what it shows from `Model::target` (the one row it acts on) and its title from
+`Model::about` (`3 selected issues` when there are several), never from `Model::focused`. Open a form
+for one row with `vett_ui::on_one`, which says why when several are selected, and one for all of them
+with `on_rows`. Give `vett_ui::open` a value for every field, `""` too: what was typed stays until the
+action succeeds, and would be offered for the next row. `check_every_state` checks the first.
+
+A query with `group:FIELD` (`group:project`) shows the table's rows under a heading per value, on both
+surfaces: rows keep the order of `sort:` within a group, and the group whose row sorts first comes
+first. The field's own column is left out, and with one group there are no headings. It works on every
+page when typed; a page can start with it (`initial_query`) and offer it with
+`vett_ui::by_project_command` and `vett_ui::by_project_filter`, or with the drop-down
+`vett_ui::group_menu` for several fields. The drop-down writes the word into the filter text, and
+changes or removes what it wrote; a `group:` that was typed has to be removed by hand first, which it
+says when something is picked. vett's Pull requests and Issues pages have the drop-down; none starts grouped.
+
+A column with `cut_middle: true` shortens a text that does not fit in its middle (`trusted…server`).
+
 ## The component library
 
 `vett-ui` (`crates/vett-ui`) is what vett's own packages are built from, and is public API for
 yours: widgets (tables, forms, lists, layout, badges, overlays), view state and wizards,
-effects (notify, open a tab or URL, copy), draft-then-confirm, tab specifications and
+effects (notify, open a tab or URL, copy), draft-then-confirm, one call per row that says what was
+already changed when one fails (`each`), typed numbers (`typed_number`), what a list lacks
+(`counts_noted`), tab specifications and
 declared actions and components. Widgets take colour **roles** (`Role::Danger`), never
 colours. See the crate's documentation.
 
+A command named `inspect` shows and hides the highlighted row's details (`state.detail`), and a click
+on a row runs it: another row's details show, the highlighted row's hide. Mark a command of another
+name with `Command::clicked`. A page without one only highlights.
+
+Every table has a check box on each row and one over them for all rows shown, in the terminal by key
+(`space`, `ctrl+a`) and in the desktop app also by click; there shift+click selects a range. On a
+phone a long press selects a card, and while some are selected a tap does too. `{selection}` includes
+selected rows that the query hides.
+
+A desktop toolbar takes buttons, check boxes (`filter`), links and drop-downs. In a toolbar that is
+too narrow they move into the `⋯` menu, drop-downs as menus of their own:
+
+```rust
+// Actions.
+menu("Change", vec![
+    menu_item("Close", json!({ "action": "close", "rows": rows })),
+    merge(menu_item("Delete", json!({ "action": "delete", "rows": rows })), json!({ "tone": "danger" })),
+])
+// One value of a field, or any: changes `status:…` in the query and nothing else.
+// `statuses` are (what it is called, value); `label` and `labels` would be one field's names.
+filter_menu(view, "Status", &["status"], &statuses)
+// Rows under headings, by one of these fields or in one list: `group:…` in the query.
+group_menu(view, &[("Project", "project"), ("Author", "author")])
+// The order: `sort:…` in the query, in place of the one there.
+sort_menu(view, &[("Recently updated", "updated-desc"), ("Title", "title-asc")])
+// One of several of your own: (label, whether it is set, effect).
+choice("By", vec![("action".into(), true, effect_a), ("day".into(), false, effect_b)])
+```
+
+An entry runs any effect a button can. The terminal has no toolbars: give it a key for the same.
+
 Form fields are `text`, `area` (several lines: `enter` starts a new one, `ctrl+enter` sends),
 `secret`, `select`, `check` and `multi`.
+
+While a form's action runs, its button is replaced by `action: in progress…`. A `submit` with
+`"progress": { "text": "Asking the agent…", "when": { "base": "auto" } }` says that text instead
+when the named fields have those values (`when` is optional).
 
 ### Components
 

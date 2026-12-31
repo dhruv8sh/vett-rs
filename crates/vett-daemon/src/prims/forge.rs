@@ -10,10 +10,10 @@ use axum::extract::{Path, State};
 use vett_api::{
     AddAssigneesReq, BoardViewsDto, CiJobsDto, CiJobsParams, CiLogDto, CiLogParams, CiRerunReq,
     CiRunsParams, CommentDto, CommentReq, CreateLabelReq, EditLabelsReq, ForgeItemDto,
-    ForgeMetaParams, IssueDto, IssueGraphDto, IssueGraphParams, IssuePlanDto, ItemUpdateDto,
-    LabelDto, ListDto, ListParams, MergePrReq, MergedPrDto, MilestoneDto, MilestoneItemsParams,
-    PullRequestDto, SetBlockedByReq, SetDraftReq, SetMilestoneReq, SetParentReq, SetStatusReq,
-    ViewItemsDto, ViewItemsParams, WorkflowRunDto,
+    ForgeMetaParams, IssueDto, IssueGraphDto, IssueGraphParams, IssuePlanDto, IssueShowDto,
+    IssueShowParams, ItemUpdateDto, LabelDto, ListDto, ListParams, MergePrReq, MergedPrDto,
+    MilestoneDto, MilestoneItemsParams, PullRequestDto, SetBlockedByReq, SetDraftReq,
+    SetMilestoneReq, SetParentReq, SetStatusReq, ViewItemsDto, ViewItemsParams, WorkflowRunDto,
 };
 use vett_engine::{Cx, PrimError, PrimitiveDef, primitive};
 
@@ -25,6 +25,7 @@ use crate::routes::issue_graph as g;
 pub const PRIMITIVES: &[PrimitiveDef] = &[
     PR_LIST,
     ISSUE_LIST,
+    ISSUE_GET,
     MILESTONE_LIST,
     LABEL_LIST,
     MILESTONE_ITEMS,
@@ -55,6 +56,7 @@ pub const COVERAGE: &[(&str, Coverage)] = &[
         Coverage::No("streams reach packages as protocol events"),
     ),
     ("forge::issues", Coverage::Primitive("issue.list")),
+    ("forge::issue", Coverage::Primitive("issue.get")),
     ("forge::milestones", Coverage::Primitive("milestone.list")),
     ("forge::labels", Coverage::Primitive("label.list")),
     (
@@ -140,6 +142,13 @@ async fn pr_list(cx: &Cx, args: ListParams) -> Result<ListDto<PullRequestDto>, P
 #[primitive(ns = "issue", caps = forge_read, effect = read, boxed)]
 async fn issue_list(cx: &Cx, args: ListParams) -> Result<ListDto<IssueDto>, PrimError> {
     let Json(out) = h::issues(State(state(cx)?), ApiQuery(args)).await?;
+    Ok(out)
+}
+
+/// One issue with its description and comments.
+#[primitive(ns = "issue", caps = forge_read, effect = read, boxed)]
+async fn issue_get(cx: &Cx, args: IssueShowParams) -> Result<IssueShowDto, PrimError> {
+    let Json(out) = h::issue(State(state(cx)?), ApiQuery(args)).await?;
     Ok(out)
 }
 

@@ -15,7 +15,7 @@ use crate::vcs::{LocalBranch, WorktreeEntry};
 /// What [`TaskService::prune_branches`] considers and may do.
 #[derive(Debug, Clone, Default)]
 pub struct BranchPruneOpts {
-    /// Every local branch, not only `vett/*` ones (the default branch is never a candidate).
+    /// Every local branch, not only those of tasks (the default branch is never a candidate).
     pub all: bool,
     /// Also delete branches with unpushed commits and no open pull request, and branches
     /// checked out in a clean worktree without an agent (the worktree is removed first).
@@ -212,8 +212,8 @@ impl ProjectState<'_> {
 }
 
 impl TaskService {
-    /// Deletes the local `vett/*` branches (every branch with `all`) of the projects in scope
-    /// that are safe to delete: their pull request merged or closed, no commits beyond the
+    /// Deletes the local branches of tasks, and the `vett/*` ones earlier versions made (every
+    /// branch with `all`), of the projects in scope that are safe to delete: their pull request merged or closed, no commits beyond the
     /// default branch, or every commit on a remote. Kept, with the reason: the default and
     /// current branches, a branch checked out in a worktree with an agent, one checked out
     /// elsewhere, one with commits its merged or closed pull request never got and one with
@@ -249,7 +249,9 @@ impl TaskService {
                 }
             };
             for b in branches {
-                if b.name == project.default_branch || !(opts.all || b.name.starts_with("vett/")) {
+                let ours =
+                    b.name.starts_with("vett/") || state.tasks.iter().any(|t| t.branch == b.name);
+                if b.name == project.default_branch || !(opts.all || ours) {
                     continue;
                 }
                 if let Some(only) = &opts.only

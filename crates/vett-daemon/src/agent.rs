@@ -1,54 +1,64 @@
-//! Which review agent runs reviews. The agent is looked up each time a review starts, so
-//! installing Claude Code needs no daemon restart, and a daemon without it still starts.
+//! The agents that run reviews and write texts, by name. One is looked up each time it is
+//! needed, so installing an agent needs no daemon restart, and a daemon without any starts.
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use vett_agent_claude::ClaudeReviewAgent;
 use vett_agent_codex::CodexAgent;
 use vett_core::agent_adapter::{self, AgentAdapter};
+use vett_core::agents;
 use vett_core::error::{PortError, PortErrorKind};
-use vett_core::ports::{BaseAdvisor, DraftWriter, ReviewAgent};
+use vett_core::ports::{BaseAdvisor, DraftWriter, ReviewAgent, StepAgent};
 use vett_core::review::{ReviewSpec, StartedReview};
+use vett_core::workflow::step::Role;
 
-/// Finds the agent to run a review with.
-pub trait AgentLocator: Send + Sync {
-    /// The agent, or why there is none (a `Missing` error with an install hint).
-    fn locate(&self) -> Result<Arc<dyn ReviewAgent>, PortError>;
-    /// The agent that suggests base branches, or why there is none. None by default.
-    fn advisor(&self) -> Result<Arc<dyn BaseAdvisor>, PortError> {
-        Err(missing_claude(None))
-    }
-    /// The agent that writes pull request and issue texts, or why there is none. None by
-    /// default.
-    fn writer(&self) -> Result<Arc<dyn DraftWriter>, PortError> {
-        Err(missing_claude(None))
-    }
-    /// The writer of the agent named `agent` (`agent.pr_issue.agent`). Claude's
-    /// [`writer`](Self::writer) by default; other agents only where the locator knows them.
-    fn writer_for(&self, agent: &str) -> Result<Arc<dyn DraftWriter>, PortError> {
-        match agent {
-            "claude" => self.writer(),
-            other => Err(unknown_agent(other)),
-        }
-    }
+use crate::config::AgentsConfig;
+
+/// How long a stopped agent may take to end: the longest of the adapters'.
+pub const KILL_GRACE: Duration = vett_agent_claude::KILL_GRACE;
+
+/// The adapter of `agent` running `program`: the one place an adapter is plugged in.
+fn adapter(agent: &str, program: PathBuf, config: &AgentsConfig) -> Option<Arc<dyn AgentAdapter>> {
+    Some(match agent {
+        "claude" => Arc::new(
+            ClaudeReviewAgent::new(program).with_user_settings(config.claude_user_settings),
+        ),
+        "codex" => Arc::new(CodexAgent::new(program)),
+        _ => return None,
+    })
 }
 
-/// The `Invalid` error for an agent this locator cannot run.
-fn unknown_agent(agent: &str) -> PortError {
-    PortError::new(
-        PortErrorKind::Invalid,
-        format!("the agent `{agent}` is not available"),
-    )
-    .with_hint("set `agent.<class>.agent` to `claude`")
+/// The step port of `agent`, whether or not it is installed: for reading its output.
+pub(crate) fn step_agent_named(agent: &str) -> Option<Arc<dyn StepAgent>> {
+    adapter(agent, agent.into(), &AgentsConfig::default())?.steps()
+}
+
+/// Finds agents by name. Each answers why there is none: `Missing` with an install hint, or
+/// `Invalid` for an agent that cannot do that work.
+pub trait AgentLocator: Send + Sync {
+    fn reviewer(&self, agent: &str) -> Result<Arc<dyn ReviewAgent>, PortError>;
+    /// The agent that suggests base branches. None by default.
+    fn advisor(&self, agent: &str) -> Result<Arc<dyn BaseAdvisor>, PortError> {
+        Err(missing(agent, None))
+    }
+    /// The agent that writes pull request and issue texts. None by default.
+    fn writer(&self, agent: &str) -> Result<Arc<dyn DraftWriter>, PortError> {
+        Err(missing(agent, None))
+    }
+    /// The agent that does a workflow's step in `role`. None by default.
+    fn steps(&self, agent: &str, _role: Role) -> Result<Arc<dyn StepAgent>, PortError> {
+        Err(missing(agent, None))
+    }
 }
 
 /// Always the same agent (tests, or an agent known to be there).
 pub struct FixedAgent(pub Arc<dyn ReviewAgent>);
 
 impl AgentLocator for FixedAgent {
-    fn locate(&self) -> Result<Arc<dyn ReviewAgent>, PortError> {
+    fn reviewer(&self, _: &str) -> Result<Arc<dyn ReviewAgent>, PortError> {
         Ok(self.0.clone())
     }
 }
@@ -61,13 +71,13 @@ pub struct FixedAgents {
 }
 
 impl AgentLocator for FixedAgents {
-    fn locate(&self) -> Result<Arc<dyn ReviewAgent>, PortError> {
+    fn reviewer(&self, _: &str) -> Result<Arc<dyn ReviewAgent>, PortError> {
         Ok(self.review.clone())
     }
-    fn advisor(&self) -> Result<Arc<dyn BaseAdvisor>, PortError> {
+    fn advisor(&self, _: &str) -> Result<Arc<dyn BaseAdvisor>, PortError> {
         Ok(self.advisor.clone())
     }
-    fn writer(&self) -> Result<Arc<dyn DraftWriter>, PortError> {
+    fn writer(&self, _: &str) -> Result<Arc<dyn DraftWriter>, PortError> {
         Ok(self.writer.clone())
     }
 }
@@ -76,132 +86,111 @@ impl AgentLocator for FixedAgents {
 pub struct MissingAgent(pub PortError);
 
 impl AgentLocator for MissingAgent {
-    fn locate(&self) -> Result<Arc<dyn ReviewAgent>, PortError> {
+    fn reviewer(&self, _: &str) -> Result<Arc<dyn ReviewAgent>, PortError> {
         Err(self.0.clone())
     }
-    fn advisor(&self) -> Result<Arc<dyn BaseAdvisor>, PortError> {
+    fn advisor(&self, _: &str) -> Result<Arc<dyn BaseAdvisor>, PortError> {
         Err(self.0.clone())
     }
-    fn writer(&self) -> Result<Arc<dyn DraftWriter>, PortError> {
+    fn writer(&self, _: &str) -> Result<Arc<dyn DraftWriter>, PortError> {
         Err(self.0.clone())
     }
 }
 
-/// Claude Code: `[agents] claude` when configured (a path, or a name looked up on `PATH`),
-/// else `claude` on the daemon's `PATH`. Codex likewise with `[agents] codex`, for texts.
-/// Every port comes through its [`AgentAdapter`], so reviews only run with an adapter that
-/// meets the review contract.
-pub struct ClaudeLocator {
-    pub configured: Option<PathBuf>,
-    /// `[agents] claude_user_settings`: see `ClaudeReviewAgent::with_user_settings`.
-    pub user_settings: bool,
-    /// `[agents] codex`.
-    pub codex: Option<PathBuf>,
-}
+/// The agents of this machine: each at its program in the config's `agents` section, else at
+/// its name on the daemon's `PATH`. Every port comes through its [`AgentAdapter`], so reviews
+/// only run with an adapter that meets the review contract.
+pub struct InstalledAgents(pub AgentsConfig);
 
-impl AgentLocator for ClaudeLocator {
-    fn locate(&self) -> Result<Arc<dyn ReviewAgent>, PortError> {
-        agent_adapter::review_agent(&self.claude()?)
-    }
-    fn advisor(&self) -> Result<Arc<dyn BaseAdvisor>, PortError> {
-        agent_adapter::base_advisor(&self.claude()?)
-    }
-    fn writer(&self) -> Result<Arc<dyn DraftWriter>, PortError> {
-        agent_adapter::draft_writer(&self.claude()?)
-    }
-    fn writer_for(&self, agent: &str) -> Result<Arc<dyn DraftWriter>, PortError> {
-        agent_adapter::draft_writer(self.adapter(agent)?.as_ref())
-    }
-}
-
-impl ClaudeLocator {
-    /// The adapter of the agent named `agent`.
+impl InstalledAgents {
     fn adapter(&self, agent: &str) -> Result<Arc<dyn AgentAdapter>, PortError> {
-        match agent {
-            "claude" => Ok(Arc::new(self.claude()?)),
-            "codex" => Ok(Arc::new(self.codex()?)),
-            other => Err(unknown_agent(other)),
+        let configured = self.0.programs.get(agent);
+        let program = configured.cloned().unwrap_or_else(|| agent.into());
+        match which::which(&program) {
+            Ok(program) => adapter(agent, program, &self.0),
+            // Known, only not installed.
+            Err(_) if adapter(agent, program, &self.0).is_some() => {
+                return Err(missing(agent, configured));
+            }
+            Err(_) => None,
         }
-    }
-
-    fn codex(&self) -> Result<CodexAgent, PortError> {
-        let found = match &self.codex {
-            Some(path) => which::which(path).ok().map(CodexAgent::new),
-            None => CodexAgent::discover(),
-        };
-        found.ok_or_else(|| match &self.codex {
-            Some(path) => PortError::new(
-                PortErrorKind::Missing,
-                format!(
-                    "the agent `{}` (`[agents] codex` in the vett config) was not found",
-                    path.display()
-                ),
+        .ok_or_else(|| {
+            PortError::new(
+                PortErrorKind::Invalid,
+                format!("the agent `{agent}` is not available"),
             )
-            .with_hint(
-                "fix `[agents] codex` in the vett config, or remove it to use `codex` from PATH",
-            ),
-            None => PortError::new(
-                PortErrorKind::Missing,
-                "the Codex CLI (`codex`) is not installed, or not on the vett daemon's PATH",
-            )
-            .with_hint(
-                "install the Codex CLI (https://github.com/openai/codex), or set `[agents] codex` \
-                 in the vett config to its path",
-            ),
+            .with_hint(format!(
+                "set `agent.<class>.agent` to one of {}",
+                agents::WRITERS.join(", ")
+            ))
         })
     }
+}
 
-    fn claude(&self) -> Result<ClaudeReviewAgent, PortError> {
-        let found = match &self.configured {
-            Some(path) => which::which(path).ok().map(ClaudeReviewAgent::new),
-            None => ClaudeReviewAgent::discover(),
-        };
-        match found {
-            Some(agent) => Ok(agent.with_user_settings(self.user_settings)),
-            None => Err(missing_claude(self.configured.as_ref())),
-        }
+impl AgentLocator for InstalledAgents {
+    fn reviewer(&self, agent: &str) -> Result<Arc<dyn ReviewAgent>, PortError> {
+        agent_adapter::review_agent(self.adapter(agent)?.as_ref())
+    }
+    fn advisor(&self, agent: &str) -> Result<Arc<dyn BaseAdvisor>, PortError> {
+        agent_adapter::base_advisor(self.adapter(agent)?.as_ref())
+    }
+    fn writer(&self, agent: &str) -> Result<Arc<dyn DraftWriter>, PortError> {
+        agent_adapter::draft_writer(self.adapter(agent)?.as_ref())
+    }
+    fn steps(&self, agent: &str, role: Role) -> Result<Arc<dyn StepAgent>, PortError> {
+        agent_adapter::step_agent(self.adapter(agent)?.as_ref(), role)
     }
 }
 
-/// The `Missing` error for a Claude Code binary that cannot be found.
-pub fn missing_claude(configured: Option<&PathBuf>) -> PortError {
-    match configured {
-        Some(path) => PortError::new(
-            PortErrorKind::Missing,
+/// The `Missing` error for an agent whose program cannot be found.
+pub fn missing(agent: &str, configured: Option<&PathBuf>) -> PortError {
+    let (message, hint) = match (configured, agents::find(agent)) {
+        (Some(path), _) => (
             format!(
-                "the review agent `{}` (`[agents] claude` in the vett config) was not found",
+                "the agent `{}` (`[agents] {agent}` in the vett config) was not found",
                 path.display()
             ),
-        )
-        .with_hint(
-            "fix `[agents] claude` in the vett config, or remove it to use `claude` from PATH",
+            format!(
+                "fix `[agents] {agent}` in the vett config, or remove it to use `{agent}` from PATH"
+            ),
         ),
-        None => PortError::new(
-            PortErrorKind::Missing,
-            "Claude Code (`claude`) is not installed, or not on the vett daemon's PATH",
-        )
-        .with_hint(
-            "install Claude Code (https://docs.claude.com/en/docs/claude-code), or set \
-             `[agents] claude` in the vett config to its path",
-        ),
-    }
+        (None, info) => {
+            let title = info.map_or(agent, |a| a.title);
+            let url = info.map_or("", |a| a.install_url);
+            let mut start = title.chars();
+            let first = start.next().map(|c| c.to_ascii_uppercase());
+            let name: String = first.into_iter().chain(start).collect();
+            (
+                format!("{name} (`{agent}`) is not installed, or not on the vett daemon's PATH"),
+                format!(
+                    "install {title} ({url}), or set `[agents] {agent}` in the vett config to its \
+                     path"
+                ),
+            )
+        }
+    };
+    PortError::new(PortErrorKind::Missing, message).with_hint(hint)
 }
 
-/// The `ReviewAgent` the review service runs: locates the agent at every start.
+/// The `ReviewAgent` the review service runs: locates the review's agent at every start.
 pub(crate) struct LocatedAgent(pub Arc<dyn AgentLocator>);
 
 #[async_trait]
 impl ReviewAgent for LocatedAgent {
     async fn start(&self, spec: &ReviewSpec) -> Result<StartedReview, PortError> {
-        self.0.locate()?.start(spec).await
+        self.0.reviewer(&spec.agent)?.start(spec).await
     }
 
     async fn reap(&self, log: &std::path::Path) -> Result<usize, PortError> {
-        // An agent that cannot be found now left nothing to stop, or nothing we can name.
-        match self.0.locate() {
-            Ok(agent) => agent.reap(log).await,
-            Err(_) => Ok(0),
+        // The log does not say which agent wrote it; one looks only for its own processes. An
+        // agent that cannot be found now left nothing to stop, or nothing we can name.
+        let mut stopped = 0;
+        for agent in agents::REVIEWERS {
+            if let Ok(agent) = self.0.reviewer(agent) {
+                stopped += agent.reap(log).await?;
+            }
         }
+        Ok(stopped)
     }
 }
 
@@ -209,76 +198,62 @@ impl ReviewAgent for LocatedAgent {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_configured_binary_that_does_not_exist_is_missing() {
-        let locator = ClaudeLocator {
-            user_settings: false,
-            codex: None,
-            configured: Some(PathBuf::from("/nonexistent/vett-test/claude")),
-        };
-        let Err(e) = locator.locate() else {
-            panic!("found a nonexistent binary");
-        };
-        assert_eq!(e.kind, PortErrorKind::Missing);
-        assert!(e.message.contains("/nonexistent/vett-test/claude"), "{e}");
-        assert!(e.hint.unwrap().contains("[agents] claude"));
+    fn installed(programs: &[(&str, PathBuf)]) -> InstalledAgents {
+        let programs = programs.iter().map(|(a, p)| ((*a).to_owned(), p.clone()));
+        InstalledAgents(AgentsConfig {
+            programs: programs.collect(),
+            ..AgentsConfig::default()
+        })
     }
 
     #[test]
-    fn a_configured_executable_is_used() {
+    fn every_agent_of_the_catalog_has_the_ports_it_claims() {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("claude");
-        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let locator = ClaudeLocator {
-            user_settings: false,
-            codex: None,
-            configured: Some(bin),
-        };
-        assert!(locator.locate().is_ok());
+        for info in agents::CATALOG {
+            let bin = dir.path().join(info.name);
+            std::fs::write(&bin, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let found = installed(&[(info.name, bin)]);
+            let (can, name) = (info.capabilities, info.name);
+            assert_eq!(found.reviewer(name).is_ok(), can.review, "{name}");
+            assert_eq!(found.advisor(name).is_ok(), can.advise, "{name}");
+            assert_eq!(found.writer(name).is_ok(), can.draft, "{name}");
+            let author = Role::Author { writes: true };
+            assert_eq!(found.steps(name, author).is_ok(), can.interactive, "{name}");
+            assert_eq!(
+                found.steps(name, Role::Verifier).is_ok(),
+                can.review,
+                "{name}"
+            );
+        }
     }
 
     #[test]
-    fn a_configured_codex_writes_texts() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let bin = dir.path().join("codex");
-        std::fs::write(&bin, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let locator = ClaudeLocator {
-            user_settings: false,
-            configured: Some(PathBuf::from("/nonexistent/vett-test/claude")),
-            codex: Some(bin),
-        };
-        assert!(locator.writer_for("codex").is_ok());
-        // Claude is still missing, and nothing else is known.
-        assert_eq!(
-            locator.writer_for("claude").err().unwrap().kind,
-            PortErrorKind::Missing
-        );
-        assert_eq!(
-            locator.writer_for("aider").err().unwrap().kind,
-            PortErrorKind::Invalid
-        );
+    fn a_configured_program_that_does_not_exist_is_missing() {
+        for agent in agents::WRITERS {
+            let path = format!("/nonexistent/vett-test/{agent}");
+            let e = installed(&[(agent, path.clone().into())])
+                .writer(agent)
+                .err()
+                .unwrap();
+            assert_eq!(e.kind, PortErrorKind::Missing);
+            assert!(e.message.contains(&path), "{e}");
+            assert!(e.hint.unwrap().contains(&format!("[agents] {agent}")));
+        }
+        let unknown = installed(&[]).writer("nope").err().unwrap();
+        assert_eq!(unknown.kind, PortErrorKind::Invalid);
     }
 
     #[test]
-    fn a_missing_codex_is_missing() {
-        let locator = ClaudeLocator {
-            user_settings: false,
-            configured: None,
-            codex: Some(PathBuf::from("/nonexistent/vett-test/codex")),
-        };
-        let e = locator.writer_for("codex").err().unwrap();
-        assert_eq!(e.kind, PortErrorKind::Missing);
-        assert!(e.hint.unwrap().contains("[agents] codex"));
-    }
-
-    #[test]
-    fn missing_claude_without_config_hints_at_installing_it() {
-        let e = missing_claude(None);
+    fn a_missing_agent_hints_at_installing_it() {
+        let e = missing("claude", None);
         assert_eq!(e.kind, PortErrorKind::Missing);
         assert!(e.hint.unwrap().contains("install Claude Code"));
+        assert!(
+            missing("codex", None)
+                .message
+                .starts_with("The Codex CLI (`codex`)")
+        );
     }
 }

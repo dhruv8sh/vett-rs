@@ -84,10 +84,17 @@ pub enum EventKind {
     /// vett was updated (or rolled back) to another version.
     #[serde(rename = "vett.updated")]
     Updated,
+    /// A task's run through a workflow changed; the payload is `{"run": id}`.
+    #[serde(rename = "workflow.run_changed")]
+    WorkflowRunChanged,
+    /// A run through a workflow came to where a person should know: it waits for them, failed
+    /// or is done.
+    #[serde(rename = "workflow.run_settled")]
+    WorkflowRunSettled,
 }
 
 impl EventKind {
-    pub const ALL: [EventKind; 33] = [
+    pub const ALL: [EventKind; 35] = [
         Self::DaemonStarted,
         Self::ProjectRegistered,
         Self::ProjectRemoved,
@@ -121,6 +128,8 @@ impl EventKind {
         Self::CostCap,
         Self::UpdateAvailable,
         Self::Updated,
+        Self::WorkflowRunChanged,
+        Self::WorkflowRunSettled,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -158,6 +167,8 @@ impl EventKind {
             Self::CostCap => "cost.cap",
             Self::UpdateAvailable => "vett.update_available",
             Self::Updated => "vett.updated",
+            Self::WorkflowRunChanged => "workflow.run_changed",
+            Self::WorkflowRunSettled => "workflow.run_settled",
         }
     }
 

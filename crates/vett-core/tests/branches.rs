@@ -274,8 +274,27 @@ async fn current_branch_is_always_kept() {
 }
 
 #[tokio::test]
-async fn only_vett_branches_unless_all() {
+async fn only_branches_of_tasks_unless_all() {
     let h = harness().await;
+    let task = vett_core::services::tasks::NewTask {
+        project: h.widget.id,
+        name: "Fix login".into(),
+        kind: vett_core::task::TaskKind::Dev,
+        base: None,
+        owned_paths: Vec::new(),
+        priority: vett_core::task::TaskPriority::Normal,
+        issue: None,
+        pr: None,
+        adopt_pr: None,
+    };
+    let task = h.tasks.create(task).await.unwrap();
+    assert_eq!(task.branch, "fix/login");
+    h.vcs
+        .set_worktrees(ROOT, vec![worktree(ROOT, Some("main"))]);
+    h.vcs.set_branch_stats(ROOT, "fix/login", 0, 0);
+    let r = h.prune(BranchPruneOpts::default()).await;
+    assert_eq!(deleted(&r), vec![("fix/login", "no commits beyond main")]);
+
     h.vcs.set_branch_stats(ROOT, "feature", 0, 0);
     let r = h.prune(BranchPruneOpts::default()).await;
     assert!(r.deleted.is_empty() && r.skipped.is_empty(), "{r:?}");

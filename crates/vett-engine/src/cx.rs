@@ -10,6 +10,7 @@ use serde::Serialize;
 use crate::caps::Caps;
 use crate::error::PrimError;
 use crate::journal::Journal;
+use crate::reach::Reach;
 use crate::services::Services;
 
 /// How deep hooks and functions may call each other before the call fails with `Budget`.
@@ -71,6 +72,7 @@ pub struct CallOpts {
     /// The call chain's id (from [`Journal::new_trace`]) so its journal entries can be found;
     /// `None` takes a fresh one.
     pub trace: Option<u64>,
+    pub reach: Reach,
 }
 
 impl Default for CallOpts {
@@ -80,6 +82,7 @@ impl Default for CallOpts {
             initiator: Initiator::Person,
             mode: Mode::Live,
             trace: None,
+            reach: Reach::Everything,
         }
     }
 }
@@ -117,6 +120,7 @@ pub struct Cx {
     timeout: Option<Duration>,
     depth: u8,
     trace: u64,
+    reach: Reach,
 }
 
 impl std::fmt::Debug for Cx {
@@ -155,6 +159,7 @@ impl Cx {
             timeout: Some(Duration::from_secs(30)),
             depth: 0,
             trace: 0,
+            reach: Reach::Everything,
         }
     }
 
@@ -163,6 +168,14 @@ impl Cx {
     #[must_use]
     pub fn with_trusted_grant(mut self, declared: Caps, trusted: Caps) -> Self {
         self.grant = declared & (self.caller.source.default_ceiling() | trusted);
+        self
+    }
+
+    /// Limits the caller to `reach`, whatever it was granted.
+    #[must_use]
+    pub fn with_reach(mut self, reach: Reach) -> Self {
+        self.reach = reach;
+        self.grant = reach.limit(self.grant);
         self
     }
 
@@ -235,6 +248,9 @@ impl Cx {
     }
     pub fn caller(&self) -> &Caller {
         &self.caller
+    }
+    pub fn reach(&self) -> Reach {
+        self.reach
     }
     pub fn grant(&self) -> Caps {
         self.grant

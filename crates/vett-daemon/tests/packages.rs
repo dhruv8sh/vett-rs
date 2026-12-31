@@ -46,6 +46,8 @@ fn harness() -> H {
     let ports = Ports {
         store: store.clone(),
         tasks: store.clone(),
+        workflows: store.clone(),
+        steps: None,
         builds: store.clone(),
         reviews: store.clone(),
         agent: Arc::new(FixedAgents {
@@ -467,6 +469,62 @@ async fn the_client_library_talks_to_the_server() {
         }
     }
     assert_eq!(snap.unwrap().rows.len(), 1);
+}
+
+/// What an earlier session left is not listed as if it were current: a page is loading until
+/// it was fetched for this session. After that its rows stay while it is fetched again.
+#[tokio::test]
+async fn a_page_is_loading_until_it_was_fetched_for_this_session() {
+    let h = harness();
+    h.host.installed.store(true, Ordering::SeqCst);
+    let rt = h.start().await;
+    let cargo = TabId("cargo".into());
+    let models = rt.loaded().models.clone();
+    models.refresh(&cargo).await.unwrap();
+    let old = models.snapshot(&cargo).unwrap();
+    assert_eq!((old.rev, old.rows.len()), (1, 1));
+
+    let sock = h.home.path().join("l.sock");
+    let l = vett_daemon::models_server::bind(&sock).unwrap();
+    tokio::spawn(vett_daemon::models_server::serve(
+        l,
+        rt.clone(),
+        h.state.shutdown.subscribe(),
+    ));
+    let info = vett_protocol::ClientInfo {
+        surface: vett_protocol::Surface::Gui,
+        version: "t".into(),
+    };
+    let mut s = vett_client::models::connect(&sock, info).await.unwrap();
+    s.sender.subscribe(cargo.clone()).await.unwrap();
+
+    let first = next_snapshot(&mut s).await;
+    assert_eq!((first.rev, first.total, first.rows.len()), (0, 0, 0));
+    assert_eq!(first.columns, old.columns);
+    let fetched = next_snapshot(&mut s).await;
+    assert_eq!((fetched.rev, fetched.rows.len()), (2, 1));
+
+    s.sender.unsubscribe(cargo.clone()).await.unwrap();
+    s.sender.subscribe(cargo.clone()).await.unwrap();
+    let again = next_snapshot(&mut s).await;
+    assert_eq!(again.rows.len(), 1, "coming back to a page");
+
+    rt.reload().await;
+    let reloaded = next_snapshot(&mut s).await;
+    assert_eq!(reloaded.rows.len(), 1, "a reload of the packages");
+}
+
+async fn next_snapshot(s: &mut vett_client::models::ModelSession) -> vett_protocol::ModelSnapshot {
+    let next = async {
+        loop {
+            if let ServerMsg::Snapshot(x) = s.messages.recv().await.expect("an open session") {
+                return x;
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(5), next)
+        .await
+        .expect("a snapshot")
 }
 
 /// Tabs nobody watches are not refreshed (their sources may call GitHub); subscribing

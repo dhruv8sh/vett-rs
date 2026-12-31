@@ -30,6 +30,12 @@ pub fn flag(settings: Option<&SettingsDto>, key: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
+/// The shell for a terminal: `apps.shell`, else `$SHELL`, else the account's.
+pub fn shell(settings: Option<&SettingsDto>) -> Result<Vec<std::ffi::OsString>, ErrorBody> {
+    vett_launch::apps::shell_here(text(settings, "apps.shell").as_deref())
+        .map_err(|e| ErrorBody::new(vett_api::ErrorCode::Invalid, e))
+}
+
 /// The editor command: `apps.editor`, else `$VISUAL`, `$EDITOR`, `vi`.
 pub fn editor(settings: Option<&SettingsDto>) -> String {
     vett_launch::apps::editor_here(text(settings, "apps.editor").as_deref())

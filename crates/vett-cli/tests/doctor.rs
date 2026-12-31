@@ -9,11 +9,26 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
+/// Writes a program to be run. A child process writes it: were it open for writing here, a
+/// process another test starts meanwhile would hold it too, and such a file cannot be run.
 fn write_executable(path: &Path, body: &str) {
-    std::fs::write(path, body).unwrap();
-    let mut perms = std::fs::metadata(path).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(path, perms).unwrap();
+    let mut writer = Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(path)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut to = writer.stdin.take().unwrap();
+    to.write_all(body.as_bytes()).unwrap();
+    drop(to);
+    assert!(writer.wait().unwrap().success());
+}
+
+/// Copies this `vett` to `to`, as [`write_executable`] writes.
+fn copy_vett(to: &Path) {
+    let from = assert_cmd::cargo::cargo_bin("vett");
+    let done = Command::new("cp").arg(from).arg(to).status().unwrap();
+    assert!(done.success());
 }
 
 struct StopDaemon(std::path::PathBuf, std::path::PathBuf);
@@ -220,7 +235,7 @@ fn gui_reports_missing_and_surfaces_immediate_startup_crash() {
     // Copy the built `vett` binary into an isolated directory with no `vett-gui` beside it, so
     // `find()` inspects `PATH` cleanly regardless of host cargo/target directories.
     let vett_copy = bin.join("vett");
-    std::fs::copy(assert_cmd::cargo::cargo_bin("vett"), &vett_copy).unwrap();
+    copy_vett(&vett_copy);
 
     // Start an isolated daemon so `vett gui` reaches GUI discovery and launch.
     let start = Command::new(&vett_copy)
@@ -287,7 +302,7 @@ fn gui_uninstall_removes_binary_without_daemon_and_is_idempotent() {
     std::fs::create_dir_all(&bin).unwrap();
 
     let vett_copy = bin.join("vett");
-    std::fs::copy(assert_cmd::cargo::cargo_bin("vett"), &vett_copy).unwrap();
+    copy_vett(&vett_copy);
     let gui_copy = bin.join("vett-gui");
     write_executable(&gui_copy, "#!/bin/sh\nexit 0\n");
 
@@ -328,7 +343,7 @@ fn gui_uninstall_removes_binary_without_daemon_and_is_idempotent() {
     std::fs::write(repo.join("Cargo.toml"), "[workspace]\n").unwrap();
     std::fs::create_dir_all(repo.join(".git")).unwrap();
     let vett_source = target_debug.join("vett");
-    std::fs::copy(assert_cmd::cargo::cargo_bin("vett"), &vett_source).unwrap();
+    copy_vett(&vett_source);
     write_executable(&gui_copy, "#!/bin/sh\nexit 0\n");
 
     let refused = Command::new(&vett_source)
@@ -448,7 +463,7 @@ fn doctor_fix(home: &Path) -> (std::process::Output, serde_json::Value) {
     let bin = home.join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let vett_copy = bin.join("vett");
-    std::fs::copy(assert_cmd::cargo::cargo_bin("vett"), &vett_copy).unwrap();
+    copy_vett(&vett_copy);
     write_executable(&bin.join("vett-gui"), "#!/bin/sh\nexit 0\n");
     // `git` is required: without it the report has an error and doctor exits 1.
     write_executable(&bin.join("git"), "#!/bin/sh\nexit 0\n");
@@ -580,7 +595,7 @@ fn gui_starts_a_matching_daemon_after_stopping_a_mismatched_one() {
     std::fs::create_dir_all(&bin).unwrap();
     std::fs::create_dir_all(&gui_bin).unwrap();
     let vett_copy = bin.join("vett");
-    std::fs::copy(assert_cmd::cargo::cargo_bin("vett"), &vett_copy).unwrap();
+    copy_vett(&vett_copy);
     let seen = home.path().join("seen.json");
     write_executable(
         &gui_bin.join("vett-gui"),
@@ -619,7 +634,7 @@ fn gui_install_uses_source_repo_and_respects_release_channel_guard() {
     std::fs::create_dir_all(&bin).unwrap();
 
     let vett_release = bin.join("vett");
-    std::fs::copy(assert_cmd::cargo::cargo_bin("vett"), &vett_release).unwrap();
+    copy_vett(&vett_release);
 
     // A daemon could not start with this config: installing must not need one.
     std::fs::create_dir_all(home.path().join("config")).unwrap();
@@ -663,7 +678,7 @@ fn gui_install_uses_source_repo_and_respects_release_channel_guard() {
     std::fs::create_dir_all(repo.join(".git")).unwrap();
 
     let vett_source = target_debug.join("vett");
-    std::fs::copy(assert_cmd::cargo::cargo_bin("vett"), &vett_source).unwrap();
+    copy_vett(&vett_source);
 
     let no_cargo = run_copy(
         Command::new(&vett_source)
@@ -1052,7 +1067,7 @@ fn doctor_fix_json_does_not_run_interactive_sudo_on_missing_tools() {
     let bin = home.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let vett_copy = bin.join("vett");
-    std::fs::copy(assert_cmd::cargo::cargo_bin("vett"), &vett_copy).unwrap();
+    copy_vett(&vett_copy);
     // Stub `sudo` that fails immediately if invoked, plus `pacman` so `package_install_cmd` exists.
     write_executable(&bin.join("pacman"), "#!/bin/sh\nexit 0\n");
     let ran = home.path().join("sudo-ran");
@@ -1090,7 +1105,7 @@ fn doctor_fix_without_a_terminal_needs_yes() {
     let bin = home.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let vett_copy = bin.join("vett");
-    std::fs::copy(assert_cmd::cargo::cargo_bin("vett"), &vett_copy).unwrap();
+    copy_vett(&vett_copy);
     write_executable(&bin.join("vett-gui"), "#!/bin/sh\nexit 0\n");
     write_executable(&bin.join("git"), "#!/bin/sh\nexit 0\n");
     let daemon = FakeDaemon::start(home.path(), "0.3.9", 200);

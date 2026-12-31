@@ -7,6 +7,8 @@ use vett_sdk::Host;
 use vett_sdk::protocol::Error;
 use vett_ui::{column, declared_action, field, num, prune, rule, s};
 
+use crate::milestones::{due_day, styles};
+
 pub(crate) fn tab() -> Value {
     let text = |key| field(key, "text", json!({ "text": true }));
     let number = |key| field(key, "number", json!({}));
@@ -15,6 +17,7 @@ pub(crate) fn tab() -> Value {
         "icon": "milestone",
         "position": 62,
         "key": "id",
+        "surfaces": vett_ui::EVERYWHERE,
         // A closed milestone can be released too, but nothing says which ones were.
         "initial_query": "is:open",
         "fields": [
@@ -25,8 +28,10 @@ pub(crate) fn tab() -> Value {
             field("state", "enum", json!({ "values": ["open", "closed"], "is": true })),
             number("open"),
             number("closed"),
-            field("high", "number", json!({ "aliases": ["p0p1"] })),
             number("progress"),
+            // For a phone's cards, which have no headings.
+            field("counts", "text", json!({ "sortable": false })),
+            field("due_day", "text", json!({ "sortable": false })),
             field("due", "time", json!({})),
             field("ready", "bool", json!({})),
             field("url", "text", json!({ "sortable": false })),
@@ -43,7 +48,6 @@ pub(crate) fn tab() -> Value {
         "rules": [
             rule("ready", "Ready", "success", "is:open is:ready"),
             rule("overdue", "Overdue", "danger", "is:open due:<0s"),
-            rule("high_open", "P0/P1 open", "warning", "is:open high:>0"),
         ],
         // The forms say which milestone they are for, so the rows do not matter.
         "actions": {
@@ -71,6 +75,11 @@ pub(crate) fn count(cell: &Value) -> u64 {
     num(cell).map_or(0, |n| n as u64)
 }
 
+/// How far a milestone is, in words.
+fn counts(open: u64, closed: u64) -> String {
+    format!("{open} open, {closed} closed")
+}
+
 pub(crate) fn source(host: &Host) -> Result<Vec<Value>, Error> {
     let milestones = host.primitive("milestone.list", json!({}))?;
     let projects = host.primitive("project.list", Value::Null)?;
@@ -78,6 +87,7 @@ pub(crate) fn source(host: &Host) -> Result<Vec<Value>, Error> {
         .iter()
         .filter_map(|p| Some((p["repo"].as_str()?, p["name"].as_str()?)))
         .collect();
+    let now = jiff::Timestamp::now();
     Ok(list(&milestones["items"])
         .iter()
         .map(|m| {
@@ -92,12 +102,14 @@ pub(crate) fn source(host: &Host) -> Result<Vec<Value>, Error> {
                 "state": m["state"],
                 "open": open,
                 "closed": closed,
-                "high": m["open_high_priority"],
                 "progress": m["percent_complete"],
+                "counts": counts(open, closed),
+                "due_day": due_day(&m["due_on"]),
                 "due": m["due_on"],
                 // An empty milestone has nothing to release.
                 "ready": open == 0 && closed > 0,
                 "url": m["url"],
+                "styles": styles(m, now),
             }))
         })
         .collect())

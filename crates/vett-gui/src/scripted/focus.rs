@@ -8,7 +8,7 @@ use crate::theme;
 
 /// The groups above the projects, or what the dialog asks. `typed` is the name being typed:
 /// kept here, since the session's answer comes a frame or more after a key.
-pub(super) fn focus_dialog(
+pub fn focus_dialog(
     ui: &mut Ui,
     dialog: &FocusDialog,
     typed: &mut Option<String>,

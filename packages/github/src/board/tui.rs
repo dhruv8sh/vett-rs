@@ -1,15 +1,17 @@
 //! The columns in the terminal: as many as fit, those around the highlighted item.
 
 use serde_json::{Value, json};
+use vett_sdk::protocol::ViewContext;
 use vett_sdk::ratatui::buffer::Buffer;
 use vett_sdk::ratatui::layout::{Constraint, Layout, Rect};
 use vett_sdk::ratatui::style::{Modifier, Style};
 use vett_sdk::ratatui::text::Span;
 use vett_sdk::ratatui::widgets::{Block, Widget};
 use vett_sdk::tui::{Cells, tone};
-use vett_ui::{highlight, s};
+use vett_ui::s;
 
 use super::shown::{Card, Column, Shown};
+use super::view::clicked;
 
 /// The least a column needs, borders and all.
 const WIDTH: u16 = 24;
@@ -121,8 +123,8 @@ fn place(cells: &mut Cells<'_>, b: &Shown<'_>) -> Place {
     Place { first, count, tops }
 }
 
-/// Draws the columns; answers with the highlight a click moves.
-pub(super) fn draw(cells: &mut Cells<'_>, b: &Shown<'_>) -> Value {
+/// Draws the columns; answers with what a click does.
+pub(super) fn draw(cells: &mut Cells<'_>, view: &ViewContext, b: &Shown<'_>) -> Value {
     for key in ["at", "first", "tops"] {
         cells.memory.entry(key).or_insert(Value::Null);
     }
@@ -145,7 +147,7 @@ pub(super) fn draw(cells: &mut Cells<'_>, b: &Shown<'_>) -> Value {
             y += CARD;
             draw_card(cells.buf, area, card, b.at == Some((at, i)));
             if clicks.iter().any(|(x, y)| area.contains((*x, *y).into())) {
-                effects = highlight(card.id);
+                effects = clicked(view, card.id);
             }
         }
     }

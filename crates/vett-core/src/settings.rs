@@ -17,6 +17,7 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::agents;
 use crate::ids::ProjectId;
 use crate::review::{ParseNameError, hidden_marks};
 use crate::selection::ProfileName;
@@ -221,10 +222,6 @@ pub const CONTEXT_ACTIONS: [&str; 7] = [
     "build",
 ];
 
-/// The agents vett can run for most work. Only Claude Code today.
-pub const AGENTS: &[&str] = &["claude"];
-/// The agents that can write pull request, issue and release texts (`agent.pr_issue.agent`).
-pub const DRAFT_AGENTS: &[&str] = &["claude", "codex"];
 /// `claude --effort` levels.
 pub const EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
 /// Effort levels where `""` (pass none: the agent's default) is allowed.
@@ -314,7 +311,7 @@ macro_rules! def {
 
 macro_rules! profile {
     ($class:literal, $effort_kind:expr, $effort:literal) => {
-        profile!($class, AGENTS, $effort_kind, $effort)
+        profile!($class, agents::COMPLETE, $effort_kind, $effort)
     };
     ($class:literal, $agents:expr, $effort_kind:expr, $effort:literal) => {
         [
@@ -322,7 +319,7 @@ macro_rules! profile {
                 concat!("agent.", $class, ".agent"),
                 Agents,
                 Kind::Enum($agents),
-                DefaultValue::Str("claude"),
+                DefaultValue::Str(agents::DEFAULT),
                 "The agent that runs this kind of work"
             ),
             def!(
@@ -353,12 +350,12 @@ const fn files(key: &'static str, description: &'static str) -> SettingDef {
     }
 }
 
-const REVIEW_PROFILE: [SettingDef; 3] = profile!("review", EFFORTS, "medium");
+const REVIEW_PROFILE: [SettingDef; 3] = profile!("review", agents::REVIEWERS, EFFORTS, "medium");
 const PLANNING_PROFILE: [SettingDef; 3] = profile!("planning", EFFORTS_OR_DEFAULT, "");
 const PR_ISSUE_PROFILE: [SettingDef; 3] =
-    profile!("pr_issue", DRAFT_AGENTS, EFFORTS_OR_DEFAULT, "");
+    profile!("pr_issue", agents::WRITERS, EFFORTS_OR_DEFAULT, "");
 const LAUNCH_PROFILE: [SettingDef; 3] = profile!("launch", EFFORTS_OR_DEFAULT, "");
-const HELPER_PROFILE: [SettingDef; 3] = profile!("helper", EFFORTS, "low");
+const HELPER_PROFILE: [SettingDef; 3] = profile!("helper", agents::ADVISORS, EFFORTS, "low");
 const BUILD_PROFILE: [SettingDef; 3] = profile!("build", EFFORTS, "medium");
 
 /// Every setting, in display order.
@@ -445,7 +442,7 @@ pub const SETTINGS: &[SettingDef] = &[
         "agent.launch.launcher",
         Agents,
         Kind::Text,
-        DefaultValue::Str("claude"),
+        DefaultValue::Str(agents::DEFAULT),
         "Default launcher for `vett task launch` and `vett worktree launch` (e.g. claude, codex, vscode-claude, vscode-codex)"
     ),
     def!(
@@ -497,6 +494,13 @@ pub const SETTINGS: &[SettingDef] = &[
             "$TERMINAL, then the first found of kitty, alacritty, foot, wezterm, ghostty, konsole, gnome-terminal, xterm"
         ),
         "Terminal for launched sessions; one of kitty, alacritty, foot, wezterm, ghostty, konsole, gnome-terminal, xterm"
+    ),
+    def!(
+        "apps.shell",
+        Apps,
+        Kind::Command,
+        DefaultValue::Env("$SHELL, then the login shell of your account"),
+        "Shell that terminals open with, with its arguments (e.g. fish, zsh -l)"
     ),
     def!(
         "apps.vscode",
@@ -682,6 +686,13 @@ pub const SETTINGS: &[SettingDef] = &[
         Kind::Bool,
         DefaultValue::Bool(true),
         "Notify at 80% of cost.daily_cap_usd and when it is reached (once a day each)"
+    ),
+    def!(
+        "notifications.workflow",
+        Notifications,
+        Kind::Bool,
+        DefaultValue::Bool(true),
+        "Notify when a workflow waits for you (an approval, a question), fails or is done"
     ),
     def!(
         "notifications.worktree_removable",
@@ -1164,7 +1175,7 @@ pub fn parse_project_file(text: &str) -> (BTreeMap<String, Value>, Vec<String>) 
 /// An agent profile: who runs a class of work, and how.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct AgentProfile {
-    /// One of [`AGENTS`].
+    /// The agent's name in the [catalog](crate::agents).
     pub agent: String,
     /// `None`: the agent's default model.
     pub model: Option<String>,

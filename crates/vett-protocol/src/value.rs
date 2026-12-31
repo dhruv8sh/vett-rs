@@ -162,6 +162,10 @@ pub struct Column {
     /// Preferred width in characters (surfaces scale it); absent means auto.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<u16>,
+    /// A text too long for the column loses its middle, not its end: for names that start
+    /// alike.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut_middle: bool,
 }
 
 // Hand-written so an unknown `type` becomes `Unsupported` (serde's `other` cannot skip

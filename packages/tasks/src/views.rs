@@ -1,20 +1,22 @@
-//! Both surfaces' views and keys. They differ in the hint lines (terminal) and in the
-//! toolbar and buttons (desktop).
+//! The terminal's and the desktop's views, and every surface's keys, details and forms. The
+//! two views differ in the hint lines (terminal) and in the toolbar and buttons (desktop).
 
 use serde_json::{Value, json};
 use vett_sdk::protocol::{ActionContext, Command, Error, Param, ParamType, Surface, ViewContext};
 use vett_ui::{
     Model, Page, TableOpts, ViewState, block, button, close, col, command as cmd, copy, counts,
     detail_open, dismiss, draft_wizard, field_spec, fill, form, kv, len, merge, nothing, notify,
-    on_row, open, open_tab_at, page, pair, prune, s, table, text, title, toolbar, with_toolbar,
-    words,
+    on_phone, on_row, on_rows, open, open_tab_at, page, pair, prune, s, table, text, the_one,
+    title, toolbar, with_toolbar,
 };
 
-use crate::model::PRIORITIES;
+use crate::model::{PRIORITIES, STATUSES, agent};
+use crate::workflow;
 
 const TAB: &str = "tasks";
 
-const RULES: [(&str, &str, &str); 4] = [
+pub(crate) const RULES: [(&str, &str, &str); 5] = [
+    ("needs_you", "Needs you", "warning"),
     ("urgent", "Urgent", "danger"),
     ("blocked", "Blocked", "warning"),
     ("high", "High", "warning"),
@@ -22,14 +24,14 @@ const RULES: [(&str, &str, &str); 4] = [
 ];
 
 /// Key, command, short name, help.
-const ITEM_KEYS: [(&str, &str, &str, &str); 13] = [
+const ITEM_KEYS: [(&str, &str, &str, &str); 15] = [
     (
         "enter",
         "inspect",
         "inspect",
         "show or hide the task's details",
     ),
-    ("l", "launch", "launch", "launch claude for the task"),
+    ("l", "launch", "launch", "launch an agent for the task"),
     (
         "L",
         "launch_with",
@@ -47,6 +49,12 @@ const ITEM_KEYS: [(&str, &str, &str, &str); 13] = [
         "edit",
         "edit",
         "open the task's worktree in the editor",
+    ),
+    (
+        "w",
+        "workflow",
+        "answer workflow",
+        "approve the task's workflow, or answer the step that waits",
     ),
     ("x", "delete", "delete", "delete the task (asks first)"),
     ("A", "abandon", "abandon", "abandon the task"),
@@ -70,6 +78,12 @@ const ITEM_KEYS: [(&str, &str, &str, &str); 13] = [
         "pr",
         "go to PR",
         "show the task's pull request on the Pull requests tab",
+    ),
+    (
+        "I",
+        "issue",
+        "go to issue",
+        "show the task's issue on the Issues tab",
     ),
 ];
 
@@ -110,7 +124,7 @@ fn from_row(name: &str, short: &str, help: &str, accepts: &[&str]) -> Command {
 fn from_pr() -> Command {
     from_row(
         "new_from_pr",
-        "task",
+        "launch task",
         "create a task for this pull request",
         &[
             "page:github:requests",
@@ -124,7 +138,7 @@ fn from_pr() -> Command {
 fn from_issue() -> Command {
     from_row(
         "new_from_issue",
-        "task",
+        "launch task",
         "create a task for this issue or pull request",
         &[
             "page:github:items",
@@ -145,7 +159,17 @@ fn new_from(view: &ViewContext, args: &Value, issue: bool) -> Value {
         "name": args["title"], "project": project, "priority": "normal", "kind": "dev",
     });
     let issue = issue && of("kind") != "pr";
-    values[if issue { "issue" } else { "pr" }] = of("number").into();
+    // A CI run's number is its own; it says its pull request apart.
+    let number = Some(of("number"))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| of("pr"));
+    let (its, other) = if issue {
+        ("issue", "pr")
+    } else {
+        ("pr", "issue")
+    };
+    values[its] = number.into();
+    values[other] = "".into();
     values["base"] = if issue {
         "auto".into()
     } else {
@@ -154,19 +178,15 @@ fn new_from(view: &ViewContext, args: &Value, issue: bool) -> Value {
     open(view, "new_task", values)
 }
 
-fn cell(r: &Value, key: &str) -> String {
+pub(crate) fn cell(r: &Value, key: &str) -> String {
     s(&r[key])
 }
 
-fn is_empty(r: &Value, key: &str) -> bool {
+pub(crate) fn is_empty(r: &Value, key: &str) -> bool {
     vett_ui::empty(&r[key])
 }
 
 /// The row's prompt (from the rule that tagged it), if any.
-fn prompt(r: &Value) -> Option<&str> {
-    r["prompt"].as_str()
-}
-
 fn status_tone(status: &str) -> Option<&'static str> {
     match status {
         "in_progress" | "claimed" => Some("info"),
@@ -210,7 +230,7 @@ fn projects(model: Model<'_>) -> Vec<String> {
     out
 }
 
-fn detail(view: &ViewContext) -> Value {
+pub(crate) fn detail(view: &ViewContext) -> Value {
     let Some(r) = Model::of(view).focused() else {
         return block(Some("Task"), nothing("no task selected"), None);
     };
@@ -229,15 +249,18 @@ fn detail(view: &ViewContext) -> Value {
     };
     let mut children = vec![kv(vec![
         pair("project", cell(r, "project"), None),
-        pair(
-            "task",
-            format!("{} ({})", cell(r, "slug"), cell(r, "name")),
-            None,
-        ),
+        pair("task", cell(r, "name"), None),
+        // What the command line calls it.
+        pair("id", cell(r, "slug"), None),
         pair("status", status.clone(), status_tone(&status)),
         pair(
             "kind",
-            format!("{} · priority {}", cell(r, "kind"), cell(r, "priority")),
+            format!(
+                "{} · priority {} {}",
+                cell(r, "kind"),
+                cell(r, "priority"),
+                cell(r, "marks")
+            ),
             priority_tone(&cell(r, "priority")),
         ),
         pair(
@@ -252,26 +275,39 @@ fn detail(view: &ViewContext) -> Value {
         pair("repo", cell(r, "repo"), None),
     ])];
     let mut sizes = vec![fill(1)];
-    if status == "abandoned" {
+    if let Some(run) = workflow::focused(view) {
+        children.push(workflow::detail(run));
+        sizes.push(fill(1));
+    }
+    if status == "abandoned" && !on_phone(view) {
         children.push(text("abandoned: x deletes it", Some("muted")));
         sizes.push(len(1));
     } else if view.surface == Surface::Tui {
         children.push(text(
-            "l launch · L launch… · t terminal · e editor · p open PR · V go to PR · x delete · A abandon",
+            "l launch · L launch… · t terminal · e editor · p open PR · V go to PR · I go to issue · x delete · A abandon",
             Some("muted"),
         ));
         sizes.push(len(2));
     }
-    if let Some(p) = prompt(r) {
-        let body = merge(text(p, None), json!({ "wrap": true }));
-        children.push(block(Some("prompt"), body, None));
-        sizes.push(len(5));
-    }
     block(
-        Some(&format!("Task: {}", cell(r, "slug"))),
+        Some(&format!("Task: {}", cell(r, "name"))),
         col(children, sizes),
         None,
     )
+}
+
+/// Whether a form is about the open detail: a selection made on a phone is out of sight behind
+/// it.
+fn of_detail(view: &ViewContext) -> bool {
+    on_phone(view) && detail_open(view)
+}
+
+/// The one task a form is about, or why there is none.
+fn target(view: &ViewContext) -> Result<&Value, String> {
+    match Model::of(view).focused() {
+        Some(r) if of_detail(view) => Ok(r),
+        _ => the_one(view, "task"),
+    }
 }
 
 /// The wizard showing a drafted pull request.
@@ -318,48 +354,70 @@ fn wizard(view: &ViewContext) -> Option<Value> {
             input("issue", "issue #", none()),
             input("pr", "pull request #", none()),
         ];
-        let form = form("new_task", fields, "Create task", "create", None);
+        let form = vett_ui::picks_base(form("new_task", fields, "Create task", "create", None));
         return Some(block(Some("New task"), form, None));
     }
-    let r = model.focused()?;
-    let slug = cell(r, "slug");
+    // Several share no values to start from, and only their status is set together.
+    let r = match target(view) {
+        Ok(r) => r,
+        Err(_) if mode == "status" && !model.action_rows().is_empty() => &Value::Null,
+        Err(_) => return None,
+    };
+    let name = if of_detail(view) {
+        cell(r, "name")
+    } else {
+        model.about(|r| cell(r, "name"), "task")
+    };
+    let args = of_detail(view).then(|| json!({ "key": r["id"] }));
     let boxed = |heading: String, fields, label, action, tone| {
-        // Told from the key, which starts the agent itself.
-        let args = (mode == "launch").then(|| json!({ "start": true }));
         block(
             Some(&heading),
-            form(mode, fields, label, action, args),
+            form(mode, fields, label, action, args.clone()),
             tone,
         )
     };
     Some(match mode {
+        // The agent's window opens on the computer.
+        "launch" | "answer" if on_phone(view) => return None,
+        "answer" => return workflow::popup(view),
         "launch" => boxed(
-            format!("Launch {slug}"),
+            format!("Launch {name}"),
             vec![
-                input("prompt", "prompt", json!({ "value": prompt(r) })),
+                input("prompt", "prompt (after the task's issue)", none()),
                 select(
                     "mode",
-                    "mode",
-                    json!({ "options": ["plan", "edit", "auto"], "value": "plan" }),
+                    "mode (empty: the project's setting)",
+                    json!({ "options": ["", "plan", "default", "edit", "auto"] }),
                 ),
                 select(
                     "effort",
                     "effort",
-                    json!({ "options": ["", "low", "medium", "high", "max"] }),
+                    json!({ "options": ["", "low", "medium", "high", "xhigh", "max"] }),
                 ),
                 input("model", "model", none()),
                 input("mentions", "files (@path, space separated)", none()),
-                input("terminal", "terminal", json!({ "value": "default" })),
+                select(
+                    "terminal",
+                    "terminal (empty: apps.terminal)",
+                    json!({ "options": [
+                        "", "kitty", "alacritty", "foot", "wezterm", "ghostty", "konsole",
+                        "gnome-terminal", "xterm",
+                    ] }),
+                ),
             ],
             "Launch agent",
             "launch",
             None,
         ),
         "delete" => boxed(
-            format!("Delete {slug}?"),
+            format!("Delete {name}?"),
             vec![
                 check("remove_worktree", "remove its worktree", true),
-                check("delete_branch", "delete its branch too", false),
+                check(
+                    "delete_branch",
+                    "delete its branch even if it has commits (merged, or with force)",
+                    false,
+                ),
                 check("force", "force (discard uncommitted work)", false),
             ],
             "Delete task",
@@ -367,13 +425,14 @@ fn wizard(view: &ViewContext) -> Option<Value> {
             Some("danger"),
         ),
         "status" => boxed(
-            format!("Status of {slug}"),
+            format!("Status of {name}"),
             vec![select(
                 "status",
                 "status",
                 json!({
-                    "options": ["planned", "claimed", "in_progress", "in_review", "done", "blocked", "abandoned"],
+                    "options": STATUSES,
                     "value": cell(r, "status"),
+                    "required": true,
                 }),
             )],
             "Set status",
@@ -381,7 +440,7 @@ fn wizard(view: &ViewContext) -> Option<Value> {
             None,
         ),
         "open_pr" => boxed(
-            format!("Open a pull request for {slug}"),
+            format!("Open a pull request for {name}"),
             vec![
                 input("title", "title (empty: the agent drafts it)", none()),
                 input("base", "base", json!({ "value": cell(r, "base") })),
@@ -396,7 +455,19 @@ fn wizard(view: &ViewContext) -> Option<Value> {
     })
 }
 
-fn delete_wizard(view: &ViewContext) -> Value {
+/// The form that shows, if any.
+pub(crate) fn open_form(view: &ViewContext) -> Option<Value> {
+    draft_wizard(
+        view,
+        CONFIRM,
+        "The drafted pull request",
+        "Open pull request",
+        "open_pr",
+    )
+    .or_else(|| wizard(view))
+}
+
+pub(crate) fn delete_wizard(view: &ViewContext) -> Value {
     open(
         view,
         "delete",
@@ -404,22 +475,22 @@ fn delete_wizard(view: &ViewContext) -> Value {
     )
 }
 
+/// What the effects of the command `name` are now.
+fn command_effect(name: &str, view: &ViewContext) -> Value {
+    command(name, &Value::Null, view).unwrap_or_default()
+}
+
 /// What the highlighted task can do (desktop).
 fn actions(view: &ViewContext) -> Option<Value> {
     let r = Model::of(view).focused()?;
     let runs =
         |label: &str, action: &str| button(label, json!({ "action": action, "rows": [r["id"]] }));
-    let mut items = Vec::new();
+    let mut items = workflow::buttons(view);
     if !is_empty(r, "worktree") {
         let path = cell(r, "worktree");
         items.push(button(
             "Launch agent",
-            json!({
-                "action": "launch",
-                "rows": [r["id"]],
-                "args": { "terminal": "default" },
-                "launch": { "kind": "agent", "path": path, "task": cell(r, "slug"), "prompt": prompt(r) },
-            }),
+            json!({ "launch": agent(r, &Value::Null) }),
         ));
         items.push(button(
             "Terminal",
@@ -433,10 +504,13 @@ fn actions(view: &ViewContext) -> Option<Value> {
     if !is_empty(r, "pr") {
         items.push(button("Go to pull request", pull_request(r)));
     }
+    if !is_empty(r, "issue") {
+        items.push(button("Go to issue", issue(r)));
+    }
     items.push(runs("Raise priority", "raise"));
     items.push(runs("Lower priority", "lower"));
     items.push(runs("Abandon task", "abandon"));
-    items.push(button("Delete task…", delete_wizard(view)));
+    items.push(button("Delete task…", command_effect("delete", view)));
     toolbar(items)
 }
 
@@ -445,7 +519,9 @@ pub(crate) fn render(view: &ViewContext) -> Value {
     let gui = view.surface == Surface::Gui;
     let opts = TableOpts {
         align: gui.then_some("left"),
-        columns: vett_ui::beside_detail(view, detail_open(view), &["slug", "status"]),
+        columns: vett_ui::beside_detail(view, detail_open(view), &["name", "status", "workflow"]),
+        // The badge and the state column say what the tags would.
+        show_tags: Some(false),
         ..TableOpts::default()
     };
     let body = page(Page {
@@ -457,21 +533,14 @@ pub(crate) fn render(view: &ViewContext) -> Value {
         ),
         detail: detail_open(view).then(|| detail(view)),
         actions: gui.then(|| actions(view)).flatten(),
-        wizard: draft_wizard(
-            view,
-            CONFIRM,
-            "The drafted pull request",
-            "Open pull request",
-            "open_pr",
-        )
-        .or_else(|| wizard(view)),
+        wizard: open_form(view),
         item_hints: (!gui).then(|| model.focused().is_some()),
         ..Page::default()
     });
     let top = gui
         .then(|| {
-            let effect = json!({ "state": { "mode": "new_task", "detail": false } });
-            let new = merge(button("New task…", effect), json!({ "variant": "primary" }));
+            let new = button("New task…", new_task(view));
+            let new = merge(new, json!({ "variant": "primary" }));
             toolbar(vec![new])
         })
         .flatten();
@@ -480,65 +549,89 @@ pub(crate) fn render(view: &ViewContext) -> Value {
 
 // ---------------------------------------------------------------- keys
 
-/// What `l` opens: an agent session in the task's worktree, recorded as launched. `values`
-/// are the launch form's, while it is open.
-fn launch(r: &Value, values: &Value) -> Value {
-    let typed = |key: &str| values[key].as_str().filter(|s| !s.is_empty());
-    let mentions = words(values["mentions"].as_str().unwrap_or(""));
-    let terminal = typed("terminal").unwrap_or("default");
-    let (mode, effort, model) = (typed("mode"), typed("effort"), typed("model"));
-    let mut out = json!({
-        "action": "launch",
-        "rows": [r["id"]],
-        "args": {
-            "terminal": terminal,
-            "mode": mode,
-            "effort": effort,
-            "model": model,
-            "mentions": (!mentions.is_empty()).then_some(mentions),
-        },
-    });
-    if !is_empty(r, "worktree") {
-        out["launch"] = json!({
-            "kind": "agent",
-            "path": cell(r, "worktree"),
-            "task": cell(r, "slug"),
-            "prompt": typed("prompt").or_else(|| prompt(r)),
-            "mode": mode,
-            "effort": effort,
-            "model": model,
-        });
-    }
-    out
-}
-
-/// Starts the agent the launch form asked for, now that the launch is recorded.
+/// Starts the agent the launch form asked for, now that its submit is done.
 pub(crate) fn launched(view: &ViewContext, result: &Value) -> Option<Value> {
     let agent = &result["value"]["start"];
-    (result["ok"] == true && result["action"] == "launch" && agent.is_object())
+    (!on_phone(view) && result["ok"] == true && result["action"] == "launch" && agent.is_object())
         .then(|| json!({ "launch": agent, "state": close(view)["state"] }))
 }
 
 /// The Pull requests tab, showing the task's pull request.
-fn pull_request(r: &Value) -> Value {
+pub(crate) fn pull_request(r: &Value) -> Value {
     if is_empty(r, "pr") {
         return notify(format!(
             "{} has no pull request: p opens one",
-            cell(r, "slug")
+            cell(r, "name")
         ));
     }
     let query = format!("repo:{} number:{}", cell(r, "repo"), cell(r, "pr"));
     open_tab_at("page:github:prs", &query)
 }
 
+/// The Issues tab, showing the task's issue.
+pub(crate) fn issue(r: &Value) -> Value {
+    if is_empty(r, "issue") {
+        return notify(format!("{} has no issue", cell(r, "name")));
+    }
+    let query = format!("repo:{} number:{}", cell(r, "repo"), cell(r, "issue"));
+    open_tab_at("page:github:issues", &query)
+}
+
+/// The form of a new task, or what is missing for one.
+pub(crate) fn new_task(view: &ViewContext) -> Value {
+    let model = Model::of(view);
+    // Unset, the form starts on the first project.
+    let project = model.0["focus"][0]
+        .as_str()
+        .map(str::to_owned)
+        .or_else(|| model.focused().map(|r| cell(r, "project")));
+    if model.extras()["projects"] == json!([]) {
+        return notify(
+            "no projects yet: add one on the Project List tab, or `vett project add <path>`",
+        );
+    }
+    open(
+        view,
+        "new_task",
+        // What was typed for another task is not for this one.
+        json!({
+            "name": "", "project": project, "priority": "normal", "kind": "dev",
+            "base": "", "issue": "", "pr": "",
+        }),
+    )
+}
+
+/// The status form, starting on the task's own; several selected share none.
+pub(crate) fn status_form(view: &ViewContext) -> Value {
+    let opens = |r: &Value| open(view, "status", json!({ "status": cell(r, "status") }));
+    match target(view) {
+        Ok(r) => opens(r),
+        Err(_) => on_rows(view, "task", opens),
+    }
+}
+
+/// The launch form, empty.
+fn launch_form(view: &ViewContext) -> Value {
+    let empty = json!({
+        "prompt": "", "mode": "", "effort": "", "model": "", "mentions": "", "terminal": "",
+    });
+    open(view, "launch", empty)
+}
+
+/// The form of a pull request for `r`.
+pub(crate) fn pr_form(view: &ViewContext, r: &Value) -> Value {
+    open(
+        view,
+        "open_pr",
+        json!({ "title": "", "base": cell(r, "base"), "draft": false, "milestone": "" }),
+    )
+}
+
 /// `then(path)` if the highlighted task has a worktree.
 fn in_worktree(view: &ViewContext, then: impl FnOnce(String) -> Value) -> Value {
     on_row(view, "task", |r| {
         if is_empty(r, "worktree") {
-            notify(format!(
-                "{} has no worktree yet: l launches it first",
-                cell(r, "slug")
-            ))
+            notify(format!("{} has no worktree", cell(r, "name")))
         } else {
             then(cell(r, "worktree"))
         }
@@ -557,47 +650,43 @@ fn action_key(view: &ViewContext, action: &str) -> Value {
 pub(crate) fn command(name: &str, args: &Value, view: &ViewContext) -> Result<Value, Error> {
     let state = ViewState::of(view);
     let on_task = |f: &dyn Fn(&Value) -> Value| on_row(view, "task", f);
+    // A form acts on the selected one.
+    let on_target = |f: &dyn Fn(&Value) -> Value| target(view).map_or_else(notify, f);
+    if on_phone(view) && matches!(name, "launch" | "launch_with" | "terminal" | "edit") {
+        return Ok(notify("that opens a window on the computer"));
+    }
+    if on_phone(view) && name == "workflow" {
+        return Ok(notify("a workflow is answered on the computer"));
+    }
     Ok(prune(match name {
         "inspect" => state.set(json!({ "detail": !detail_open(view) })),
         "close" => dismiss(view, detail_open(view)),
-        "new" => {
-            let model = Model::of(view);
-            // Unset, the form starts on the first project.
-            let project = model.0["focus"][0]
-                .as_str()
-                .map(str::to_owned)
-                .or_else(|| model.focused().map(|r| cell(r, "project")));
-            if model.extras()["projects"] == json!([]) {
-                return Ok(notify(
-                    "no projects yet: add one on the Project List tab, or `vett project add <path>`",
-                ));
-            }
-            open(
-                view,
-                "new_task",
-                json!({ "project": project, "priority": "normal", "kind": "dev" }),
-            )
-        }
+        "new" => new_task(view),
         "new_from_pr" => new_from(view, args, false),
         "new_from_issue" => new_from(view, args, true),
-        "launch" => on_task(&|r| {
+        "launch" => on_task(&|focused| {
             let launching = state.mode() == Some("launch");
+            // The open form names whom it launches.
+            let r = match target(view) {
+                Err(why) if launching => return notify(why),
+                Ok(r) if launching => r,
+                _ => focused,
+            };
             let values = if launching {
                 state.form("launch").clone()
             } else {
                 Value::Null
             };
-            let mut out = launch(r, &values);
+            if is_empty(r, "worktree") {
+                return notify(format!("{} has no worktree", cell(r, "name")));
+            }
+            let mut out = json!({ "launch": agent(r, &values) });
             if launching {
                 out["state"] = close(view)["state"].clone();
             }
             out
         }),
-        "launch_with" => on_task(&|r| {
-            let values =
-                json!({ "prompt": prompt(r).unwrap_or(""), "mode": "plan", "terminal": "default" });
-            open(view, "launch", values)
-        }),
+        "launch_with" => on_target(&|_| launch_form(view)),
         "terminal" => in_worktree(
             view,
             |path| json!({ "launch": { "kind": "terminal", "path": path } }),
@@ -606,27 +695,27 @@ pub(crate) fn command(name: &str, args: &Value, view: &ViewContext) -> Result<Va
             view,
             |path| json!({ "launch": { "kind": "editor", "path": path } }),
         ),
-        "delete" => on_task(&|_| delete_wizard(view)),
+        "workflow" => {
+            workflow::answer(view).unwrap_or_else(|| notify("no workflow waits for you here"))
+        }
+        "delete" => on_target(&|_| delete_wizard(view)),
         "abandon" => on_task(&|r| json!({ "action": "abandon", "rows": [r["id"]] })),
         "raise" | "lower" => action_key(view, name),
-        "status" => on_task(&|r| open(view, "status", json!({ "status": cell(r, "status") }))),
-        "open_pr" => on_task(&|r| {
+        "status" => status_form(view),
+        "open_pr" => on_target(&|r| {
             if is_empty(r, "pr") {
-                open(
-                    view,
-                    "open_pr",
-                    json!({ "base": cell(r, "base"), "draft": false }),
-                )
+                pr_form(view, r)
             } else {
                 notify(format!(
                     "{} already has PR #{}",
-                    cell(r, "slug"),
+                    cell(r, "name"),
                     cell(r, "pr")
                 ))
             }
         }),
         "copy_branch" => on_task(&|r| copy(&cell(r, "branch"))),
         "pr" => on_task(&pull_request),
+        "issue" => on_task(&issue),
         other => {
             return Err(Error::new(
                 "unknown_method",

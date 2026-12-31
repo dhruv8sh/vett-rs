@@ -231,7 +231,7 @@ fn an_empty_page_says_how_to_turn_the_report_on() {
         Some("Cargo.toml") => files(name, args),
         _ => Ok(json!({ "matches": [], "truncated": false })),
     });
-    for surface in [Surface::Tui, Surface::Gui] {
+    for surface in [Surface::Tui, Surface::Gui, Surface::Mobile] {
         let mut s = Screen::open(&mut h, "tests", surface);
         let tree = s.render(&mut h).to_string();
         assert!(tree.contains(r#"[profile.default.junit]\n     path = \"junit.xml\"#));
@@ -312,7 +312,8 @@ fn desktop_view_has_buttons_and_an_open_pane() {
     s.focus(FAILED);
     let tree = s.render(&mut h).to_string();
     for w in [
-        "Failing only",
+        "\"Failing\"",
+        "\"checked\":false",
         "Slowest first",
         "Run again…",
         "Copy name",
@@ -327,4 +328,35 @@ fn desktop_view_has_buttons_and_an_open_pane() {
 #[test]
 fn every_state_draws_on_both_surfaces() {
     check_every_state(&mut host(), "tests");
+}
+
+#[test]
+fn a_phone_filters_the_tests_and_runs_one_again() {
+    let mut h = host();
+    let mut s = Screen::open(&mut h, "tests", Surface::Mobile);
+    let tree = s.render(&mut h).to_string();
+    for w in ["\"cards\"", "No report yet: web", "Report off: api"] {
+        assert!(tree.contains(w), "{w}: {tree}");
+    }
+    assert_eq!(s.tap(&mut h, "Failing"), json!({ "query": "is:failed" }));
+    assert_eq!(
+        s.tap(&mut h, "Slowest first"),
+        json!({ "query": "sort:took-desc" })
+    );
+    s.focus(FAILED);
+    s.press(&mut h, "enter");
+    let tree = s.render(&mut h).to_string();
+    for w in ["test_failure_assert", "End of the output", "profile ci"] {
+        assert!(tree.contains(w), "{w}: {tree}");
+    }
+    assert_eq!(
+        s.tap(&mut h, "Run again…"),
+        json!({ "action": "rerun", "rows": [FAILED] })
+    );
+    assert_eq!(
+        s.tap(&mut h, "Copy name"),
+        json!({ "copy": "test_failure_assert" })
+    );
+    s.tap(&mut h, "Back");
+    assert!(s.render(&mut h).to_string().contains("\"cards\""));
 }

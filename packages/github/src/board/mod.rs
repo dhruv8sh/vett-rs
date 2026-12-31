@@ -2,6 +2,7 @@
 
 mod gui;
 mod load;
+mod mobile;
 mod shown;
 mod tui;
 mod view;
@@ -13,8 +14,9 @@ use serde_json::{Map, Value, json};
 use vett_sdk::protocol::{Declaration, Error, ViewContext};
 use vett_sdk::tui::Cells;
 use vett_sdk::{Host, Package, egui};
-use vett_ui::{column, declared_action, field, s};
+use vett_ui::{column, declared_action, field, on_phone, s};
 
+use crate::issue_text;
 use shown::Shown;
 
 const TAB: &str = "board";
@@ -97,11 +99,13 @@ fn tab() -> Value {
         "icon": "board",
         "position": 36,
         "key": "id",
+        "surfaces": vett_ui::EVERYWHERE,
         "fields": [
             text("project"),
             plain("repo"),
             plain("board"),
             number("number"),
+            field("ref", "text", json!({ "sortable": false })),
             text("title"),
             text("status"),
             field("state", "enum", json!({ "values": ["open", "closed"], "is": true })),
@@ -110,6 +114,7 @@ fn tab() -> Value {
             text("milestone"),
             field("labels", "tags", json!({ "aliases": ["label"] })),
             field("prs", "tags", json!({})),
+            crate::tasks::declared(),
             number("parent"),
             field("blocked_by", "tags", json!({})),
             field("url", "text", json!({ "sortable": false })),
@@ -124,10 +129,11 @@ fn tab() -> Value {
             column("project", "project", Some(12)),
         ],
         "actions": {
+            "details": declared_action("Show description", "enter", "one", false),
             "move": declared_action("Move item", ">", "one", false),
             "show": declared_action("Show view", "v", "any", false),
         },
-        "refresh_on": ["forge.*", "issue.*", "pr.merged"],
+        "refresh_on": ["forge.*", "issue.*", "pr.merged", "task.created", "task.deleted"],
         "refresh_every": "2m",
     })
 }
@@ -161,6 +167,8 @@ impl Package for Board {
         match (action, rows.first()) {
             ("show", _) => self.show(host, &args, dry_run),
             ("move", Some(row)) => move_item(host, row, &args),
+            (issue_text::ACTION, Some(row)) => issue_text::load(host, row),
+            (issue_text::ACTION, None) => Err(Error::new("bad_request", "no issue to show")),
             ("move", None) => Err(Error::new("bad_request", "no item to move")),
             _ => Err(unknown(format!("no action `{action}`"))),
         }
@@ -172,7 +180,8 @@ impl Package for Board {
         view: ViewContext,
         result: Value,
     ) -> Result<Value, Error> {
-        Ok(view::action_result(&view, &result))
+        Ok(issue_text::action_result(&view, &result)
+            .unwrap_or_else(|| view::action_result(&view, &result)))
     }
 
     fn render(&self, _host: &Host, view: ViewContext) -> Result<Value, Error> {
@@ -181,11 +190,17 @@ impl Package for Board {
 
     fn command(
         &self,
-        _host: &Host,
+        host: &Host,
         command: &str,
         _args: Value,
         view: ViewContext,
     ) -> Result<Value, Error> {
+        if command == "inspect" && on_phone(&view) {
+            return Ok(mobile::inspect(&view));
+        }
+        if command == "inspect" {
+            return issue_text::inspect(host, &view, view::detail_shown(&view));
+        }
         view::run_command(command, &view)
             .ok_or_else(|| unknown(format!("no command `{command}` on `{}`", view.tab)))
     }
@@ -209,7 +224,7 @@ impl Package for Board {
         cells: &mut Cells<'_>,
     ) -> Result<Value, Error> {
         known(id)?;
-        Ok(Shown::of(view).map_or(Value::Null, |b| tui::draw(cells, &b)))
+        Ok(Shown::of(view).map_or(Value::Null, |b| tui::draw(cells, view, &b)))
     }
 }
 

@@ -13,6 +13,14 @@ pub fn column(key: &str, title: &str, width: Option<u16>) -> Value {
     crate::prune(json!({ "key": key, "title": title, "width": width }))
 }
 
+/// The two columns that say which issue or pull request a row is: its number, which is never
+/// cut, and its project, which loses its middle when there is no room.
+pub fn number_columns() -> [Value; 2] {
+    let mut project = column("project", "project", Some(14));
+    project["cut_middle"] = json!(true);
+    [column("number", "#", Some(6)), project]
+}
+
 /// The first rule whose query matches a row tags it.
 pub fn rule(name: &str, label: &str, tone: &str, when: &str) -> Value {
     json!({ "name": name, "label": label, "tone": tone, "when": when })

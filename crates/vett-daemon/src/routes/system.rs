@@ -26,7 +26,14 @@ pub async fn health() -> Json<HealthDto> {
 pub async fn status(State(s): State<AppState>) -> Result<Json<StatusDto>, ApiError> {
     let awake = s.keep_awake.state().await;
     let uptime = s.clock.now().duration_since(s.started_at).as_secs();
+    let programs = s.config.read().map(|c| {
+        let programs = c.agents.programs.iter();
+        programs
+            .map(|(agent, p)| (agent.clone(), p.display().to_string()))
+            .collect()
+    });
     Ok(Json(StatusDto {
+        programs: programs.unwrap_or_default(),
         version: VERSION.to_string(),
         pid: std::process::id(),
         started_at: s.started_at.to_string(),
@@ -149,6 +156,27 @@ pub async fn shutdown(
                 "builds or reviews are queued or running",
             )
             .with_hint("wait for them to finish, or stop the daemon with `vett daemon stop`"),
+        ));
+    }
+    let agents = s.sessions.at_work();
+    if (q.if_idle || q.unless_agents) && !agents.is_empty() {
+        let names: Vec<String> = agents.into_iter().map(|a| a.title).collect();
+        let hint = "end them (`vett session stop <id>`), or stop them with the daemon: --force";
+        return Err(ApiError(
+            ErrorBody::new(
+                ErrorCode::Conflict,
+                format!(
+                    "agents are running in the daemon and would end with it: {}",
+                    names.join(", ")
+                ),
+            )
+            .with_hint(hint),
+        ));
+    }
+    if q.if_idle && s.workflows.at_work() {
+        return Err(ApiError(
+            ErrorBody::new(ErrorCode::Conflict, "a workflow is at work")
+                .with_hint("wait for it, or stop the daemon with `vett daemon stop`"),
         ));
     }
     s.request_shutdown();

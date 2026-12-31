@@ -16,7 +16,7 @@ use vett_sdk::protocol::{
 use vett_tui::scripted::form::FormUi;
 use vett_tui::scripted::render::{self, Ctx, Drawn};
 use vett_tui::scripted::widget::TuiWidget;
-use vett_view::{KeyHelp, Place, Scope, Shown, ViewModel};
+use vett_view::{Groups, KeyHelp, Place, Scope, Shown, ViewModel};
 
 use crate::FakeHost;
 
@@ -24,6 +24,9 @@ const WIDTH: u16 = 160;
 const HEIGHT: u16 = 48;
 /// The size components are drawn at on the desktop.
 const DESKTOP: (f32, f32) = (900.0, 400.0);
+/// A small phone, and what is left of its width for a component.
+const PHONE: (f32, f32) = (360.0, 740.0);
+const PHONE_COMPONENT: (f32, f32) = (328.0, 400.0);
 
 /// What a form submit runs.
 #[derive(Debug, Clone, PartialEq)]
@@ -51,7 +54,7 @@ pub fn effects_are_known(effects: &Value) {
 pub struct Screen {
     tab: Tab,
     pub surface: Surface,
-    rows: Vec<Row>,
+    pub(crate) rows: Vec<Row>,
     counts: BTreeMap<String, u64>,
     pub extras: Value,
     pub cursor: usize,
@@ -136,10 +139,17 @@ impl Screen {
             .collect()
     }
 
+    fn plan(&self) -> vett_query::Plan {
+        vett_query::compile(&self.tab.schema, &self.query, jiff::Timestamp::now())
+    }
+
     /// The rows passing the query and the focus, as the frontend's instance filters them.
     fn shown(&self) -> Vec<&Row> {
-        let plan = vett_query::compile(&self.tab.schema, &self.query, jiff::Timestamp::now());
-        let order = plan.apply(&self.rows).into_iter().map(|i| &self.rows[i]);
+        let order = self
+            .plan()
+            .apply(&self.rows)
+            .into_iter()
+            .map(|i| &self.rows[i]);
         let focused = |row: &&Row| match row.cells.get("project") {
             Some(vett_protocol::Value::String(p)) if !self.focus.is_empty() => {
                 self.focus.iter().any(|f| f.eq_ignore_ascii_case(p))
@@ -171,6 +181,7 @@ impl Screen {
             columns: &self.tab.columns,
             focused: cursor.map(|c| rows[c]),
             shown: rows.len(),
+            groups: Groups::of(&self.plan(), &rows),
             rows,
             window: None,
             total: self.rows.len() as u64,
@@ -205,6 +216,10 @@ impl Screen {
                 Surface::Gui => Size {
                     width: 1280.0,
                     height: 800.0,
+                },
+                Surface::Mobile => Size {
+                    width: PHONE.0,
+                    height: PHONE.1,
                 },
             },
             model,
@@ -297,6 +312,13 @@ impl Screen {
                     self.frame(host, &id, DESKTOP, Vec::new());
                 }
             }
+            Surface::Mobile => {
+                decode_gui(&tree);
+                crate::phone::check(&tree);
+                for id in components(&tree) {
+                    self.fits(host, &id);
+                }
+            }
         }
         tree
     }
@@ -333,11 +355,30 @@ impl Screen {
         (picture.expect("a readable picture"), reply.effects)
     }
 
-    /// The texts of component `id` on the desktop, each with where it starts.
+    /// Every text of component `id` starts within a phone's width.
+    fn fits(&self, host: &mut FakeHost, id: &str) {
+        for (text, x, _) in self.texts(host, id) {
+            assert!(
+                (0.0..PHONE_COMPONENT.0).contains(&x),
+                "component {id}: `{text}` starts at {x}, a phone has {}",
+                PHONE_COMPONENT.0
+            );
+        }
+    }
+
+    /// The area components are drawn in, outside the terminal.
+    fn room(&self) -> (f32, f32) {
+        match self.surface {
+            Surface::Mobile => PHONE_COMPONENT,
+            _ => DESKTOP,
+        }
+    }
+
+    /// The texts of component `id` on the desktop or a phone, each with where it starts.
     pub fn texts(&self, host: &mut FakeHost, id: &str) -> Vec<(String, f32, f32)> {
         // egui lays out by the frame before.
-        self.frame(host, id, DESKTOP, Vec::new());
-        match self.frame(host, id, DESKTOP, Vec::new()).0 {
+        self.frame(host, id, self.room(), Vec::new());
+        match self.frame(host, id, self.room(), Vec::new()).0 {
             Picture::Shapes(d) => {
                 let texts = d.shapes.into_iter().filter_map(|s| match s {
                     Shape::Text(t) => Some((t.text, t.x, t.y)),
@@ -349,13 +390,22 @@ impl Screen {
         }
     }
 
-    /// Clicks on `text` in component `id` on the desktop; what it answers.
+    /// Taps the button labelled `label` in the page and applies what it does, as the apps do.
+    pub fn tap(&mut self, host: &mut FakeHost, label: &str) -> Value {
+        let tree = self.render(host);
+        let effect = crate::phone::effect_of(&tree, label)
+            .unwrap_or_else(|| panic!("no button `{label}` in {tree:#}"));
+        self.apply(&effect);
+        effect
+    }
+
+    /// Clicks on `text` in component `id` on the desktop or a phone; what it answers.
     pub fn click(&self, host: &mut FakeHost, id: &str, text: &str) -> Value {
         let texts = self.texts(host, id);
         let at = texts.iter().find(|(t, ..)| t == text);
         let &(_, x, y) = at.unwrap_or_else(|| panic!("no `{text}` in {texts:?}"));
         let (x, y) = (x + 2.0, y + 2.0);
-        self.frame(host, id, DESKTOP, vec![FrameEvent::Move { x, y }]);
+        self.frame(host, id, self.room(), vec![FrameEvent::Move { x, y }]);
         let button = |down| FrameEvent::Button {
             x,
             y,
@@ -363,8 +413,8 @@ impl Screen {
             down,
             mods: Mods::default(),
         };
-        self.frame(host, id, DESKTOP, vec![button(true)]);
-        let effects = self.frame(host, id, DESKTOP, vec![button(false)]).1;
+        self.frame(host, id, self.room(), vec![button(true)]);
+        let effects = self.frame(host, id, self.room(), vec![button(false)]).1;
         effects_are_known(&effects);
         effects
     }
@@ -431,7 +481,7 @@ impl Screen {
         let tree = host.render(self.view());
         match self.surface {
             Surface::Tui => drop(decode_tui(&tree)),
-            Surface::Gui => drop(decode_gui(&tree)),
+            Surface::Gui | Surface::Mobile => drop(decode_gui(&tree)),
         }
         let form = find_form(&tree, id).unwrap_or_else(|| panic!("no form `{id}` in {tree:#}"));
         let fields = form["fields"].as_array().expect("fields");

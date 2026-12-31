@@ -645,6 +645,15 @@ impl Forge for GhForge {
         Ok(found)
     }
 
+    async fn pr_feedback(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> Result<vett_core::forge::PrFeedback, PortError> {
+        let json = self.gh_read(args::pr_feedback_args(repo, number)).await?;
+        parse::parse_pr_feedback(&json)
+    }
+
     async fn list_labels(&self, repo: &RepoSlug) -> Result<Vec<Label>, PortError> {
         let json = self.gh(args::labels_args(repo)).await?;
         parse::parse_labels(repo, &json)

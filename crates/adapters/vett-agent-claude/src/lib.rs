@@ -17,6 +17,7 @@ mod advise;
 mod author;
 mod diff;
 mod split;
+mod steps;
 
 pub use advise::{ADVISE_TIMEOUT, suggestion_schema};
 pub use author::{AUTHOR_TIMEOUT, draft_text_schema};
@@ -136,15 +137,6 @@ impl vett_core::agent_adapter::AgentAdapter for ClaudeReviewAgent {
     fn name(&self) -> &'static str {
         "claude"
     }
-    fn capabilities(&self) -> vett_core::agent_adapter::AgentCapabilities {
-        vett_core::agent_adapter::AgentCapabilities {
-            review: true,
-            draft: true,
-            advise: true,
-            cost: true,
-            interactive: true,
-        }
-    }
     fn review(&self) -> Option<std::sync::Arc<dyn ReviewAgent>> {
         Some(std::sync::Arc::new(self.clone()))
     }
@@ -152,6 +144,9 @@ impl vett_core::agent_adapter::AgentAdapter for ClaudeReviewAgent {
         Some(std::sync::Arc::new(self.clone()))
     }
     fn writer(&self) -> Option<std::sync::Arc<dyn vett_core::ports::DraftWriter>> {
+        Some(std::sync::Arc::new(self.clone()))
+    }
+    fn steps(&self) -> Option<std::sync::Arc<dyn vett_core::ports::StepAgent>> {
         Some(std::sync::Arc::new(self.clone()))
     }
 }

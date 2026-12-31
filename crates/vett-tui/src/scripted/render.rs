@@ -13,7 +13,7 @@ use ratatui::widgets::{
 use serde_json::{Map, Value as Json};
 use vett_api::drawing::Picture;
 use vett_protocol::{Column, Value, ValueKind};
-use vett_view::{KeyHelp, Place, Scope, Shown, ViewModel};
+use vett_view::{GroupLine, KeyHelp, Place, Scope, Shown, ViewModel};
 
 use super::form::FormUi;
 use super::form_view::Form;
@@ -133,6 +133,7 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
                 b = b.borders(Borders::ALL);
             }
             if let Some(t) = title {
+                let t = vett_view::tilde(t);
                 b = b.title(RSpan::styled(format!(" {t} "), tone_style(*tone).bold()));
             }
             let inner = b.inner(area);
@@ -215,7 +216,7 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
             if *dim {
                 style = style.dim();
             }
-            let mut p = Paragraph::new(Text::styled(text.clone(), style));
+            let mut p = Paragraph::new(Text::styled(vett_view::tilde(text), style));
             if wrap.unwrap_or(true) {
                 p = p.wrap(Wrap { trim: false });
             }
@@ -232,7 +233,7 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
                     if s.dim {
                         st = st.dim();
                     }
-                    RSpan::styled(s.text.clone(), st)
+                    RSpan::styled(vett_view::tilde(&s.text).into_owned(), st)
                 })
                 .collect::<Vec<_>>()
                 .into();
@@ -319,6 +320,7 @@ pub fn render(w: &TuiWidget, area: Rect, buf: &mut Buffer, cx: &Ctx<'_>, out: &m
                 .border_style(border)
                 .padding(Padding::horizontal(1));
             if let Some(t) = title {
+                let t = vett_view::tilde(t);
                 b = b.title(RSpan::styled(format!(" {t} "), border.bold()));
             }
             let mut r = centred(area, width.unwrap_or(60), height.unwrap_or(50));
@@ -621,7 +623,7 @@ pub fn value_text(v: &Value, now: jiff::Timestamp) -> String {
         Value::Bool(b) => if *b { "yes" } else { "no" }.to_owned(),
         Value::Int(n) => n.to_string(),
         Value::Float(f) => f.to_string(),
-        Value::String(s) => s.clone(),
+        Value::String(s) => vett_view::tilde(s).into_owned(),
         Value::Timestamp(t) => vett_view::format_age(*t, now),
         Value::DurationMs(ms) => duration(*ms),
         Value::List(items) => items
@@ -720,7 +722,7 @@ fn table(
         text.render(at, buf);
         area = rest;
     }
-    let cols: Vec<Column> = match keys {
+    let mut cols: Vec<Column> = match keys {
         None => m.columns.to_vec(),
         Some(keys) => keys
             .iter()
@@ -735,10 +737,14 @@ fn table(
                         kind: ValueKind::Other,
                         sortable: false,
                         width: None,
+                        cut_middle: false,
                     })
             })
             .collect(),
     };
+    if let Some(g) = &m.groups {
+        cols.retain(|c| c.key != g.key);
+    }
     if out.table_height.is_none() {
         out.table_height = Some(area.height.saturating_sub(1).max(1));
     }
@@ -799,15 +805,20 @@ fn table(
     let gaps = cols.len() + between + usize::from(tag_room > 0);
     let taken = 3 + u16::try_from(between + gaps).unwrap_or(u16::MAX);
     let fitted = fit(&wants, area.width.saturating_sub(taken + tag_room));
-    let shown = |span: RSpan<'static>, width: u16| -> Line<'static> {
-        if span.width() <= usize::from(width) {
+    let shown = |span: RSpan<'static>, width: u16, middle: bool| -> Line<'static> {
+        let room = usize::from(width);
+        if span.width() <= room {
             return look.line(span);
+        }
+        if middle {
+            let cut = vett_view::cut_middle(&span.content, |t| text_width(t) <= room);
+            return look.line(RSpan::styled(cut, span.style));
         }
         // A path's end says which it is; any other text's start does.
         if span.content.starts_with(['/', '~']) {
             return Line::from(RSpan::styled(tail(&span.content, width), span.style));
         }
-        ellipsize(&Line::from(span), usize::from(width))
+        ellipsize(&Line::from(span), room)
     };
     let mut widths = vec![Constraint::Length(3)];
     let mut header: Vec<Cell> = vec![Cell::from("")];
@@ -817,25 +828,31 @@ fn table(
             header.push(sep());
         }
         widths.push(Constraint::Length(*w));
-        header.push(Cell::from(shown(RSpan::from(c.title.clone()), *w)));
+        header.push(Cell::from(shown(RSpan::from(c.title.clone()), *w, false)));
     }
     if tags {
         widths.push(Constraint::Length(tag_room));
         header.push(Cell::from(""));
     }
     let cursor = m.cursor_in_rows();
-    let rows: Vec<RRow> = m
-        .rows
+    let lines = match &m.groups {
+        Some(g) => g.lines(m.rows.len()),
+        None => (0..m.rows.len()).map(GroupLine::Row).collect(),
+    };
+    let rows: Vec<RRow> = lines
         .iter()
-        .enumerate()
-        .map(|(i, r)| {
+        .map(|line| {
+            let GroupLine::Row(i) = *line else {
+                return RRow::new([Cell::default()]);
+            };
+            let r = m.rows[i];
             let mark = check_box(m.selected.contains(&r.id));
             let mut cells = vec![Cell::from(mark)];
             for (i, (c, w)) in cols.iter().zip(&fitted).enumerate() {
                 if look.lines && i > 0 {
                     cells.push(sep());
                 }
-                cells.push(Cell::from(shown(cell(r, c), *w)));
+                cells.push(Cell::from(shown(cell(r, c), *w, c.cut_middle)));
             }
             if tags {
                 cells.push(Cell::from(r.tag.as_ref().map_or_else(
@@ -862,9 +879,17 @@ fn table(
         })
         .collect();
     let first = m.window.as_ref().map_or(0, |w| w.first);
-    for i in 0..rows.len() {
+    let mut headings = Vec::new();
+    for (y, line) in lines.iter().enumerate() {
         // Below the header.
-        let r = super::mouse::line(area, i + 1);
+        let r = super::mouse::line(area, y + 1);
+        let i = match *line {
+            GroupLine::Row(i) => i,
+            GroupLine::Heading(g) => {
+                headings.push((r, g));
+                continue;
+            }
+        };
         out.hit(r, Click::Row(first + i));
         out.hit(
             Rect {
@@ -878,6 +903,17 @@ fn table(
         .header(RRow::new(header).style(Style::new().bold()))
         .column_spacing(1)
         .render(area, buf);
+    // Over the whole width, which a cell of the table does not have.
+    for (at, g) in headings {
+        let Some(g) = m.groups.as_ref().and_then(|all| all.list.get(g)) else {
+            continue;
+        };
+        let line = Line::from(vec![
+            RSpan::from(g.title().to_owned()).bold(),
+            RSpan::from(format!(" ({})", g.count)).dim(),
+        ]);
+        line.render(at, buf);
+    }
 }
 
 fn list(items: &[ListItem], cursor: Option<usize>, area: Rect, buf: &mut Buffer, out: &mut Drawn) {
@@ -1182,7 +1218,7 @@ fn short_line(w: &TuiWidget) -> Line<'static> {
                 if s.dim {
                     st = st.dim();
                 }
-                RSpan::styled(s.text.clone(), st)
+                RSpan::styled(vett_view::tilde(&s.text).into_owned(), st)
             })
             .collect::<Vec<_>>()
             .into(),
@@ -1200,7 +1236,7 @@ fn short_line(w: &TuiWidget) -> Line<'static> {
             if *dim {
                 st = st.dim();
             }
-            Line::from(RSpan::styled(text.clone(), st))
+            Line::from(RSpan::styled(vett_view::tilde(text).into_owned(), st))
         }
         _ => Line::default(),
     }
@@ -1252,13 +1288,14 @@ fn kv(pairs: &[Pair], area: Rect, buf: &mut Buffer) {
     let mut spare = usize::from(area.height).saturating_sub(pairs.len());
     let mut lines: Vec<Line> = Vec::new();
     for p in pairs {
-        let extra = text_width(&p.value).div_ceil(room).saturating_sub(1);
+        let value = vett_view::tilde(&p.value);
+        let extra = text_width(&value).div_ceil(room).saturating_sub(1);
         let parts = if extra == 0 {
-            vec![p.value.clone()]
+            vec![value.into_owned()]
         } else if extra <= spare {
             spare -= extra;
             let mut parts = vec![String::new()];
-            for c in p.value.chars() {
+            for c in value.chars() {
                 let last = parts.last_mut().expect("never empty");
                 if text_width(last) + text_width(c.encode_utf8(&mut [0; 4])) > room {
                     parts.push(c.to_string());

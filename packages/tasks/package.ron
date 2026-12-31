@@ -2,7 +2,9 @@
     name: "tasks",
     version: "1.0.0",
     binary: "vett-pkg-tasks",
-    permissions: ["store_read", "store_write", "vcs_read", "vcs_write", "forge_read", "forge_write", "fs_read", "agent"],
+    permissions: ["store_read", "store_write", "vcs_read", "vcs_write", "forge_read", "forge_write", "fs_read", "agent", "build"],
+    // An agent picking a base branch or writing a pull request is given its time.
+    timeout_secs: 330,
     exports: ["new_task", "suggest_base", "sync_tasks"],
     // What `tabs` in vett.ron places, as "page:tasks:id".
     pages: [
@@ -19,11 +21,13 @@
         (id: "tasks:edit"),
         (id: "tasks:delete"),
         (id: "tasks:abandon"),
+        (id: "tasks:workflow"),
         (id: "tasks:raise"),
         (id: "tasks:lower"),
         (id: "tasks:status"),
         (id: "tasks:open_pr"),
         (id: "tasks:pr"),
+        (id: "tasks:issue"),
         (id: "tasks:copy_branch"),
         (id: "tasks:new_from_pr", params: [
             (name: "title", type: string, required: true),

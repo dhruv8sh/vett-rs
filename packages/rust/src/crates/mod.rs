@@ -2,6 +2,7 @@
 
 mod gui;
 mod manifest;
+mod mobile;
 mod tui;
 mod view;
 
@@ -32,6 +33,7 @@ fn tab() -> Value {
     let text = |k: &str| field(k, "text", json!({ "text": true }));
     json!({
         "title": "Crates",
+        "surfaces": vett_ui::EVERYWHERE,
         "icon": "box",
         "position": 75,
         "key": "id",
@@ -132,7 +134,7 @@ impl Package for Crates {
         view: &ViewContext,
         ui: &mut egui::Ui,
     ) -> Result<Value, Error> {
-        Ok(shown(id, view)?.map_or(Value::Null, |r| gui::draw(ui, r)))
+        Ok(shown(id, view)?.map_or(Value::Null, |r| gui::draw(ui, r, vett_ui::on_phone(view))))
     }
 
     fn cells(

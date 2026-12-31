@@ -7,8 +7,13 @@ use crate::{FakeHost, Screen};
 const MANY: usize = 300;
 const FAILURE: &str = "the forge is down";
 
-/// Draws `tab` empty, loading, failed, with one row and with many, on both surfaces and in a
-/// small terminal, and after each key the page takes there. `host` must have rows for it.
+/// Rows taken for [`check_selection`]: each is highlighted with each other one selected.
+const PICKED: usize = 3;
+
+/// Draws `tab` empty, loading, failed, with one row and with many, on every surface it is
+/// for and in a small terminal, and after each key the page takes there. A form that opens
+/// while one row is highlighted and another selected must be about the selected one, which is
+/// what its submit changes. `host` must have rows for it.
 pub fn check_every_state(host: &mut FakeHost, tab: &str) {
     let rows = host.source(tab);
     assert!(!rows.is_empty(), "`{tab}` needs rows to draw");
@@ -20,7 +25,15 @@ pub fn check_every_state(host: &mut FakeHost, tab: &str) {
             row
         })
         .collect();
-    for surface in [Surface::Tui, Surface::Gui] {
+    let declared = &host.declaration().tabs[tab]["surfaces"];
+    // A page is on a phone when it says so.
+    let phone = declared
+        .as_array()
+        .is_some_and(|a| a.iter().any(|s| s == "mobile"));
+    for surface in [Surface::Tui, Surface::Gui]
+        .into_iter()
+        .chain(phone.then_some(Surface::Mobile))
+    {
         for rows in [&[], &rows[..1], &rows[..], &many[..]] {
             for (loading, failed) in [(false, false), (true, false), (false, true)] {
                 // Many rows are about drawing them: once will do.
@@ -40,6 +53,7 @@ pub fn check_every_state(host: &mut FakeHost, tab: &str) {
                 check(host, &mut s, rows.len());
             }
         }
+        check_selection(host, tab, surface, &rows);
     }
 }
 
@@ -89,10 +103,153 @@ fn check(host: &mut FakeHost, s: &mut Screen, rows: usize) {
     }
 }
 
+/// What opens a form: a key, or the button with a label.
+#[derive(Debug, Clone, PartialEq)]
+enum Opener {
+    Key(String),
+    Button(String),
+}
+
+/// An open form with the title over it and the values it starts with.
+#[derive(Debug, Clone, PartialEq)]
+struct Opened {
+    title: String,
+    form: Value,
+    values: Value,
+}
+
+/// A form acts on the selected rows and not on the highlighted one, so with another row
+/// selected it must be the form that opens for that row alone. One that names its row in the
+/// submit's `args` is about that whatever is selected.
+fn check_selection(host: &mut FakeHost, tab: &str, surface: Surface, rows: &[Value]) {
+    let picked = &rows[..rows.len().min(PICKED)];
+    let base = Screen::with_rows(host, tab, surface, picked);
+    let extras = host.summary(tab, picked);
+    let ids: Vec<String> = base.rows.iter().map(|r| r.id.0.clone()).collect();
+    let actions = host.declaration().tabs[tab]["actions"].clone();
+    let keys: Vec<Opener> = host
+        .declaration()
+        .commands
+        .iter()
+        .filter(|c| c.tab == tab)
+        .filter_map(|c| c.keys.first().cloned().map(Opener::Key))
+        .collect();
+    // As the page starts, and with its detail open, which has buttons of its own.
+    for state in [json!({}), json!({ "detail": true })] {
+        for highlighted in &ids {
+            for selected in ids.iter().filter(|id| *id != highlighted) {
+                let screen = |focus: &str, select: &[&str]| {
+                    let mut s = Screen::with_rows(host, tab, surface, picked);
+                    s.extras = extras.clone();
+                    s.state = state.clone();
+                    s.focus(focus);
+                    s.select(select);
+                    s
+                };
+                let mut mixed = screen(highlighted, &[selected]);
+                let mut alone = screen(selected, &[]);
+                let mut other = screen(highlighted, &[]);
+                let mut openers = keys.clone();
+                buttons(&mixed.render(host), &mut openers);
+                for opener in &openers {
+                    let Some(got) = opened(host, &mut mixed, &state, opener) else {
+                        continue;
+                    };
+                    let submit = &got.form["submit"];
+                    let action = submit["action"].as_str().unwrap_or_default();
+                    let takes_rows =
+                        matches!(actions[action]["rows"].as_str(), Some("one" | "many"));
+                    if !takes_rows || submit["args"].is_object() {
+                        continue;
+                    }
+                    let wanted = opened(host, &mut alone, &state, opener);
+                    // Alone, the selected row may have no such button, or a key that needs no
+                    // form for it: then only it must not be the highlighted row's form.
+                    let right = if wanted.is_some() {
+                        wanted.as_ref() == Some(&got)
+                    } else {
+                        opened(host, &mut other, &state, opener).as_ref() != Some(&got)
+                    };
+                    assert!(
+                        right,
+                        "{tab} on {surface:?}, {opener:?}: `{highlighted}` is highlighted and \
+                         `{selected}` selected, so the form must be about `{selected}`:\n{got:#?}\nand not\n{wanted:#?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The form `opener` opens on `s` from `state`, if it does.
+fn opened(host: &mut FakeHost, s: &mut Screen, state: &Value, opener: &Opener) -> Option<Opened> {
+    s.state = state.clone();
+    s.forms.clear();
+    let effects = match opener {
+        Opener::Key(key) => s.press(host, key),
+        Opener::Button(label) => {
+            let tree = s.render(host);
+            let effect = crate::phone::effect_of(&tree, label)?;
+            s.apply(&effect);
+            effect
+        }
+    };
+    let id = effects["state"]["mode"].as_str()?.to_owned();
+    let tree = s.render(host);
+    let (title, form) = titled_form(&tree, &id, "")?;
+    Some(Opened {
+        title,
+        form,
+        values: json!(s.forms.get(&id)),
+    })
+}
+
+/// Form `id` with the nearest title over it: a panel's, or on a phone the bold line before it.
+fn titled_form(tree: &Value, id: &str, title: &str) -> Option<(String, Value)> {
+    match tree {
+        Value::Object(o) if o.get("type").is_some_and(|t| t == "form") && tree["id"] == id => {
+            Some((title.to_owned(), tree.clone()))
+        }
+        Value::Object(o) => {
+            let title = o.get("title").and_then(Value::as_str).unwrap_or(title);
+            o.values().find_map(|v| titled_form(v, id, title))
+        }
+        Value::Array(a) => {
+            let mut title = title.to_owned();
+            a.iter().find_map(|v| {
+                if v["type"] == "text"
+                    && v["bold"] == true
+                    && let Some(text) = v["text"].as_str()
+                {
+                    text.clone_into(&mut title);
+                }
+                titled_form(v, id, &title)
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The buttons in `tree` that open a form.
+fn buttons(tree: &Value, out: &mut Vec<Opener>) {
+    match tree {
+        Value::Object(o) => {
+            if tree["effect"]["state"]["mode"].is_string()
+                && let Some(label) = tree["label"].as_str()
+            {
+                out.push(Opener::Button(label.to_owned()));
+            }
+            o.values().for_each(|v| buttons(v, out));
+        }
+        Value::Array(a) => a.iter().for_each(|v| buttons(v, out)),
+        _ => {}
+    }
+}
+
 fn has_table(tree: &Value) -> bool {
     match tree {
         Value::Object(o) => {
-            o.get("type").is_some_and(|t| t == "table") || o.values().any(has_table)
+            o.get("type").is_some_and(|t| t == "table" || t == "cards") || o.values().any(has_table)
         }
         Value::Array(a) => a.iter().any(has_table),
         _ => false,

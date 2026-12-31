@@ -154,13 +154,13 @@ impl Schema {
     }
 
     /// Checks the schema itself: unique keys and aliases, non-empty closed sets, keys that
-    /// do not clash with the reserved `sort`, `is` and `no`.
+    /// do not clash with the reserved `sort`, `group`, `is` and `no`.
     pub fn check(&self) -> Result<(), String> {
         let mut seen = std::collections::HashSet::new();
         for f in &self.fields {
             for k in std::iter::once(&f.key).chain(&f.aliases) {
                 let low = k.to_ascii_lowercase();
-                if ["sort", "is", "no"].contains(&low.as_str()) {
+                if ["sort", "group", "is", "no"].contains(&low.as_str()) {
                     return Err(format!("field key `{k}` is reserved"));
                 }
                 if !is_key(k) {

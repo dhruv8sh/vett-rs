@@ -7,7 +7,7 @@ use vett_ui as ui;
 
 use super::TAB;
 
-const RULES: [(&str, &str, &str); 3] = [
+pub(super) const RULES: [(&str, &str, &str); 3] = [
     ("failed", "Failed", "danger"),
     ("running", "Running", "warning"),
     ("queued", "Queued", "info"),
@@ -83,7 +83,7 @@ pub(crate) fn commands() -> Vec<Command> {
     ]
 }
 
-fn state_tone(s: &str) -> Option<&'static str> {
+pub(super) fn state_tone(s: &str) -> Option<&'static str> {
     match s {
         "failed" => Some("danger"),
         "running" => Some("warning"),
@@ -113,7 +113,7 @@ pub(crate) fn duration(ms: Option<f64>) -> String {
     }
 }
 
-fn active(r: &Value) -> bool {
+pub(super) fn active(r: &Value) -> bool {
     matches!(ui::s(&r["state"]).as_str(), "queued" | "running")
 }
 
@@ -144,10 +144,21 @@ pub(crate) fn clock(at: &str) -> String {
     }
 }
 
-fn detail(r: Option<&Value>, surface: Surface) -> Value {
-    let Some(r) = r else {
-        return ui::block(Some("Build"), ui::nothing("no build selected"), None);
-    };
+/// `Build b01 (failed)`.
+pub(super) fn heading(r: &Value) -> String {
+    format!("Build {} ({})", ui::s(&r["short_id"]), ui::s(&r["state"]))
+}
+
+/// The whole command, on as many lines as it needs.
+pub(super) fn command_text(r: &Value) -> Value {
+    ui::merge(
+        ui::text(ui::s(&r["command"]), None),
+        json!({ "wrap": true }),
+    )
+}
+
+/// Everything known of a build but its command.
+pub(super) fn facts(r: &Value) -> Value {
     let s = |k: &str| ui::s(&r[k]);
     let state = s("state");
     let shown = if ui::empty(&r["exit_code"]) {
@@ -156,25 +167,29 @@ fn detail(r: Option<&Value>, surface: Surface) -> Value {
         format!("{state} (exit {})", s("exit_code"))
     };
     let note_tone = if state == "failed" { "danger" } else { "muted" };
-    let command = ui::merge(ui::text(s("command"), None), json!({ "wrap": true }));
     let plain = |label, key: &str| ui::pair(label, s(key), None);
-    let mut children = vec![
-        ui::block(Some("command"), ui::scroll(command, None, None), None),
-        ui::kv(vec![
-            plain("project", "project"),
-            plain("task", "task"),
-            ui::pair("state", shown, state_tone(&state)),
-            plain("on", "where"),
-            plain("cwd", "cwd"),
-            plain("priority", "priority"),
-            plain("by", "requested_by"),
-            ui::pair("queued", clock(&s("queued")), None),
-            ui::pair("started", clock(&s("started")), None),
-            ui::pair("finished", clock(&s("finished")), None),
-            ui::pair("took", duration(ui::num(&r["took"])), None),
-            ui::pair("note", s("note"), Some(note_tone)),
-        ]),
-    ];
+    ui::kv(vec![
+        plain("project", "project"),
+        plain("task", "task"),
+        ui::pair("state", shown, state_tone(&state)),
+        plain("on", "where"),
+        ui::pair("cwd", ui::tilde(&s("cwd")), None),
+        plain("priority", "priority"),
+        plain("by", "requested_by"),
+        ui::pair("queued", clock(&s("queued")), None),
+        ui::pair("started", clock(&s("started")), None),
+        ui::pair("finished", clock(&s("finished")), None),
+        ui::pair("took", duration(ui::num(&r["took"])), None),
+        ui::pair("note", s("note"), Some(note_tone)),
+    ])
+}
+
+fn detail(r: Option<&Value>, surface: Surface) -> Value {
+    let Some(r) = r else {
+        return ui::block(Some("Build"), ui::nothing("no build selected"), None);
+    };
+    let command = ui::scroll(command_text(r), None, None);
+    let mut children = vec![ui::block(Some("command"), command, None), facts(r)];
     let mut sizes = vec![ui::len(5), ui::fill(1)];
     if surface == Surface::Tui {
         let mut hint = if active(r) {
@@ -192,11 +207,7 @@ fn detail(r: Option<&Value>, surface: Surface) -> Value {
         children.push(ui::text(hint, Some("muted")));
         sizes.push(ui::len(1));
     }
-    ui::block(
-        Some(&format!("Build {} ({state})", s("short_id"))),
-        ui::col(children, sizes),
-        None,
-    )
+    ui::block(Some(&heading(r)), ui::col(children, sizes), None)
 }
 
 /// The form of a new build in `cwd`, with the command that ran there last.
@@ -208,8 +219,14 @@ fn new_build(view: &ViewContext, cwd: &str, task: &Value) -> Value {
         .find(|r| !cwd.is_empty() && ui::s(&r["cwd"]) == cwd)
         .or_else(|| rows.first());
     let command = last.map_or_else(|| "cargo build".to_owned(), |r| ui::s(&r["command"]));
-    let values = json!({ "command": command, "cwd": cwd, "task": task });
+    let values = json!({ "command": command, "cwd": cwd, "task": ui::s(task) });
     ui::open(view, "new", values)
+}
+
+/// The form of a new build where the highlighted one ran.
+pub(super) fn new_beside(view: &ViewContext) -> Value {
+    let cwd = ui::Model::of(view).focused().map(|r| ui::s(&r["cwd"]));
+    new_build(view, &cwd.unwrap_or_default(), &Value::Null)
 }
 
 fn new_form() -> Value {
@@ -231,15 +248,18 @@ fn new_form() -> Value {
     )
 }
 
-fn wizard(view: &ViewContext) -> Option<Value> {
+pub(super) fn wizard(view: &ViewContext) -> Option<Value> {
     if ui::ViewState::of(view).mode() == Some("new") {
         return Some(new_form());
     }
-    let r = ui::Model::of(view).focused()?;
-    let short = ui::s(&r["short_id"]);
+    let model = ui::Model::of(view);
     match ui::ViewState::of(view).mode()? {
+        "cancel" if model.action_rows().is_empty() => None,
         "cancel" => Some(ui::block(
-            Some(&format!("Cancel build {short}?")),
+            Some(&format!(
+                "Cancel {}?",
+                model.about(|r| format!("build {}", ui::s(&r["short_id"])), "build")
+            )),
             ui::form(
                 "cancel",
                 vec![ui::field_spec(
@@ -254,56 +274,63 @@ fn wizard(view: &ViewContext) -> Option<Value> {
             ),
             Some("warning"),
         )),
-        "fetch" => Some(ui::block(
-            Some(&format!("Fetch files from build {short}")),
-            ui::form(
-                "fetch",
-                vec![
-                    ui::field_spec(
-                        "destination",
-                        "destination directory",
-                        "text",
-                        json!({ "value": ui::s(&r["cwd"]), "required": true }),
-                    ),
-                    ui::field_spec(
-                        "paths",
-                        "paths (space separated, relative to the build's cwd)",
-                        "text",
-                        json!({ "required": true }),
-                    ),
-                ],
-                "Fetch files",
-                "fetch",
+        "fetch" => model.target().map(|r| {
+            ui::block(
+                Some(&format!("Fetch files from build {}", ui::s(&r["short_id"]))),
+                ui::form(
+                    "fetch",
+                    vec![
+                        ui::field_spec(
+                            "destination",
+                            "destination directory",
+                            "text",
+                            json!({ "value": ui::s(&r["cwd"]), "required": true }),
+                        ),
+                        ui::field_spec(
+                            "paths",
+                            "paths (relative to the build's cwd; quote one with spaces)",
+                            "text",
+                            json!({ "required": true }),
+                        ),
+                    ],
+                    "Fetch files",
+                    "fetch",
+                    None,
+                ),
                 None,
-            ),
-            None,
-        )),
+            )
+        }),
         _ => None,
     }
 }
 
-/// What the highlighted build can do (desktop buttons).
-fn actions(view: &ViewContext) -> Option<Value> {
+/// What the highlighted build can do (desktop and phone buttons).
+pub(super) fn actions(view: &ViewContext) -> Option<Value> {
     let r = ui::Model::of(view).focused()?;
-    let state = ui::ViewState::of(view);
+    let does = |name: &str| command(name, &Value::Null, view).unwrap_or_default();
     let mut items = Vec::new();
     if active(r) {
-        items.push(ui::button(
-            "Cancel build…",
-            state.set(json!({ "mode": "cancel" })),
-        ));
+        let label = match ui::Model::of(view).selected().len() {
+            0 | 1 => "Cancel build…".to_owned(),
+            n => format!("Cancel {n} selected…"),
+        };
+        items.push(ui::button(&label, does("cancel")));
     }
     items.push(ui::merge(
         ui::button("Run again", json!({ "action": "rerun", "rows": [r["id"]] })),
         json!({ "variant": "primary" }),
     ));
     if !is_local(r) && ui::s(&r["state"]) == "succeeded" {
-        items.push(ui::button(
-            "Fetch files…",
-            state.set(json!({ "mode": "fetch" })),
-        ));
+        // The form is for one build, and would fetch from the selected ones.
+        let fetch = if ui::selected_instead(view) > 0 {
+            ui::notify("other builds are selected: press them long to clear that first")
+        } else {
+            does("fetch")
+        };
+        items.push(ui::button("Fetch files…", fetch));
     }
-    if is_local(r) && !ui::empty(&r["cwd"]) {
+    // It opens on the computer.
+    if !ui::on_phone(view) && is_local(r) && !ui::empty(&r["cwd"]) {
         items.push(ui::button("Terminal", terminal(&ui::s(&r["cwd"]))));
     }
     items.push(ui::button("Copy command", ui::copy(&ui::s(&r["command"]))));
@@ -314,6 +341,9 @@ fn actions(view: &ViewContext) -> Option<Value> {
 }
 
 pub(crate) fn render(view: &ViewContext) -> Value {
+    if ui::on_phone(view) {
+        return super::mobile::render(view);
+    }
     let model = ui::Model::of(view);
     let gui = view.surface == Surface::Gui;
     let table = ui::table(
@@ -327,30 +357,35 @@ pub(crate) fn render(view: &ViewContext) -> Value {
             ..ui::TableOpts::default()
         },
     );
-    ui::prune(ui::page(ui::Page {
+    let page = ui::page(ui::Page {
         item_hints: (!gui).then(|| model.focused().is_some()),
-        header: Some(ui::counts(model, &RULES)),
+        header: Some(ui::counts_noted(model, &RULES)),
         main: ui::block(Some(&ui::title(model, model.query())), table, None),
         actions: gui.then(|| actions(view)).flatten(),
         detail: ui::detail_open(view).then(|| detail(model.focused(), view.surface)),
         wizard: wizard(view),
         ..ui::Page::default()
-    }))
+    });
+    let new = || {
+        ui::merge(
+            ui::button("New build…", new_beside(view)),
+            json!({ "variant": "primary" }),
+        )
+    };
+    let top = gui.then(|| ui::toolbar(vec![new()])).flatten();
+    ui::prune(ui::with_toolbar(top, page))
 }
 
 pub(crate) fn command(name: &str, args: &Value, view: &ViewContext) -> Result<Value, Error> {
     let model = ui::Model::of(view);
     let out = match name {
         "build_here" => new_build(view, &ui::s(&args["cwd"]), &args["task"]),
-        "new" => {
-            let cwd = model.focused().map(|r| ui::s(&r["cwd"]));
-            new_build(view, &cwd.unwrap_or_default(), &Value::Null)
-        }
+        "new" => new_beside(view),
         "inspect" => ui::ViewState::of(view).set(json!({ "detail": !ui::detail_open(view) })),
         "close" => ui::dismiss(view, ui::detail_open(view)),
-        "cancel" => ui::on_row(view, "build", |r| {
-            if active(r) {
-                ui::open(view, "cancel", json!({}))
+        "cancel" => ui::on_rows(view, "build", |r| {
+            if r.is_null() || active(r) {
+                ui::open(view, "cancel", json!({ "reason": "" }))
             } else {
                 ui::notify(format!(
                     "build {} already {}",
@@ -363,7 +398,7 @@ pub(crate) fn command(name: &str, args: &Value, view: &ViewContext) -> Result<Va
             ui::notify("nothing selected")
         }
         "rerun" => json!({ "action": "rerun" }),
-        "fetch" => ui::on_row(view, "build", |r| {
+        "fetch" => ui::on_one(view, "build", |r| {
             let (short, state) = (ui::s(&r["short_id"]), ui::s(&r["state"]));
             if is_local(r) {
                 ui::notify(format!(
@@ -374,7 +409,8 @@ pub(crate) fn command(name: &str, args: &Value, view: &ViewContext) -> Result<Va
                     "build {short} is {state}; only a succeeded remote build can be fetched from"
                 ))
             } else {
-                ui::open(view, "fetch", json!({ "destination": ui::s(&r["cwd"]) }))
+                let values = json!({ "destination": ui::s(&r["cwd"]), "paths": "" });
+                ui::open(view, "fetch", values)
             }
         }),
         "terminal" => ui::on_row(view, "build", |r| {

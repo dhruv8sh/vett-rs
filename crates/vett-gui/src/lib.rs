@@ -4,7 +4,11 @@
 pub mod components;
 pub mod icons;
 pub mod scripted;
+#[cfg(not(target_os = "android"))]
+pub mod terminal;
 pub mod theme;
+#[cfg(not(target_os = "android"))]
+pub mod workflows;
 
 use std::path::PathBuf;
 use std::time::Duration;

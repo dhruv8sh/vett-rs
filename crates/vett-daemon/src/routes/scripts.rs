@@ -103,6 +103,7 @@ pub async fn run(
         let (cmd, args) = (req.command.clone(), req.args.clone());
         async move {
             let opts = CallOpts {
+                reach: vett_engine::Reach::Everything,
                 initiator,
                 mode,
                 trace: Some(trace),

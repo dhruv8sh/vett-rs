@@ -10,10 +10,15 @@ readme = "../../README.md"
 repository.workspace = true
 rust-version.workspace = true
 
+[features]
+# TLS to a paired daemon's device listener (the phone app).
+remote = ["dep:rustls", "dep:sha2", "dep:tokio-rustls"]
+
 [dependencies]
 vett-api.workspace = true
 vett-paths.workspace = true
 vett-protocol.workspace = true
+vett-session.workspace = true
 bytes.workspace = true
 futures.workspace = true
 http-body-util.workspace = true
@@ -21,13 +26,23 @@ hyper.workspace = true
 hyper-util.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+rustls = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
 serde_urlencoded.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-rustls = { workspace = true, optional = true }
 
 [dev-dependencies]
 axum.workspace = true
+rcgen.workspace = true
+rustls.workspace = true
 tempfile.workspace = true
+tokio-rustls.workspace = true
+
+[[test]]
+name = "remote"
+required-features = ["remote"]
 
 [lints]
 workspace = true

@@ -57,7 +57,7 @@ fn it_shows_and_opens_a_crate() {
         }
         let shown = |s: &Screen, h: &mut FakeHost| match surface {
             Surface::Tui => s.text(h),
-            Surface::Gui => {
+            Surface::Gui | Surface::Mobile => {
                 let tree = s.render(h).to_string();
                 let drawn = tree.contains("\"component\"").then(|| s.texts(h, "crate"));
                 format!("{tree} {drawn:?}")
@@ -116,5 +116,39 @@ fn a_crate_that_cannot_be_read_says_why() {
     assert!(
         texts.iter().any(|t| t.0.contains("does not parse")),
         "{texts:?}"
+    );
+}
+
+#[test]
+fn a_phone_shows_a_crate_within_its_width() {
+    let home = std::env::var("HOME").unwrap();
+    let path = format!("{home}/projects/a-rather-long-directory-name/crates/another-long-one");
+    let mut h = host();
+    let row = json!({
+        "id": "x", "project": "web", "crate": "a-crate-with-quite-a-long-name-of-its-own",
+        "version": "0.0.0-alpha.12", "location": "crates/another-long-one", "path": path,
+        "description": "A description that needs more than the one line a phone has for it",
+        "broken": false,
+    });
+    let mut s = Screen::with_rows(&h, "crates", Surface::Mobile, &[row]);
+    s.press(&mut h, "enter");
+    s.render(&mut h);
+    let texts = s.texts(&mut h, "crate");
+    let all: String = texts.iter().map(|t| t.0.replace(['\n', ' '], "")).collect();
+    assert!(all.contains("~/projects/a-rather-long"), "{texts:?}");
+    for missing in ["Editor", "Terminal", "Copy path"] {
+        assert!(!texts.iter().any(|t| t.0 == missing), "{texts:?}");
+    }
+    assert_eq!(s.tap(&mut h, "Copy path"), json!({ "copy": path }));
+    s.tap(&mut h, "Back");
+    assert!(s.render(&mut h).to_string().contains("\"cards\""));
+}
+
+#[test]
+fn a_card_is_named_also_when_the_crate_cannot_be_read() {
+    let rows = host().source("crates");
+    assert_eq!(
+        (&rows[0]["card_name"], &rows[1]["card_name"]),
+        (&json!("."), &json!("api"))
     );
 }

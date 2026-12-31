@@ -1,4 +1,5 @@
-//! Both surfaces' views and keys: the stacks, a detail pane and the merge form.
+//! The terminal's and the desktop's views and keys: the stacks, a detail pane and the
+//! merge form.
 
 use serde_json::{Value, json};
 use vett_sdk::protocol::{Command, Error, Surface, ViewContext};
@@ -9,8 +10,9 @@ use vett_ui::{
 
 use super::TAB;
 use super::model::batch;
+use crate::merge_method::{self, METHODS};
 
-const RULES: [(&str, &str, &str); 3] = [
+pub(super) const RULES: [(&str, &str, &str); 3] = [
     ("looped", "Loop", "danger"),
     ("holds", "Holds up", "warning"),
     ("conflict", "Conflict", "danger"),
@@ -64,7 +66,7 @@ pub(crate) fn commands() -> Vec<Command> {
 }
 
 /// `owner/name#12`.
-fn reference(r: &Value) -> String {
+pub(super) fn reference(r: &Value) -> String {
     format!("{}#{}", s(&r["repo"]), s(&r["number"]))
 }
 
@@ -99,14 +101,8 @@ fn rebase(r: &Value) -> (String, Option<&'static str>) {
     }
 }
 
-fn detail(view: &ViewContext) -> Value {
-    let Some(r) = Model::of(view).focused() else {
-        return block(
-            Some("Pull request"),
-            ui::nothing("no pull request selected"),
-            None,
-        );
-    };
+/// What there is to say about `r`.
+pub(super) fn facts(r: &Value) -> Value {
     let ci = s(&r["ci"]);
     let review = s(&r["review"]);
     let (rebase, rebase_tone) = rebase(r);
@@ -126,7 +122,7 @@ fn detail(view: &ViewContext) -> Value {
             String::new()
         }
     };
-    let pairs = kv(vec![
+    kv(vec![
         pair("title", s(&r["title"]), None),
         pair("holds up", why("holds"), Some("warning")),
         pair("waits for", why("waits"), Some("warning")),
@@ -167,7 +163,18 @@ fn detail(view: &ViewContext) -> Value {
         pair("no merge", s(&r["no_merge"]), Some("muted")),
         pair("author", s(&r["author"]), None),
         pair("url", s(&r["url"]), None),
-    ]);
+    ])
+}
+
+fn detail(view: &ViewContext) -> Value {
+    let Some(r) = Model::of(view).focused() else {
+        return block(
+            Some("Pull request"),
+            ui::nothing("no pull request selected"),
+            None,
+        );
+    };
+    let pairs = facts(r);
     let body = if view.surface == Surface::Gui {
         pairs
     } else {
@@ -193,15 +200,11 @@ fn detail(view: &ViewContext) -> Value {
 // ---------------------------------------------------------------- merging
 
 /// The one row a merge takes: the selected one, else the highlighted one.
-fn target(view: &ViewContext) -> Result<&Value, &'static str> {
-    let model = Model::of(view);
-    match model.action_rows().as_slice() {
-        [] => Err("no pull request selected"),
-        [id] => model
-            .row(id)
-            .ok_or("the selected pull request is not shown"),
-        _ => Err("select one pull request: those below it are merged with it"),
+fn target(view: &ViewContext) -> Result<&Value, String> {
+    if Model::of(view).action_rows().len() > 1 {
+        return Err("select one pull request: those below it are merged with it".into());
     }
+    ui::the_one(view, "pull request")
 }
 
 fn merge_title(r: &Value) -> String {
@@ -220,7 +223,7 @@ fn merge_title(r: &Value) -> String {
 }
 
 /// The same form as on the Pull requests page, always with what is below.
-fn wizard(view: &ViewContext) -> Option<Value> {
+pub(super) fn wizard(view: &ViewContext) -> Option<Value> {
     if ViewState::of(view).mode()? != "merge" {
         return None;
     }
@@ -230,7 +233,7 @@ fn wizard(view: &ViewContext) -> Option<Value> {
             "method",
             "method",
             "select",
-            json!({ "options": ["squash", "merge", "rebase"], "value": "squash" }),
+            json!({ "options": METHODS, "value": merge_method::start(Model::of(view), r) }),
         ),
         field_spec(
             "force",
@@ -243,18 +246,21 @@ fn wizard(view: &ViewContext) -> Option<Value> {
     Some(block(Some(&merge_title(r)), form, Some("warning")))
 }
 
-fn merge(view: &ViewContext) -> Value {
+pub(super) fn merge(view: &ViewContext) -> Value {
     match target(view) {
         Err(why) => notify(why),
         Ok(r) if !empty(&r["no_merge"]) => notify(s(&r["no_merge"])),
-        Ok(_) => ui::open(view, "merge", json!({ "method": "squash" })),
+        Ok(r) => {
+            let method = merge_method::start(Model::of(view), r);
+            ui::open(view, "merge", json!({ "method": method, "force": false }))
+        }
     }
 }
 
 // ---------------------------------------------------------------- page
 
 /// The highlighted pull request on the Pull requests page.
-fn on_prs(r: &Value) -> Value {
+pub(super) fn on_prs(r: &Value) -> Value {
     let query = format!("repo:{} number:{}", s(&r["repo"]), s(&r["number"]));
     ui::open_tab_at("page:github:prs", &query)
 }
@@ -281,7 +287,7 @@ fn actions(view: &ViewContext) -> Option<Value> {
 }
 
 /// What could not be read, one line each.
-fn problems(model: Model<'_>) -> Vec<Value> {
+pub(super) fn problems(model: Model<'_>) -> Vec<Value> {
     let all: Vec<String> = model.extras()["problems"]
         .as_array()
         .into_iter()
@@ -302,20 +308,27 @@ fn problems(model: Model<'_>) -> Vec<Value> {
     lines
 }
 
-pub(crate) fn render(view: &ViewContext) -> Value {
-    let model = Model::of(view);
-    let gui = view.surface == Surface::Gui;
-    let mut lines = problems(model);
-    let none = if lines.is_empty() {
+/// What the page says without a stack, given how many projects were not read.
+pub(super) fn no_stacks(model: Model<'_>, unread: usize) -> String {
+    let none = if unread == 0 {
         "no stacks: open a pull request onto another one's branch to start one"
     } else {
         "no stacks in the projects that could be read"
     };
+    ui::empty_text(model, none)
+}
+
+pub(crate) fn render(view: &ViewContext) -> Value {
+    let model = Model::of(view);
+    let gui = view.surface == Surface::Gui;
+    let mut lines = problems(model);
     let table = ui::table(
-        &ui::empty_text(model, none),
+        &no_stacks(model, lines.len()),
         TableOpts {
             align: Some("left"),
             columns: ui::beside_detail(view, detail_open(view), &["chain"]),
+            // `needs` says what the tags would.
+            show_tags: Some(false),
             ..TableOpts::default()
         },
     );

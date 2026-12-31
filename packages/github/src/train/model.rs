@@ -31,6 +31,7 @@ pub(crate) fn tab() -> Value {
         "title": "Merge train",
         "icon": "pr",
         "position": 22,
+        "surfaces": vett_ui::EVERYWHERE,
         "key": "id",
         "fields": [
             text("id"),
@@ -159,8 +160,8 @@ fn fetch_all(host: &Host, repos: &[&str]) -> Vec<Result<Open, String>> {
     })
 }
 
-/// `owner/name` to project name, for the `project` field frontends focus on.
-fn project_names(host: &Host) -> HashMap<String, Value> {
+/// The registered projects by repository (`owner/name`).
+fn projects(host: &Host) -> HashMap<String, Value> {
     let projects = host
         .primitive("project.list", json!({}))
         .unwrap_or_else(|e| {
@@ -171,7 +172,7 @@ fn project_names(host: &Host) -> HashMap<String, Value> {
         .as_array()
         .into_iter()
         .flatten()
-        .filter_map(|p| Some((p["repo"].as_str()?.to_owned(), p["name"].clone())))
+        .filter_map(|p| Some((p["repo"].as_str()?.to_owned(), p.clone())))
         .collect()
 }
 
@@ -214,11 +215,12 @@ pub(crate) fn source(host: &Host, store: &Store, listed: &Listed) -> Result<Vec<
         .filter_map(|(repo, open)| Some(((*repo).to_owned(), open.clone().ok()?)))
         .collect();
 
-    let names = project_names(host);
+    let projects = projects(host);
     let mut gone = HashSet::new();
     let mut rows = Vec::new();
     for repo in repos {
         let open = &open[repo];
+        let project = projects.get(repo).unwrap_or(&Value::Null);
         let train: Vec<&Entry> = entries
             .iter()
             .filter(|e| e.repo == repo)
@@ -235,7 +237,9 @@ pub(crate) fn source(host: &Host, store: &Store, listed: &Listed) -> Result<Vec<
             let mut row = match open {
                 Err(why) => unloaded(train[at], &format!("GitHub did not answer: {why}")),
                 Ok(o) => match o.get(train[at].number) {
-                    Some(pr) => loaded(pr, misplaced(pr, o, &train, at)),
+                    Some(pr) => {
+                        loaded(pr, misplaced(pr, o, &project["default_branch"], &train, at))
+                    }
                     None => unloaded(
                         train[at],
                         &format!("it is not among the {LIMIT} open pull requests GitHub listed"),
@@ -244,7 +248,7 @@ pub(crate) fn source(host: &Host, store: &Store, listed: &Listed) -> Result<Vec<
             };
             row["id"] = json!(train[at].id());
             row["repo"] = json!(repo);
-            row["project"] = names.get(repo).cloned().unwrap_or_default();
+            row["project"] = project["name"].clone();
             row["number"] = json!(train[at].number);
             row["position"] = json!(at + 1);
             row["length"] = json!(train.len());
@@ -289,7 +293,18 @@ fn unloaded(e: &Entry, why: &str) -> Value {
 }
 
 /// The open pull request `pr` is built on, when the train does not merge that one first.
-fn misplaced(pr: &Value, open: &Open, train: &[&Entry], at: usize) -> Option<Wait> {
+/// One from the default branch (`main` into `production`, say) is a release: nothing into
+/// `main` is built on it.
+fn misplaced(
+    pr: &Value,
+    open: &Open,
+    default: &Value,
+    train: &[&Entry],
+    at: usize,
+) -> Option<Wait> {
+    if pr["base_ref"] == *default {
+        return None;
+    }
     let below = open.prs.iter().find(|p| {
         p["number"] != pr["number"]
             && p["head_ref"] == pr["base_ref"]
@@ -522,7 +537,13 @@ fn merge(host: &Host, store: &Store, row: &Value, dry_run: bool) -> Result<Value
     }
     let answer = host.primitive(
         "pr.merge",
-        json!({ "repo": pr.repo, "number": pr.number, "stack": false, "force": false }),
+        json!({
+            "repo": pr.repo,
+            "number": pr.number,
+            "method": crate::merge_method::of(host, &row["project"]),
+            "stack": false,
+            "force": false,
+        }),
     )?;
     if dry_run || answer["dry_run"] == true {
         let blocked: Vec<String> = answer["preview"]["checks"]

@@ -19,7 +19,7 @@ pub const DRAFT_TIMEOUT: Duration = Duration::from_secs(330);
 pub const CREATE_TIMEOUT: Duration = Duration::from_secs(330);
 
 impl Client {
-    async fn post_within<B: Serialize, T: DeserializeOwned>(
+    pub(crate) async fn post_within<B: Serialize, T: DeserializeOwned>(
         &self,
         limit: Duration,
         path: &str,

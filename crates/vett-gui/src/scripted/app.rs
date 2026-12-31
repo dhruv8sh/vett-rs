@@ -15,7 +15,9 @@ use super::session::{Bridge, ToUi};
 use super::shell::{Body, Command, Frame, Level, Overlay, Status, UiEffect};
 use crate::components as c;
 use crate::icons::{self, Icon};
+use crate::terminal::{Dock, Note};
 use crate::theme;
+use crate::workflows::{self, Workflows};
 
 const TOAST_SECS: u64 = 6;
 /// Where a toast's text wraps, in points.
@@ -36,6 +38,8 @@ pub struct ScriptedApp {
     going: Option<Going>,
     /// The name being typed in the focus dialog.
     group_name: Option<String>,
+    terminal: Dock,
+    workflows: Workflows,
 }
 
 struct Going {
@@ -53,6 +57,8 @@ const GIVE_UP_SECS: f64 = 3.0;
 
 const NAV_WIDE: f32 = 208.0;
 const NAV_NARROW: f32 = 60.0;
+/// The room of the rows below the tabs.
+const NAV_FOOTER: f32 = 160.0;
 const NAV_ROW: f32 = 38.0;
 
 /// Ease out (cubic): fast start, soft landing.
@@ -74,6 +80,8 @@ impl ScriptedApp {
             body_size: egui::Vec2::ZERO,
             going: None,
             group_name: None,
+            terminal: Dock::default(),
+            workflows: Workflows::default(),
         }
     }
 
@@ -84,6 +92,7 @@ impl ScriptedApp {
     /// Goes to a page that was clicked. It is highlighted from this frame on: neither the
     /// session's answer nor the page's first drawing, which takes longest, is waited for.
     fn go(&mut self, to: &TabId) {
+        self.workflows.leave();
         self.send(Command::SelectTab(to.clone()));
         if self.frame.active.as_ref() == Some(to) {
             return;
@@ -129,6 +138,10 @@ impl ScriptedApp {
             match u {
                 ToUi::Frame(f) => {
                     let switched = f.active != self.frame.active;
+                    if switched && self.going.is_none() && self.frame.active.is_some() {
+                        // Something else opened a page, to be seen.
+                        self.workflows.leave();
+                    }
                     let query_changed = f.query != self.frame.query || switched;
                     self.frame = *f;
                     if let Some(g) = &mut self.going {
@@ -144,6 +157,7 @@ impl ScriptedApp {
                     }
                     self.forms.sync(&self.frame);
                 }
+                ToUi::Terminal(e) => self.terminal.open(ctx, e),
                 ToUi::Effect(UiEffect::Copy(t)) => ctx.copy_text(t),
                 ToUi::Effect(UiEffect::OpenUrl(u)) => {
                     if vett_launch::apps::browser_argv(None, &u)
@@ -166,7 +180,16 @@ impl ScriptedApp {
         }
     }
 
-    fn keys(&self, ctx: &egui::Context) {
+    fn keys(&mut self, ctx: &egui::Context) {
+        if self.terminal.asks() || self.workflows.asks() {
+            return;
+        }
+        self.terminal.keys(ctx);
+        // The page is out of sight: its shortcuts would change what nobody sees.
+        if self.workflows.is_open() && self.frame.confirm.is_none() && self.frame.overlay.is_none()
+        {
+            return;
+        }
         let typing = ctx.memory(|m| m.focused().is_some());
         if typing {
             return;
@@ -213,65 +236,83 @@ impl ScriptedApp {
             }
         });
         ui.add_space(18.0);
-        let top = ui.cursor().top();
-        let left = ui.max_rect().left() + 8.0;
         let width = ui.available_width() - 16.0;
-        let active = tabs
-            .iter()
-            .position(|(id, _)| self.frame.slot.as_ref() == Some(id));
-        // The pill: its y glides to the active row.
-        if let Some(i) = active {
-            let y = ctx.animate_value_with_time(
-                egui::Id::unique("nav-pill"),
-                top + i as f32 * (NAV_ROW + 4.0),
-                c::GLIDE_SECS,
-            );
-            let pill = egui::Rect::from_min_size(egui::pos2(left, y), egui::vec2(width, NAV_ROW));
-            ui.painter().rect_filled(pill, 10.0, theme::bg3());
-        }
-        for (i, (id, title)) in tabs.iter().enumerate() {
-            let rect = egui::Rect::from_min_size(
-                egui::pos2(left, top + i as f32 * (NAV_ROW + 4.0)),
-                egui::vec2(width, NAV_ROW),
-            );
-            let resp = ui
-                .interact(rect, egui::Id::unique(("nav", &id.0)), egui::Sense::click())
-                .on_hover_cursor(egui::CursorIcon::PointingHand);
-            let resp = if wide < 0.5 {
-                resp.on_hover_text(title)
-            } else {
-                resp
-            };
-            let on = active == Some(i);
-            let hover = ctx.animate_bool_with_time(resp.id, resp.hovered() && !on, 0.12);
-            if hover > 0.0 {
-                ui.painter()
-                    .rect_filled(rect, 10.0, theme::bg2().gamma_multiply(hover));
-            }
-            let color = if on {
-                theme::text()
-            } else {
-                c::mix(theme::text3(), theme::text2(), hover)
-            };
-            let icon_x = rect.left() + 13.0 + (1.0 - wide) * ((width - 18.0) / 2.0 - 13.0 + 2.0);
-            let icon = egui::Rect::from_center_size(
-                egui::pos2(icon_x + 9.0, rect.center().y),
-                egui::vec2(18.0, 18.0),
-            );
-            icons::paint(ui.painter(), icon, Icon::for_tab(&id.0), color);
-            if wide > 0.05 {
-                let painter = ui.painter().with_clip_rect(rect);
-                painter.text(
-                    egui::pos2(icon.right() + 12.0, rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    title,
-                    theme::ui_font(14.0),
-                    color.gamma_multiply(wide),
-                );
-            }
-            if resp.clicked() {
-                self.go(id);
-            }
+        let mut to = None;
+        // What does not fit above the footer scrolls.
+        egui::ScrollArea::vertical()
+            .id_salt("nav-tabs")
+            .max_height((ui.available_height() - NAV_FOOTER).max(NAV_ROW))
+            .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+            .show(ui, |ui| {
+                let top = ui.cursor().top();
+                let left = ui.max_rect().left() + 8.0;
+                let active = tabs
+                    .iter()
+                    .position(|(id, _)| self.frame.slot.as_ref() == Some(id))
+                    .filter(|_| !self.workflows.is_open());
+                // The pill: its y glides to the active row.
+                if let Some(i) = active {
+                    let y = ctx.animate_value_with_time(
+                        egui::Id::unique("nav-pill"),
+                        i as f32 * (NAV_ROW + 4.0),
+                        c::GLIDE_SECS,
+                    );
+                    let pill = egui::Rect::from_min_size(
+                        egui::pos2(left, top + y),
+                        egui::vec2(width, NAV_ROW),
+                    );
+                    ui.painter().rect_filled(pill, 10.0, theme::bg3());
+                }
+                for (i, (id, title)) in tabs.iter().enumerate() {
+                    let rect = egui::Rect::from_min_size(
+                        egui::pos2(left, top + i as f32 * (NAV_ROW + 4.0)),
+                        egui::vec2(width, NAV_ROW),
+                    );
+                    let resp = ui
+                        .interact(rect, egui::Id::unique(("nav", &id.0)), egui::Sense::click())
+                        .on_hover_cursor(egui::CursorIcon::PointingHand);
+                    let resp = if wide < 0.5 {
+                        resp.on_hover_text(title)
+                    } else {
+                        resp
+                    };
+                    let on = active == Some(i);
+                    let hover = ctx.animate_bool_with_time(resp.id, resp.hovered() && !on, 0.12);
+                    if hover > 0.0 {
+                        ui.painter()
+                            .rect_filled(rect, 10.0, theme::bg2().gamma_multiply(hover));
+                    }
+                    let color = if on {
+                        theme::text()
+                    } else {
+                        c::mix(theme::text3(), theme::text2(), hover)
+                    };
+                    let icon_x =
+                        rect.left() + 13.0 + (1.0 - wide) * ((width - 18.0) / 2.0 - 13.0 + 2.0);
+                    let icon = egui::Rect::from_center_size(
+                        egui::pos2(icon_x + 9.0, rect.center().y),
+                        egui::vec2(18.0, 18.0),
+                    );
+                    icons::paint(ui.painter(), icon, Icon::for_tab(&id.0), color);
+                    if wide > 0.05 {
+                        let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                        painter.text(
+                            egui::pos2(icon.right() + 12.0, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            title,
+                            theme::ui_font(14.0),
+                            color.gamma_multiply(wide),
+                        );
+                    }
+                    if resp.clicked() {
+                        to = Some(id.clone());
+                    }
+                }
+                ui.allocate_space(egui::vec2(width, tabs.len() as f32 * (NAV_ROW + 4.0)));
+            });
+        if let Some(id) = to {
+            self.go(&id);
         }
         // Footer: diagnostics and collapse.
         ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -299,6 +340,18 @@ impl ScriptedApp {
                     self.show_diagnostics,
                     1,
                 ),
+                (
+                    Icon::Terminal,
+                    "Terminal".to_owned(),
+                    self.terminal.is_open(),
+                    2,
+                ),
+                (
+                    Icon::Workflow,
+                    "Workflows".to_owned(),
+                    self.workflows.is_open(),
+                    3,
+                ),
             ];
             for (icon, label, on, which) in rows {
                 let (rect, resp) = ui.allocate_exact_size(
@@ -325,7 +378,10 @@ impl ScriptedApp {
                     egui::vec2(16.0, 16.0),
                 );
                 icons::paint(ui.painter(), ir, icon, color);
-                if which == 1 && n > 0 {
+                if (which == 1 && n > 0)
+                    || (which == 2 && self.terminal.calls())
+                    || (which == 3 && self.workflows.calls())
+                {
                     let c = ir.right_top() + egui::vec2(1.0, 1.0);
                     ui.painter().circle_filled(c, 4.0, theme::yellow());
                 }
@@ -345,10 +401,11 @@ impl ScriptedApp {
                 }
                 let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
                 if resp.clicked() {
-                    if which == 0 {
-                        self.nav_collapsed = !self.nav_collapsed;
-                    } else {
-                        self.show_diagnostics = !self.show_diagnostics;
+                    match which {
+                        0 => self.nav_collapsed = !self.nav_collapsed,
+                        1 => self.show_diagnostics = !self.show_diagnostics,
+                        3 => self.workflows.show_or_hide(),
+                        _ => self.terminal.show_or_hide(&ctx),
                     }
                 }
                 ui.add_space(2.0);
@@ -359,6 +416,18 @@ impl ScriptedApp {
     /// The header: search field, project focus and the connection state.
     fn header(&mut self, ui: &mut Ui) {
         ui.add_space(14.0);
+        if self.workflows.is_open() {
+            ui.horizontal(|ui| {
+                ui.set_min_height(32.0);
+                workflows::header(ui, self.workflows.working());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.status(ui);
+                    self.standing(ui);
+                });
+            });
+            ui.add_space(12.0);
+            return;
+        }
         let title = self
             .frame
             .tabs
@@ -380,6 +449,7 @@ impl ScriptedApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.status(ui);
+                self.standing(ui);
                 ui.add_space(4.0);
                 let keys = ui.add(c::IconButton::new(Icon::Keyboard, "Keys"));
                 egui::Popup::menu(&keys)
@@ -450,6 +520,23 @@ impl ScriptedApp {
             galley,
             theme::text2(),
         );
+    }
+
+    /// Beside the connection: a newer vett or a pending restart, and that the machine is kept
+    /// awake. Pointing at one says more.
+    fn standing(&self, ui: &mut Ui) {
+        let s = &self.frame.standing;
+        if self.frame.status != Status::Connected {
+            return;
+        }
+        let awake = s.awake.as_ref().map(|why| {
+            let more = format!("The machine is kept awake: {why}. `power.keep_awake` sets when.");
+            ("Awake".to_owned(), more, c::Tone::Neutral)
+        });
+        let version = s.version().map(|(label, how)| (label, how, c::Tone::Info));
+        for (label, more, tone) in awake.into_iter().chain(version) {
+            ui.add(c::Badge::new(&label, tone)).on_hover_text(more);
+        }
     }
 
     fn focus_picker(&self, ui: &mut Ui) {
@@ -526,7 +613,7 @@ impl ScriptedApp {
             egui::TextEdit::singleline(&mut self.query)
                 .id(egui::Id::unique("scripted-query"))
                 .frame(egui::Frame::NONE)
-                .hint_text("Filter…  state:open sort:-updated")
+                .hint_text("Filter…  state:open sort:updated-desc")
                 .desired_width(f32::INFINITY),
         );
         if !focused && self.query.is_empty() {
@@ -864,6 +951,21 @@ impl ScriptedApp {
         self.pump(&ctx);
         self.arrive(ctx.input(|i| i.time));
         self.keys(&ctx);
+        self.workflows.pump();
+        let held = self.workflows.holds_window(&ctx);
+        self.terminal.follow(&ctx, held);
+        if let Some(id) = self.workflows.take_session() {
+            self.terminal.show_agent(&ctx, id);
+        }
+        if let Some(dir) = self.terminal.take_wanted_shell() {
+            self.send(Command::OpenShell(dir));
+        }
+        for n in self.terminal.take_notes() {
+            self.send(match n {
+                Note::Did(t) => Command::Say(Level::Info, t),
+                Note::Failed(t) => Command::Say(Level::Error, t),
+            });
+        }
         let narrow = ctx.animate_bool_with_time_and_easing(
             egui::Id::unique("nav-collapse"),
             self.nav_collapsed,
@@ -885,6 +987,10 @@ impl ScriptedApp {
             )
             .show(ui, |ui| self.header(ui));
         self.diagnostics(ui);
+        if self.terminal_panel(ui) {
+            self.over(&ctx);
+            return;
+        }
         let now = ctx.input(|i| i.time);
         egui::CentralPanel::default()
             .frame(
@@ -898,6 +1004,10 @@ impl ScriptedApp {
                     }),
             )
             .show(ui, |ui| {
+                if self.workflows.is_open() {
+                    self.workflows.show(ui);
+                    return;
+                }
                 let size = ui.available_size().round();
                 if size != self.body_size {
                     self.body_size = size;
@@ -959,9 +1069,52 @@ impl ScriptedApp {
                     }
                 }
             });
-        self.toasts(&ctx);
-        self.confirm(&ctx);
-        self.overlay(&ctx);
+        self.over(&ctx);
+    }
+
+    /// What lies over the page.
+    fn over(&mut self, ctx: &egui::Context) {
+        self.toasts(ctx);
+        self.confirm(ctx);
+        self.overlay(ctx);
+        self.workflows.question(ctx);
+        self.terminal.question(ctx);
+    }
+
+    /// Gives the agents running in the daemon their tabs in the terminal.
+    pub fn follow_agents(&mut self, ctx: &egui::Context, sessions: vett_session::Client) {
+        self.terminal.follow_agents(ctx, sessions);
+    }
+
+    /// Asks the daemon for workflows and their runs from now on.
+    pub fn follow_workflows(&mut self, ctx: &egui::Context, client: vett_client::Client) {
+        self.workflows.follow(ctx, client);
+    }
+
+    /// The terminal, when it is open. `true` when it took the whole page.
+    fn terminal_panel(&mut self, ui: &mut Ui) -> bool {
+        let frame = egui::Frame::new()
+            .fill(theme::bg1())
+            .inner_margin(egui::Margin {
+                left: 16,
+                right: 16,
+                top: 2,
+                bottom: 12,
+            });
+        if self.terminal.fills() {
+            let all = egui::CentralPanel::default().frame(frame);
+            all.show(ui, |ui| self.terminal.show(ui));
+            return true;
+        }
+        if self.terminal.is_open() {
+            egui::Panel::bottom("scripted-terminal")
+                .resizable(true)
+                .default_size(320.0)
+                .min_size(120.0)
+                .frame(frame)
+                .show(ui, |ui| self.terminal.show(ui));
+        }
+        false
     }
 }
 
@@ -969,6 +1122,7 @@ impl ScriptedApp {
 mod tests {
     use super::*;
     use vett_protocol::TabId;
+    use vett_view::Embedding;
 
     struct Window {
         app: ScriptedApp,
@@ -977,7 +1131,8 @@ mod tests {
         session: std::sync::mpsc::Sender<ToUi>,
         time: f64,
         events: Vec<egui::Event>,
-        /// The texts last drawn, topmost first.
+        height: f32,
+        /// The texts last drawn, topmost first, without those cut away.
         at: Vec<(String, egui::Pos2)>,
     }
 
@@ -1016,6 +1171,7 @@ mod tests {
                 session,
                 time: 0.0,
                 events: Vec::new(),
+                height: 800.0,
                 at: Vec::new(),
             };
             w.session.send(page("one", "first page")).unwrap();
@@ -1026,7 +1182,7 @@ mod tests {
         /// The texts on screen `secs` later.
         fn draw(&mut self, secs: f64) -> Vec<String> {
             self.time += secs;
-            let size = egui::vec2(1280.0, 800.0);
+            let size = egui::vec2(1280.0, self.height);
             let input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
                 time: Some(self.time),
@@ -1038,16 +1194,19 @@ mod tests {
             o.textures_delta.clear();
             let mut out = Vec::new();
             self.at.clear();
-            let mut left: Vec<_> = o.shapes.into_iter().map(|s| s.shape).collect();
-            while let Some(s) = left.pop() {
+            let shapes = o.shapes.into_iter();
+            let mut left: Vec<_> = shapes.map(|s| (s.clip_rect, s.shape)).collect();
+            while let Some((clip, s)) = left.pop() {
                 match s {
                     egui::Shape::Text(t) => {
                         let text = t.galley.text().to_owned();
                         let middle = t.visual_bounding_rect().center();
-                        self.at.push((text.clone(), middle));
+                        if clip.contains(middle) {
+                            self.at.push((text.clone(), middle));
+                        }
                         out.push(text);
                     }
-                    egui::Shape::Vec(v) => left.extend(v),
+                    egui::Shape::Vec(v) => left.extend(v.into_iter().map(|s| (clip, s))),
                     _ => {}
                 }
             }
@@ -1222,6 +1381,7 @@ mod tests {
             preview: "a line of the draft\n".repeat(30),
             token: None,
             form: None,
+            launch: None,
         });
         w.session.send(ToUi::Frame(f)).unwrap();
         for t in 0..3 {
@@ -1273,6 +1433,263 @@ mod tests {
             w.draw(1.0);
         }
         assert_eq!(click(&mut w, "Groups…"), [Command::OpenFocus]);
+    }
+
+    /// A session that repeats what it reads, shown in the window's terminal.
+    fn with_terminal() -> Window {
+        let mut w = Window::new();
+        let e = Embedding::Shell(vett_launch::Embedded {
+            title: "fix-login".into(),
+            cwd: std::env::temp_dir(),
+            argv: ["sh", "-c", "while read l; do echo \"got $l\"; done"]
+                .map(Into::into)
+                .to_vec(),
+            shell: false,
+        });
+        w.session.send(ToUi::Terminal(e)).unwrap();
+        w.draw(0.1);
+        w.draw(0.1);
+        w.commands();
+        w
+    }
+
+    fn until(w: &mut Window, text: &str) {
+        let start = std::time::Instant::now();
+        while !w.draw(0.02).iter().any(|t| t.contains(text)) {
+            assert!(start.elapsed() < Duration::from_secs(20), "no `{text}`");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn backtick(w: &mut Window) {
+        let key = egui::Event::Key {
+            key: egui::Key::Backtick,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL,
+        };
+        w.input(vec![key]);
+        w.draw(0.1);
+    }
+
+    #[test]
+    fn the_terminal_takes_every_key_while_it_has_the_keyboard() {
+        let mut w = with_terminal();
+        assert!(w.shows(0.0, "first page"), "the page stays above it");
+        for (key, text) in [(egui::Key::Q, "q"), (egui::Key::J, "j")] {
+            assert_eq!(press(&mut w, key, text), [], "not for the page");
+        }
+        // Tab is its program's too: the keyboard does not move on.
+        press(&mut w, egui::Key::Tab, "");
+        press(&mut w, egui::Key::Z, "z");
+        assert_eq!(press(&mut w, egui::Key::Enter, ""), []);
+        until(&mut w, "got qj");
+        // A click on the page gives the keys back to it.
+        click(&mut w, "first page");
+        assert_eq!(press(&mut w, egui::Key::J, "j"), [Command::Key("j".into())]);
+        backtick(&mut w);
+        assert_eq!(press(&mut w, egui::Key::J, "j"), [], "back to it");
+        backtick(&mut w);
+        assert!(!w.shows(0.0, "fix-login"), "hidden");
+        assert_eq!(press(&mut w, egui::Key::J, "j"), [Command::Key("j".into())]);
+        backtick(&mut w);
+        assert!(w.shows(0.0, "fix-login"), "still running");
+    }
+
+    #[test]
+    fn the_header_says_there_is_a_newer_vett_and_why_the_machine_is_awake() {
+        let mut w = Window::new();
+        let has = |w: &mut Window, text: &str| w.draw(0.1).iter().any(|t| t == text);
+        assert!(!has(&mut w, "Awake"));
+        w.app.frame.status = Status::Connected;
+        w.app.frame.standing = vett_view::Standing {
+            update: Some("9.9.9".into()),
+            restarts: false,
+            awake: Some("1 review running".into()),
+        };
+        assert!(has(&mut w, "vett 9.9.9") && has(&mut w, "Awake"));
+        w.app.frame.standing.restarts = true;
+        assert!(has(&mut w, "restart pending") && !has(&mut w, "vett 9.9.9"));
+        // What an app without a daemon knew of it is old.
+        w.app.frame.status = Status::Connecting {
+            attempt: 1,
+            error: None,
+        };
+        assert!(!has(&mut w, "Awake"));
+    }
+
+    #[test]
+    fn in_a_low_window_the_tabs_stop_above_the_footer() {
+        let mut w = Window::new();
+        let names: Vec<String> = (0..12).map(|i| format!("tab {i}")).collect();
+        let tab = |n: &String| (n.as_str().into(), n.clone());
+        w.app.frame.tabs = names.iter().map(tab).collect();
+        w.height = 400.0;
+        w.draw(0.1);
+        let footer = w.find("Terminal").unwrap().y;
+        let shown: Vec<_> = names.iter().filter_map(|n| w.find(n)).collect();
+        assert!(shown.len() > 2 && shown.len() < 12, "{shown:?}");
+        assert!(shown.iter().all(|at| at.y < footer - 15.0), "{shown:?}");
+    }
+
+    #[test]
+    fn its_button_shows_and_hides_the_terminal() {
+        let mut w = with_terminal();
+        for open in [false, true, false] {
+            click(&mut w, "Terminal");
+            assert_eq!(w.app.terminal.is_open(), open);
+        }
+    }
+
+    #[test]
+    fn workflows_are_above_the_terminal_and_a_tab_leaves_them() {
+        let mut w = Window::new();
+        w.commands();
+        let (at, terminal) = (w.find("Workflows").unwrap(), w.find("Terminal").unwrap());
+        assert!(at.y < terminal.y && terminal.y - at.y < 45.0);
+        click(&mut w, "Workflows");
+        w.draw(1.0);
+        assert!(w.app.workflows.is_open() && !w.shows(0.1, "first page"));
+        // Not for the page out of sight.
+        assert_eq!(press(&mut w, egui::Key::D, "d"), []);
+        // The session's word on the same page changes nothing.
+        w.session.send(page("one", "first page")).unwrap();
+        assert!(!w.shows(0.1, "first page"));
+        click(&mut w, "ONE");
+        assert!(!w.app.workflows.is_open() && w.shows(0.1, "first page"));
+        click(&mut w, "Workflows");
+        // A page that something else opened is to be seen.
+        w.session.send(page("two", "second page")).unwrap();
+        assert!(w.shows(0.1, "second page"));
+    }
+
+    #[test]
+    fn the_session_of_a_step_is_shown_in_the_terminal() {
+        let (host, client, _dir) = agents();
+        let mut w = Window::new();
+        w.app.follow_agents(&w.ctx.clone(), client.clone());
+        client.start(agent("other", "echo other; read a")).unwrap();
+        let (step, _) = client
+            .start(agent("step", "echo at the step; read a"))
+            .unwrap();
+        w.app.terminal.show_agent(&w.ctx.clone(), step.id);
+        until(&mut w, "at the step");
+        assert!(w.app.terminal.is_open());
+        host.stop_all();
+    }
+
+    /// The daemon's side of agent sessions, on a socket of its own.
+    fn agents() -> (
+        std::sync::Arc<vett_session::host::Host>,
+        vett_session::Client,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("s");
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let host = vett_session::host::Host::new(None);
+        let serving = host.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let host = serving.clone();
+                std::thread::spawn(move || host.serve(stream));
+            }
+        });
+        (host, vett_session::Client::new(socket), dir)
+    }
+
+    fn agent(title: &str, script: &str) -> vett_session::Start {
+        vett_session::Start {
+            title: title.into(),
+            cwd: std::env::temp_dir(),
+            command: ["sh", "-c", script].map(Into::into).to_vec(),
+            env: vett_session::environment(),
+            ..vett_session::Start::default()
+        }
+    }
+
+    #[test]
+    fn an_agent_in_the_daemon_is_shown_and_outlives_the_window() {
+        let (host, client, _dir) = agents();
+        let script = "echo ready; while read l; do echo \"got $l\"; done";
+        let mut w = Window::new();
+        w.app.follow_agents(&w.ctx.clone(), client.clone());
+        // Launched here, it is gone to at once.
+        let (session, _) = client.start(agent("fix-login", script)).unwrap();
+        let open = ToUi::Terminal(Embedding::Agent(session));
+        w.session.send(open).unwrap();
+        until(&mut w, "ready");
+        w.commands();
+        press(&mut w, egui::Key::X, "x");
+        press(&mut w, egui::Key::Enter, "");
+        until(&mut w, "got x");
+        // One launched elsewhere gets a tab, and the shown one stays.
+        client.start(agent("other-task", "read a")).unwrap();
+        until(&mut w, "other-task");
+        until(&mut w, "got x");
+        drop(w);
+
+        assert_eq!(host.at_work().len(), 2);
+        let mut again = Window::new();
+        again.app.follow_agents(&again.ctx.clone(), client);
+        let start = std::time::Instant::now();
+        while !again.app.terminal.has_tabs() {
+            assert!(start.elapsed() < Duration::from_secs(20), "not found again");
+            again.draw(0.02);
+        }
+        click(&mut again, "Terminal");
+        until(&mut again, "got x");
+        host.stop_all();
+        until(&mut again, "ended (");
+    }
+
+    #[test]
+    fn a_session_at_work_is_not_stopped_without_asking() {
+        let mut w = with_terminal();
+        let close = |w: &mut Window| {
+            let pos = w.find("fix-login").unwrap();
+            for pressed in [true, false] {
+                let button = egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Middle,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                w.input(vec![egui::Event::PointerMoved(pos), button]);
+            }
+            w.draw(0.1);
+        };
+        close(&mut w);
+        assert!(w.shows(0.1, "Close the session?"));
+        assert_eq!(press(&mut w, egui::Key::N, "n"), [], "an answer, no key");
+        assert!(!w.shows(0.1, "Close the session?"));
+        close(&mut w);
+        press(&mut w, egui::Key::Y, "y");
+        assert!(!w.shows(0.1, "fix-login"));
+        assert_eq!(press(&mut w, egui::Key::J, "j"), [Command::Key("j".into())]);
+    }
+
+    #[test]
+    fn a_new_shell_is_asked_for_as_only_the_session_knows_which() {
+        let mut w = Window::new();
+        w.commands();
+        backtick(&mut w);
+        let asked = w.commands();
+        assert!(matches!(&asked[..], [Command::OpenShell(_)]), "{asked:?}");
+        assert!(!w.app.terminal.is_open(), "there is nothing to show yet");
+    }
+
+    #[test]
+    fn a_session_that_cannot_start_says_so() {
+        let mut w = Window::new();
+        w.commands();
+        let e = vett_launch::Embedded::shell("/no/such/dir".into(), vec!["sh".into()]);
+        w.session.send(ToUi::Terminal(Embedding::Shell(e))).unwrap();
+        w.draw(0.1);
+        let said = "cannot open dir in the terminal: /no/such/dir does not exist";
+        assert_eq!(w.commands(), [Command::Say(Level::Error, said.into())]);
+        assert!(!w.app.terminal.is_open());
     }
 
     #[test]

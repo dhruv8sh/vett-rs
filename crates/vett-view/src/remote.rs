@@ -19,7 +19,7 @@ use tokio::sync::{mpsc, oneshot};
 use vett_api::{
     BindingDto, FocusGroupDto, PackageActReq, PackageActionResultReq, PackageCommandReq,
     PackageDto, PackageEffectDto, PackageNotice, PackageOutcomeDto, PackageState, PackagesDto,
-    ProjectDto, PutFocusGroupReq, Size, ViewContext, routes,
+    ProjectDto, PutFocusGroupReq, Size, StatusDto, ViewContext, routes,
 };
 use vett_client::Client;
 use vett_engine::{ErrKind, PrimError};
@@ -32,6 +32,8 @@ use crate::view::{KeyText, Scope};
 
 /// How long drawing in the terminal waits for the daemon before showing what it has.
 pub const RENDER_GRACE: Duration = Duration::from_millis(60);
+/// What a page says until its first drawing is there.
+pub const LOADING: &str = "loading…";
 /// How long a key or result waits before the frontend goes on without it.
 pub const COMMAND_GRACE: Duration = Duration::from_millis(250);
 
@@ -66,6 +68,8 @@ pub enum ViewEvent {
     Changed,
     /// A component has something new to draw.
     Drawn,
+    /// What to say of the daemon, as it is now.
+    Standing(crate::Standing),
     /// The registered projects and the focus groups, as they are now.
     Projects {
         projects: Vec<String>,
@@ -136,6 +140,7 @@ struct Inner {
 fn sdk_surface(s: &Surface) -> vett_api::Surface {
     match s {
         Surface::Gui => vett_api::Surface::Gui,
+        Surface::Mobile => vett_api::Surface::Mobile,
         _ => vett_api::Surface::Tui,
     }
 }
@@ -158,6 +163,10 @@ impl Remote {
                 width: 1280.0,
                 height: 800.0,
             },
+            Surface::Mobile => Size {
+                width: 390.0,
+                height: 800.0,
+            },
             _ => Size {
                 width: 80.0,
                 height: 24.0,
@@ -172,7 +181,7 @@ impl Remote {
         let inner = Inner {
             client,
             render_grace: match surface {
-                Surface::Gui => Duration::ZERO,
+                Surface::Gui | Surface::Mobile => Duration::ZERO,
                 _ => RENDER_GRACE,
             },
             surface,
@@ -246,6 +255,14 @@ impl Remote {
         }
     }
 
+    /// Reads what to say of the daemon, as an event. Says nothing when it does not answer, as
+    /// it does not a phone.
+    async fn read_standing(&self) {
+        if let Ok(status) = self.0.client.get::<StatusDto>(routes::STATUS).await {
+            let _ = self.0.events.send(ViewEvent::Standing((&status).into()));
+        }
+    }
+
     /// Asks the daemon to change a focus group, without waiting: the groups as they are then
     /// arrive as an event, or why it failed.
     pub fn change_group(&self, change: GroupChange) {
@@ -288,7 +305,7 @@ impl Remote {
         if self.0.events.send(ViewEvent::Changed).is_err() {
             return;
         }
-        self.read_projects().await;
+        tokio::join!(self.read_projects(), self.read_standing());
         while let Some(Ok(notice)) = notices.next().await {
             let event = match notice {
                 PackageNotice::Invalidate { tab } => ViewEvent::Invalidate(TabId::from(tab)),
@@ -305,6 +322,10 @@ impl Remote {
                 }
                 PackageNotice::Projects => {
                     self.read_projects().await;
+                    continue;
+                }
+                PackageNotice::Status => {
+                    self.read_standing().await;
                     continue;
                 }
                 PackageNotice::Other => continue,
@@ -659,6 +680,7 @@ fn key_text(b: &BindingDto) -> KeyText {
         short: Some(b.short.clone()),
         scope: if b.item { Scope::Item } else { Scope::Package },
         from: b.from.clone(),
+        on_click: b.on_click && b.from.is_none(),
     }
 }
 
@@ -794,7 +816,7 @@ impl View for RemoteView {
             };
             fresh
                 .or(stale)
-                .unwrap_or_else(|| Ok(json!({ "type": "empty", "text": "loading…" })))
+                .unwrap_or_else(|| Ok(json!({ "type": "empty", "text": LOADING })))
         })
     }
 

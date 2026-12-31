@@ -146,6 +146,7 @@ async fn apps(client: &Client) -> launch::Apps {
     launch::Apps {
         editor: setting(client, "apps.editor").await,
         terminal: setting(client, "apps.terminal").await,
+        shell: setting(client, "apps.shell").await,
     }
 }
 
@@ -240,6 +241,7 @@ async fn event_loop(
     let mut tick = tokio::time::interval(TICK);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let (tx, mut rx) = mpsc::channel::<Input>(1024);
+    let (opened_tx, mut opened) = mpsc::unbounded_channel();
     let mut sender: Option<ModelSender> = None;
     let mut backoff = FIRST_BACKOFF;
     let mut retry_at = tokio::time::Instant::now();
@@ -289,6 +291,10 @@ async fn event_loop(
                     Vec::new()
                 }
             },
+            Some(result) = opened.recv() => {
+                app.agent_launched(result);
+                Vec::new()
+            }
             Some(event) = events.recv() => match event {
                 ViewEvent::Invalidate(tab) => {
                     remote.invalidate(Some(&tab));
@@ -355,6 +361,15 @@ async fn event_loop(
                     let client = client.clone();
                     tokio::spawn(async move {
                         let _ = open_url(&client, &url).await;
+                    });
+                }
+                Out::Launch(vett_view::Launch::Agent(l)) => {
+                    // Reading the issue takes a moment: the keys go on meanwhile.
+                    let (client, tx) = (client.clone(), opened_tx.clone());
+                    let (programs, scratch) = (options.programs(), options.scratch.clone());
+                    tokio::spawn(async move {
+                        let r = vett_view::open_agent(&client, l, &programs, &scratch).await;
+                        let _ = tx.send(r);
                     });
                 }
                 Out::Launch(l) => {

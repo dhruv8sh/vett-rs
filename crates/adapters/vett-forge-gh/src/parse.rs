@@ -1328,6 +1328,53 @@ pub fn parse_unresolved_threads(json: &str) -> Result<HashMap<u64, u32>, PortErr
     Ok(found)
 }
 
+/// Output of `gh api graphql` with [`pr_feedback_args`](crate::args::pr_feedback_args).
+/// `NotFound` when there is no such pull request.
+pub fn parse_pr_feedback(json: &str) -> Result<vett_core::forge::PrFeedback, PortError> {
+    use vett_core::forge::{IssueComment, PrFeedback, ReviewText, ReviewThread};
+    let doc: serde_json::Value = decode(json)?;
+    let pr = &doc["data"]["repository"]["pullRequest"];
+    if !pr.is_object() {
+        return Err(PortError::new(
+            PortErrorKind::NotFound,
+            "pull request not found",
+        ));
+    }
+    let nodes = |of: &serde_json::Value| of["nodes"].as_array().cloned().unwrap_or_default();
+    let text = |v: &serde_json::Value| v.as_str().unwrap_or_default().trim().to_owned();
+    // A deleted account has no author.
+    let author = |v: &serde_json::Value| match text(&v["author"]["login"]) {
+        a if a.is_empty() => "ghost".to_owned(),
+        a => a,
+    };
+    let reviews = nodes(&pr["reviews"]);
+    let reviews = reviews.iter().map(|r| ReviewText {
+        author: author(r),
+        state: text(&r["state"]),
+        body: text(&r["body"]),
+    });
+    let open = nodes(&pr["reviewThreads"]);
+    let open = open.iter().filter(|t| t["isResolved"] == false);
+    let more = |of: &str| pr[of]["pageInfo"]["hasPreviousPage"] == true;
+    Ok(PrFeedback {
+        reviews: reviews.filter(|r| !r.body.is_empty()).collect(),
+        unresolved: open
+            .map(|t| ReviewThread {
+                path: text(&t["path"]),
+                line: t["line"].as_u64(),
+                comments: nodes(&t["comments"])
+                    .iter()
+                    .map(|c| IssueComment {
+                        author: author(c),
+                        body: text(&c["body"]),
+                    })
+                    .collect(),
+            })
+            .collect(),
+        more: more("reviews") || more("reviewThreads"),
+    })
+}
+
 #[derive(Deserialize)]
 struct GhRepoLabel {
     name: String,
@@ -1398,7 +1445,8 @@ pub fn classify_failure(stderr: &str) -> PortError {
         )
         .with_hint("wait a minute and retry")
     } else if has(&["rate limit"]) {
-        let api = if lower.contains("graphql") {
+        // `gh` leaves out the error's code; only GraphQL says "already".
+        let api = if has(&["graphql", "rate limit already exceeded"]) {
             "GraphQL"
         } else {
             "REST"

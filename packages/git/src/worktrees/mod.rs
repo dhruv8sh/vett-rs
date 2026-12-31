@@ -1,5 +1,6 @@
 //! Worktrees of the registered projects, their agents and what can be removed.
 
+mod mobile;
 mod model;
 mod view;
 
@@ -74,6 +75,6 @@ impl Package for Worktrees {
         result: Value,
     ) -> Result<Value, Error> {
         known(&view.tab)?;
-        Ok(model::said(&result))
+        Ok(view::said(&view, &result))
     }
 }

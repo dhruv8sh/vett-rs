@@ -7,7 +7,9 @@ use vett_sdk::Host;
 use vett_sdk::protocol::Error;
 use vett_ui::{column, declared_action, field, merge, prune, rule};
 
-use crate::{milestones, prs};
+use crate::notes::warn;
+use crate::tasks::{self, Tasks};
+use crate::{issue_text, milestones, prs};
 
 /// The most `issue.list` answers.
 const LIMIT: usize = 500;
@@ -22,12 +24,14 @@ pub(crate) fn tab() -> Value {
         "icon": "issue",
         "position": 35,
         "key": "id",
+        "surfaces": vett_ui::EVERYWHERE,
         "fields": [
             text("id"),
             text("project"),
             plain("repo"),
             field("kind", "enum", json!({ "values": ["issue"], "is": true })),
             field("number", "number", json!({})),
+            unsortable("ref", "text"),
             text("title"),
             field("author", "text", json!({ "aliases": ["by"] })),
             field("assignees", "tags", json!({ "aliases": ["assignee"] })),
@@ -47,6 +51,7 @@ pub(crate) fn tab() -> Value {
             tags("blocks"),
             unsortable("blocking", "tags"),
             tags("prs"),
+            tasks::declared(),
             field("updated", "time", json!({})),
             unsortable("url", "text"),
         ],
@@ -66,6 +71,7 @@ pub(crate) fn tab() -> Value {
             rule("ready", "Ready", "success", "is:ready"),
         ],
         "actions": {
+            "details": declared_action("Show description", "enter", "one", false),
             "labels": declared_action("Change labels", "L", "many", false),
             "milestone": declared_action("Set milestone", "m", "many", false),
             "assign": declared_action("Assign", "A", "many", false),
@@ -75,7 +81,7 @@ pub(crate) fn tab() -> Value {
             // `any`: the form submits with the highlighted row, if there is one.
             "new": declared_action("Create issue", "n", "any", true),
         },
-        "refresh_on": ["forge.*", "issue.*", "pr.*"],
+        "refresh_on": ["forge.*", "issue.*", "pr.*", "task.created", "task.deleted"],
         "refresh_every": "90s",
     })
 }
@@ -144,7 +150,13 @@ impl<'a> Graph<'a> {
     }
 }
 
-fn row(it: &Value, names: &HashMap<String, String>, mine: bool, graph: &Graph<'_>) -> Value {
+fn row(
+    it: &Value,
+    names: &HashMap<String, String>,
+    mine: bool,
+    graph: &Graph<'_>,
+    tasks: &Tasks,
+) -> Value {
     let repo = string(&it["repo"]);
     let key = format!("{repo}#{}", it["number"]);
     let id = key.as_str();
@@ -191,6 +203,7 @@ fn row(it: &Value, names: &HashMap<String, String>, mine: bool, graph: &Graph<'_
         "repo": repo,
         "kind": "issue",
         "number": it["number"],
+        "ref": format!("#{}", it["number"]),
         "title": it["title"],
         "author": it["author"],
         "assignees": list(&it["assignees"]),
@@ -210,22 +223,10 @@ fn row(it: &Value, names: &HashMap<String, String>, mine: bool, graph: &Graph<'_
         "blocks": tags(&numbers(&blocks)),
         "blocking": tags(&titled(&blocks)),
         "prs": tags(&prs),
+        "task": tasks.of(repo, &it["number"]),
         "updated": it["updated_at"],
         "url": it["url"],
     }))
-}
-
-/// Notes each warning of `answer`: a repository without its `what`.
-fn warn(notes: &mut Vec<String>, what: &str, answer: &Value) {
-    for w in array(&answer["warnings"]) {
-        let what = if w["board"] == true {
-            "board status"
-        } else {
-            what
-        };
-        let (repo, message) = (string(&w["repo"]), string(&w["message"]));
-        notes.push(format!("no {what} of {repo}: {message}"));
-    }
 }
 
 /// The open issues, latest change first, and what could not be loaded, in words. Only the list
@@ -272,9 +273,10 @@ pub(crate) fn source(host: &Host) -> Result<(Vec<Value>, Vec<String>), Error> {
     let id = |it: &Value| format!("{}#{}", string(&it["repo"]), it["number"]);
     let mine: HashSet<String> = array(&mine["items"]).iter().map(id).collect();
     let graph = Graph::new(&graph);
+    let tasks = Tasks::load(host);
     let rows = issues
         .iter()
-        .map(|it| row(it, &names, mine.contains(&id(it)), &graph))
+        .map(|it| row(it, &names, mine.contains(&id(it)), &graph, &tasks))
         .collect();
     Ok((rows, notes))
 }
@@ -310,6 +312,10 @@ pub(crate) fn action(
 ) -> Result<Value, Error> {
     match action {
         "new" => new_issue(host, args),
+        issue_text::ACTION => match rows.first() {
+            Some(r) => issue_text::load(host, r),
+            None => Err(Error::new("bad_request", "no issue to show")),
+        },
         "assign" | "comment" => prs::action(host, action, rows, args),
         _ => {
             let a = milestones::given(args)?;

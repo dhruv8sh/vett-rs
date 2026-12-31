@@ -183,16 +183,12 @@ fn enter_loads_the_failing_jobs_once_and_closes() {
             "earlier lines are in the browser",
         ],
     );
-    for key in ["]", "2"] {
-        s.press(&mut host, "1");
-        has(&s.text(&mut host), &["error: exit 101"]);
-        s.press(&mut host, key);
-        has(
-            &s.text(&mut host),
-            &["test mac: failure", "no log: it has expired"],
-        );
-    }
-    s.press(&mut host, "[");
+    s.press(&mut host, "}");
+    has(
+        &s.text(&mut host),
+        &["test mac: failure", "no log: it has expired"],
+    );
+    s.press(&mut host, "{");
     has(&s.text(&mut host), &["error: exit 101"]);
 
     s.press(&mut host, "enter");
@@ -385,4 +381,80 @@ fn a_narrow_terminal_keeps_what_matters() {
         &s.text(&mut host),
         &["✘ failure", "demo", "fix/login", "error: exit 101"],
     );
+}
+
+#[test]
+fn a_phone_shows_the_failing_jobs_of_a_run() {
+    let mut host = start();
+    let mut s = Screen::open(&mut host, TAB, Surface::Mobile);
+    let list = s.render(&mut host).to_string();
+    has(&list, &[r#""type":"cards""#, "could not refresh o/gone"]);
+    assert_eq!(s.tap(&mut host, "Failing")["query"], "is:failing");
+
+    s.focus(&FAILING.to_string());
+    s.press(&mut host, "enter");
+    let jobs = s.render(&mut host).to_string();
+    // The names of three jobs are wider than a phone; each job says its own.
+    has(
+        &jobs,
+        &[
+            "PR #12",
+            "Job 1",
+            "Job 2",
+            "test linux: failure",
+            "exit 101",
+        ],
+    );
+    s.state["page"] = json!(2);
+    has(
+        &s.render(&mut host).to_string(),
+        &["no log: it has expired"],
+    );
+
+    let rerun = s.tap(&mut host, "Re-run failed jobs…");
+    let sent = json!({ "action": "rerun", "rows": [FAILING.to_string()] });
+    assert_eq!(rerun, sent, "always confirmed");
+    let jump = s.tap(&mut host, "Go to pull request");
+    assert_eq!(jump["open_tab"]["query"], "repo:o/demo number:12");
+    let url = "https://github.com/o/demo/actions/runs/50298346094";
+    assert_eq!(s.tap(&mut host, "Copy URL")["copy"], url);
+
+    s.state["run"]["seen"] = json!("2026-12-18T12:00:00Z");
+    has(
+        &s.render(&mut host).to_string(),
+        &["show its jobs again", "Show failing jobs"],
+    );
+    assert_eq!(s.tap(&mut host, "Show failing jobs")["action"], "details");
+    s.tap(&mut host, "Back");
+    assert_eq!(s.render(&mut host).to_string(), list);
+
+    s.select(&["50298346094", "4"]);
+    let rerun = s.tap(&mut host, "Re-run failed jobs… (2)");
+    assert_eq!(rerun, json!({ "action": "rerun" }), "of the selected");
+}
+
+/// A text such as `enter loads it` or `o opens` is of no use without keys.
+#[test]
+fn a_phone_names_no_keys() {
+    let mut host = start();
+    host.set_primitives(|name, args| match name {
+        "ci.jobs" => Ok(json!({ "items": [] })),
+        _ => primitives(name, args),
+    });
+    let mut s = Screen::open(&mut host, TAB, Surface::Mobile);
+    s.state = json!({ "detail": true });
+    let before = s.render(&mut host).to_string();
+    has(&before, &["not loaded yet"]);
+    s.press(&mut host, "enter");
+    let none = s.render(&mut host).to_string();
+    has(&none, &["the run on GitHub says why"]);
+    s = Screen::open(&mut host, TAB, Surface::Mobile);
+    s.query = "is:failing branch:nowhere".into();
+    let empty = s.render(&mut host).to_string();
+    has(&empty, &["untick Failing"]);
+    for tree in [before, none, empty] {
+        for key in ["enter ", "o opens", "(f:"] {
+            assert!(!tree.contains(key), "`{key}` in {tree}");
+        }
+    }
 }

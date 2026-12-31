@@ -13,7 +13,8 @@ use serde_json::json;
 use crate::error::{CoreError, CoreResult, PortError};
 use crate::event::{EventKind, NewEvent};
 use crate::forge::{
-    ForgeItem, ItemKind, ItemState, Label, LabelEdit, Milestone, MilestoneState, NewLabel,
+    ForgeItem, IssueComment, ItemKind, ItemState, Label, LabelEdit, Milestone, MilestoneState,
+    NewLabel,
 };
 use crate::milestone::is_high_priority;
 use crate::ports::{Forge, Store};
@@ -187,6 +188,21 @@ impl ForgeMetaService {
             .items
             .sort_by_key(|l| (l.repo.to_string(), l.name.to_lowercase()));
         Ok(listing)
+    }
+
+    /// Issue `number` of `repo` with its comments, oldest first. `NotFound` when `repo` is
+    /// not a registered project's.
+    pub async fn issue(
+        &self,
+        repo: &RepoSlug,
+        number: u64,
+    ) -> CoreResult<(ForgeItem, Vec<IssueComment>)> {
+        self.project_of(repo).await?;
+        let (issue, comments) = futures::join!(
+            self.forge.issue(repo, number),
+            self.forge.issue_comments(repo, number)
+        );
+        Ok((issue?, comments?))
     }
 
     /// The issues (not pull requests) in milestone `number` of `repo`: open first, then most

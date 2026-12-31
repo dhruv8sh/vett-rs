@@ -7,10 +7,13 @@ use vett_sdk::Host;
 use vett_sdk::protocol::Error;
 use vett_ui::prune;
 
+use crate::notes::{Notes, warn};
+
 /// How many runs are listed; an older run a request still names is fetched by itself.
 const RUN_LIMIT: u32 = 100;
 /// The most the daemon lists at once.
 const DRAFT_LIMIT: u32 = 500;
+const REQUEST_LIMIT: u32 = 500;
 
 fn text(v: &Value) -> &str {
     v.as_str().unwrap_or("")
@@ -171,6 +174,7 @@ fn request_row(r: &Value, run: Option<&Value>) -> Value {
         "project": r["project"],
         "repo": r["repo"],
         "number": r["number"],
+        "ref": format!("#{}", r["number"]),
         "title": r["title"],
         "author": r["author"],
         "stage": if draft { "draft" } else { "ready" },
@@ -204,9 +208,19 @@ fn request_row(r: &Value, run: Option<&Value>) -> Value {
     }))
 }
 
-pub(crate) fn requests(host: &Host) -> Result<Vec<Value>, Error> {
-    let list = host.primitive("review.requests", json!({ "limit": 500 }))?;
+/// That a list of `rows` was cut off at `limit`, when it may have been.
+fn cut_off(rows: &[Value], limit: u32, what: &str) -> Option<String> {
+    let full = u32::try_from(rows.len()).is_ok_and(|n| n >= limit);
+    full.then(|| format!("only the latest {limit} {what} are listed"))
+}
+
+pub(crate) fn requests(host: &Host, notes: &Notes) -> Result<Vec<Value>, Error> {
+    let list = host.primitive("review.requests", json!({ "limit": REQUEST_LIMIT }))?;
     let items = list["items"].as_array().map_or(&[][..], Vec::as_slice);
+    let mut missing = Vec::new();
+    warn(&mut missing, "review requests", &list);
+    missing.extend(cut_off(items, REQUEST_LIMIT, "requests"));
+    notes.set(missing);
     let runs = runs_of(host, items)?;
     Ok(items
         .iter()
@@ -231,6 +245,7 @@ fn run_row(r: &Value) -> Value {
         "project": r["project"],
         "repo": r["repo"],
         "number": r["number"],
+        "ref": format!("#{}", r["number"]),
         "title": r["title"],
         "author": r["author"],
         "state": r["state"],
@@ -253,22 +268,22 @@ fn run_row(r: &Value) -> Value {
     }))
 }
 
-pub(crate) fn runs(host: &Host) -> Result<Vec<Value>, Error> {
-    Ok(run_list(host)?.iter().map(run_row).collect())
+pub(crate) fn runs(host: &Host, notes: &Notes) -> Result<Vec<Value>, Error> {
+    let runs = run_list(host)?;
+    notes.set(cut_off(&runs, RUN_LIMIT, "runs").into_iter().collect());
+    Ok(runs.iter().map(run_row).collect())
 }
 
 /// Every run waiting to be posted, also those too old for the runs' list.
-pub(crate) fn drafts(host: &Host) -> Result<Vec<Value>, Error> {
+pub(crate) fn drafts(host: &Host, notes: &Notes) -> Result<Vec<Value>, Error> {
     let list = host.primitive(
         "review.list",
         json!({ "state": "drafted", "limit": DRAFT_LIMIT }),
     )?;
-    Ok(list
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(draft_row)
-        .collect())
+    let drafts = list.as_array().map_or(&[][..], Vec::as_slice);
+    let cut = cut_off(drafts, DRAFT_LIMIT, "drafts");
+    notes.set(cut.into_iter().collect());
+    Ok(drafts.iter().map(draft_row).collect())
 }
 
 /// The run's row, with what posting it sends.

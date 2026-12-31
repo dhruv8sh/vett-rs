@@ -13,12 +13,12 @@ use std::time::Instant;
 use serde_json::{Map, Value as Json};
 use vett_api::FocusGroupDto;
 use vett_protocol::{
-    ActionOutcome, Catalogue, ClientMsg, Column, Confirm, ConfirmToken, Diagnostic, RequestId, Row,
-    RowId, ServerMsg, Severity, Surface, TabId, TabInfo,
+    ActionOutcome, Catalogue, ClientMsg, Column, Confirm, ConfirmToken, Diagnostic, ModelSnapshot,
+    RequestId, Row, RowId, ServerMsg, Severity, Surface, TabId, TabInfo,
 };
 use vett_view::{
-    Components, Effect, Focus, FocusDialog, FocusStep, KeyHelp, Launch, Move, Progress, Remote,
-    TabView, Theme, UiConfig, ViewEvent, ViewHost,
+    Components, Effect, Focus, FocusDialog, FocusStep, KeyHelp, Launch, Move, NotLaunched,
+    Progress, Remote, TabView, Theme, UiConfig, ViewEvent, ViewHost,
 };
 
 use super::launch::Launcher;
@@ -49,6 +49,8 @@ pub enum Command {
         ctrl: bool,
         shift: bool,
     },
+    /// A right click on a row: its menu is for that row.
+    Highlight(usize),
     /// The wheel turned over the table: moves its cursor by so many rows (down is positive).
     Wheel(isize),
     FormSet {
@@ -60,6 +62,8 @@ pub enum Command {
         form: String,
         action: String,
         args: Json,
+        /// What it says while the action runs.
+        progress: Option<vett_view::SubmitProgress>,
     },
     /// A `button` was clicked: its effect table.
     Button(Json),
@@ -69,6 +73,13 @@ pub enum Command {
         state_key: String,
         index: usize,
     },
+    /// Selects every row shown.
+    SelectAll,
+    /// Selects no row, as `esc` does where nothing is open.
+    ClearSelection,
+    /// The phone's Back: ends the question, the dialog, the open form or the open detail,
+    /// whichever is on top ([`Frame::back`] says whether there is one).
+    Back,
     /// Answer the open confirmation.
     Confirm(bool),
     /// The area views draw in changed.
@@ -77,6 +88,10 @@ pub enum Command {
         height: f32,
     },
     DismissToast(u64),
+    /// Open a shell in this directory.
+    OpenShell(std::path::PathBuf),
+    /// Tell the person something the window did itself.
+    Say(Level, String),
     /// An item of the open focus dialog was clicked.
     PickFocus(usize),
 }
@@ -135,6 +150,8 @@ pub struct Confirmation {
     pub token: Option<ConfirmToken>,
     /// The form whose submit this is, cleared when the confirmed run succeeds.
     pub form: Option<String>,
+    /// The agent session it would launch without any permission checks.
+    pub launch: Option<Box<vett_view::AgentLaunch>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,6 +177,8 @@ pub enum Body {
 pub struct TableData {
     pub columns: Vec<Column>,
     pub rows: Vec<Row>,
+    /// The headings over them, when they are grouped.
+    pub groups: Option<vett_view::Groups>,
     pub cursor: Option<usize>,
     pub selected: BTreeSet<RowId>,
     pub error: Option<String>,
@@ -188,6 +207,8 @@ pub struct Frame {
     pub progress: Option<String>,
     pub query: String,
     pub problems: Vec<String>,
+    /// What the header says beside the connection.
+    pub standing: vett_view::Standing,
     pub projects: Vec<String>,
     pub focus: Vec<String>,
     /// The name of the group they are.
@@ -198,6 +219,10 @@ pub struct Frame {
     pub toasts: Vec<Toast>,
     pub confirm: Option<Confirmation>,
     pub overlay: Option<Overlay>,
+    /// [`Command::Back`] has something to close.
+    pub back: bool,
+    /// On a phone: no keys to name.
+    pub touch: bool,
     pub diagnostics: Vec<String>,
 }
 
@@ -221,6 +246,7 @@ impl Default for Frame {
             progress: None,
             query: String::new(),
             problems: Vec::new(),
+            standing: vett_view::Standing::default(),
             projects: Vec::new(),
             focus: Vec::new(),
             focus_group: None,
@@ -229,6 +255,8 @@ impl Default for Frame {
             toasts: Vec::new(),
             confirm: None,
             overlay: None,
+            back: false,
+            touch: false,
             diagnostics: Vec::new(),
         }
     }
@@ -239,12 +267,18 @@ struct Pending {
     tab: TabId,
     action: String,
     form: Option<String>,
+    /// What it says while it runs, if the form has its own text.
+    said: Option<String>,
 }
 
 /// Toasts kept at most.
 const MAX_TOASTS: usize = 8;
 
 pub struct Shell {
+    /// Whose pages it shows.
+    surface: Surface,
+    /// The views are the ones of a connected session, not of what was kept from the last.
+    live: bool,
     factory: HostFactory,
     host: Option<ViewHost>,
     status: Status,
@@ -264,6 +298,7 @@ pub struct Shell {
     projects: Vec<String>,
     focus: Focus,
     groups: Vec<FocusGroupDto>,
+    standing: vett_view::Standing,
     form_errors: BTreeMap<String, String>,
     outbox: Vec<ClientMsg>,
     effects: Vec<UiEffect>,
@@ -272,6 +307,8 @@ pub struct Shell {
     launcher: Arc<dyn Launcher>,
     /// `launch` effects waiting for [`Shell::settle`].
     launches: Vec<Launch>,
+    /// Launches under way.
+    opening: tokio::task::JoinSet<Result<String, NotLaunched>>,
     /// The daemon-backed views' connection; `None` in tests.
     remote: Option<Remote>,
     /// What the packages draw themselves.
@@ -293,8 +330,11 @@ pub struct Shell {
 impl Shell {
     pub fn new(factory: HostFactory, launcher: Arc<dyn Launcher>) -> Self {
         Shell {
+            surface: Surface::Gui,
+            live: false,
             launcher,
             launches: Vec::new(),
+            opening: tokio::task::JoinSet::new(),
             factory,
             host: None,
             status: Status::Connecting {
@@ -316,6 +356,7 @@ impl Shell {
             projects: Vec::new(),
             focus: Focus::default(),
             groups: Vec::new(),
+            standing: vett_view::Standing::default(),
             form_errors: BTreeMap::new(),
             outbox: Vec::new(),
             effects: Vec::new(),
@@ -329,6 +370,13 @@ impl Shell {
             popup_forms: Vec::new(),
             component_keys: Vec::new(),
         }
+    }
+
+    /// Shows `surface`'s pages instead of the desktop's.
+    #[must_use]
+    pub fn on(mut self, surface: Surface) -> Self {
+        self.surface = surface;
+        self
     }
 
     pub fn set_remote(&mut self, remote: Remote) {
@@ -393,7 +441,7 @@ impl Shell {
                         if let Some(key) = key
                             && self.active.as_ref() == Some(&tab)
                         {
-                            self.shell_key(&key).await;
+                            self.shell_key(&key);
                         }
                     }
                     Err(e) => self.toast(Level::Error, e.to_text()),
@@ -411,6 +459,7 @@ impl Shell {
                     preview: serde_json::to_string_pretty(&preview).unwrap_or_default(),
                     token: None,
                     form: None,
+                    launch: None,
                 });
                 self.view_confirm = Some(c);
             }
@@ -424,6 +473,7 @@ impl Shell {
                 }
                 self.groups = groups;
             }
+            ViewEvent::Standing(standing) => self.standing = standing,
             ViewEvent::GroupFailed(why) => self.toast(Level::Error, why),
             ViewEvent::Running { title, on } => self.running.set(&title, on),
             ViewEvent::Failed { message, .. } => self.toast(Level::Error, message),
@@ -492,7 +542,7 @@ impl Shell {
         self.toasts.push(Toast {
             id: self.next_toast,
             level,
-            text: text.into(),
+            text: vett_view::tilde(&text.into()).into_owned(),
             at: Instant::now(),
         });
         self.next_toast += 1;
@@ -511,7 +561,7 @@ impl Shell {
     fn bar(&self) -> Vec<TabInfo> {
         self.catalogue
             .as_ref()
-            .map(|c| c.bar(&Surface::Gui).into_iter().cloned().collect())
+            .map(|c| c.bar(&self.surface).into_iter().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -526,16 +576,14 @@ impl Shell {
         let (Some(c), Some(a)) = (&self.catalogue, &self.active) else {
             return vett_view::Pages::default();
         };
-        let used = self.views.get(a).map(TabView::key_help);
-        let used = used.unwrap_or_default();
-        vett_view::Pages::of(c, a, &Surface::Gui, &self.ui.global, &used)
+        vett_view::Pages::of(c, a, &self.surface, &self.ui.global)
     }
 
     /// Every tab this surface can open, sub-tabs included.
     fn tabs(&self) -> Vec<TabInfo> {
         self.catalogue
             .as_ref()
-            .map(|c| c.for_surface(&Surface::Gui).into_iter().cloned().collect())
+            .map(|c| c.for_surface(&self.surface).into_iter().cloned().collect())
             .unwrap_or_default()
     }
 
@@ -548,8 +596,35 @@ impl Shell {
         self.pending.clear();
         self.confirm = None;
         self.resyncing.clear();
+        // What was tapped with nobody to hear it does not happen minutes later.
+        self.outbox.clear();
         self.diagnostics = diagnostics;
+        // A phone loses its connection all the time: what is open there stays open.
+        let same = self.live && self.catalogue.as_ref() == Some(&catalogue);
+        self.live = true;
+        if same && self.surface == Surface::Mobile {
+            self.load_pages();
+        } else {
+            self.load_catalogue(catalogue).await;
+        }
+    }
+
+    /// Shows what was kept of the last session until there is a connection.
+    pub async fn restore(&mut self, catalogue: Catalogue, snapshots: Vec<ModelSnapshot>) {
         self.load_catalogue(catalogue).await;
+        self.outbox.clear();
+        for s in snapshots {
+            if let Some(v) = self.views.get_mut(&s.tab) {
+                v.apply_snapshot(s);
+            }
+        }
+    }
+
+    /// What to keep for [`Self::restore`]: the catalogue and the pages that have loaded.
+    pub fn kept(&self) -> Option<(&Catalogue, Vec<&ModelSnapshot>)> {
+        let loaded = self.views.values().filter(|v| !v.loading());
+        let rows = loaded.map(TabView::snapshot).collect();
+        self.live.then_some((self.catalogue.as_ref()?, rows))
     }
 
     pub fn disconnected(&mut self, attempt: u32, error: Option<String>) {
@@ -584,12 +659,17 @@ impl Shell {
                 v.set_query(q.clone());
             }
         }
+        self.active = active;
+        self.load_pages();
+    }
+
+    /// Asks for every page's rows, the visible one's first.
+    fn load_pages(&mut self) {
         self.feeds.stop();
-        if let Some(a) = &active {
-            let pages = tabs.into_iter().map(|t| t.id);
+        if let Some(a) = &self.active {
+            let pages = self.tabs().into_iter().map(|t| t.id);
             self.outbox.extend(self.feeds.restart(a, pages));
         }
-        self.active = active;
     }
 
     /// A page that only loaded in the background: ends its subscription and has it drawn, so
@@ -718,6 +798,7 @@ impl Shell {
                     preview: serde_json::to_string_pretty(&preview).unwrap_or_default(),
                     token: Some(token),
                     form: p.form,
+                    launch: None,
                 });
                 None
             }
@@ -776,7 +857,13 @@ impl Shell {
                     self.focus_step(dialog, step);
                 }
             }
+            Command::Click {
+                row,
+                ctrl: false,
+                shift: false,
+            } => self.open_row(row).await,
             Command::Click { row, ctrl, shift } => self.click(row, ctrl, shift),
+            Command::Highlight(row) => self.click(row, false, false),
             Command::Wheel(rows) => self.wheel(rows),
             Command::FormSet { form, .. } | Command::FormSubmit { form, .. }
                 if self.busy_forms().contains_key(&form) => {}
@@ -795,20 +882,12 @@ impl Shell {
                     None => {}
                 }
             }
-            Command::FormSubmit { form, action, args } => {
-                let Some(v) = self.active_view_mut() else {
-                    return;
-                };
-                match v.form_submit(&form, &action, args) {
-                    Ok(e) => {
-                        self.form_errors.remove(&form);
-                        self.run(vec![e], Some(&form));
-                    }
-                    Err(e) => {
-                        self.form_errors.insert(form, e.to_string());
-                    }
-                }
-            }
+            Command::FormSubmit {
+                form,
+                action,
+                args,
+                progress,
+            } => self.submit(form, &action, args, progress.as_ref()),
             Command::Button(effect) => {
                 let Some(v) = self.active_view_mut() else {
                     return;
@@ -818,27 +897,72 @@ impl Shell {
                     Err(e) => self.toast(Level::Error, e.to_text()),
                 }
             }
-            Command::SelectPage { state_key, index } => {
-                let Some(v) = self.active_view_mut() else {
-                    return;
-                };
-                let mut state = match v.state() {
-                    Json::Object(m) => m.clone(),
-                    _ => Map::new(),
-                };
-                state.insert(state_key, Json::from(index));
-                match v.run_effects("tabs", &serde_json::json!({ "state": state })) {
-                    Ok(list) => self.run(list, None),
-                    Err(e) => self.toast(Level::Error, e.to_text()),
+            Command::SelectPage { state_key, index } => self.select_page(state_key, index),
+            Command::SelectAll => {
+                if let Some(v) = self.active_view_mut() {
+                    v.select_all();
                 }
             }
+            Command::ClearSelection => {
+                if let Some(v) = self.active_view_mut() {
+                    v.select_none();
+                }
+            }
+            Command::Back => self.back(),
             Command::Confirm(yes) => self.answer(yes),
             Command::Resize { width, height } => {
                 if let Some(r) = &self.remote {
                     r.set_size(width, height);
                 }
             }
+            Command::OpenShell(dir) => self.launches.push(Launch::Terminal {
+                path: dir.display().to_string(),
+            }),
+            Command::Say(level, text) => self.toast(level, text),
             Command::DismissToast(id) => self.toasts.retain(|t| t.id != id),
+        }
+    }
+
+    /// Shows the page `index` of a tabs widget that keeps it as `state_key`.
+    fn select_page(&mut self, state_key: String, index: usize) {
+        let Some(v) = self.active_view_mut() else {
+            return;
+        };
+        let mut state = match v.state() {
+            Json::Object(m) => m.clone(),
+            _ => Map::new(),
+        };
+        state.insert(state_key, Json::from(index));
+        match v.run_effects("tabs", &serde_json::json!({ "state": state })) {
+            Ok(list) => self.run(list, None),
+            Err(e) => self.toast(Level::Error, e.to_text()),
+        }
+    }
+
+    /// The active page's state without what is on top of it: its form, else its detail.
+    fn under(&self) -> Option<Json> {
+        let mut state = self.views.get(self.active.as_ref()?)?.state().clone();
+        let open = state.as_object_mut()?;
+        if open.get("mode").is_some_and(Json::is_string) {
+            open.remove("mode");
+            open.remove("ctx");
+        } else if open.get("detail") == Some(&Json::Bool(true)) {
+            open.insert("detail".into(), Json::Bool(false));
+        } else {
+            return None;
+        }
+        Some(state)
+    }
+
+    fn back(&mut self) {
+        if self.confirm.is_some() {
+            self.answer(false);
+        } else if self.overlay.take().is_none()
+            && let Some(state) = self.under()
+            && let Some(v) = self.active_view_mut()
+            && let Err(e) = v.run_effects("back", &serde_json::json!({ "state": state }))
+        {
+            self.toast(Level::Error, e.to_text());
         }
     }
 
@@ -886,8 +1010,6 @@ impl Shell {
             .map(TabView::key_help)
             .unwrap_or_default();
         let mut rows: Vec<(String, String)> = [
-            (&g.next_tab, "next tab"),
-            (&g.prev_tab, "previous tab"),
             (&g.focus_projects, "focus projects"),
             (&g.diagnostics, "package diagnostics"),
             (&g.refresh, "reload the tab"),
@@ -906,10 +1028,12 @@ impl Shell {
         })
         .filter(|(keys, _)| !keys.is_empty())
         .collect();
-        if let Some(keys) = self.pages().keys {
-            rows.push((keys, "previous / next page of the tab".to_owned()));
+        if let Some(keys) = g.page_pair() {
+            rows.push((keys, "previous / next page, then tab".to_owned()));
         }
         rows.push(("ctrl+1-9".to_owned(), "go to tab".to_owned()));
+        #[cfg(not(target_os = "android"))]
+        rows.push((crate::terminal::KEY.to_owned(), "terminal".to_owned()));
         rows.extend(view.into_iter().map(|h| (h.key, h.help)));
         rows
     }
@@ -929,12 +1053,46 @@ impl Shell {
         self.active = Some(tab);
     }
 
+    fn submit(
+        &mut self,
+        form: String,
+        action: &str,
+        args: Json,
+        progress: Option<&vett_view::SubmitProgress>,
+    ) {
+        let Some(v) = self.active_view_mut() else {
+            return;
+        };
+        let said = progress.and_then(|p| p.said(&v.form_values(&form)));
+        match v.form_submit(&form, action, args) {
+            Ok(e) => {
+                self.form_errors.remove(&form);
+                self.run(vec![e], Some(&form));
+                // The request just sent is the form's: a busy form takes no second submit.
+                let active = self.active.as_ref();
+                let mut sent = self.pending.values_mut();
+                if let Some(p) =
+                    sent.find(|p| p.form.as_ref() == Some(&form) && Some(&p.tab) == active)
+                {
+                    p.said = said;
+                }
+            }
+            Err(e) => {
+                self.form_errors.insert(form, e.to_string());
+            }
+        }
+    }
+
     /// The active tab's forms whose action runs, and what each says meanwhile.
     fn busy_forms(&self) -> BTreeMap<String, String> {
         let active = self.active.as_ref();
         let here = self.pending.values().filter(|p| Some(&p.tab) == active);
-        here.filter_map(|p| Some((p.form.clone()?, vett_view::in_progress(&p.action))))
-            .collect()
+        here.filter_map(|p| {
+            let said = p.said.clone();
+            let said = said.unwrap_or_else(|| vett_view::in_progress(&p.action));
+            Some((p.form.clone()?, said))
+        })
+        .collect()
     }
 
     /// Whether the window shows a popup whose action runs: it takes nothing but `esc`.
@@ -966,6 +1124,16 @@ impl Shell {
         if key != "esc" && self.popup_busy() {
             return;
         }
+        if self.ui.global.turns_pages(key) {
+            let (c, a) = (self.catalogue.as_ref(), self.active.as_ref());
+            let page = c
+                .zip(a)
+                .and_then(|(c, a)| vett_view::turn(c, a, &self.surface, &self.ui.global, key));
+            if let Some(page) = page {
+                self.select(page).await;
+            }
+            return;
+        }
         if let Some((_, id)) = self.component_keys.iter().find(|(k, _)| k == key) {
             if let (Some(components), Some(tab)) = (&self.components, &self.active) {
                 components.send(&tab.0, id, super::keys::event(key));
@@ -978,14 +1146,14 @@ impl Shell {
         };
         match result {
             Ok(Some(effects)) => self.run(effects, None),
-            Ok(None) => self.shell_key(key).await,
+            Ok(None) => self.shell_key(key),
             Err(e) => self.toast(Level::Error, e.to_text()),
         }
     }
 
     /// Keys no view or built-in took: the shell's own. (Picking a tab by name is a chord:
     /// [`vett_view::tab_chord`].)
-    async fn shell_key(&mut self, key: &str) {
+    fn shell_key(&mut self, key: &str) {
         let global = &self.ui.global;
         let is = |keys: &[String]| keys.iter().any(|k| k == key);
         if is(&global.diagnostics) {
@@ -1012,28 +1180,11 @@ impl Shell {
             self.open_focus();
             return;
         }
-        if is(&global.refresh) {
-            if let Some(tab) = self.active.clone() {
-                self.outbox.push(ClientMsg::Refresh { tab });
-            }
-            return;
+        if is(&global.refresh)
+            && let Some(tab) = self.active.clone()
+        {
+            self.outbox.push(ClientMsg::Refresh { tab });
         }
-        if let Some(page) = self.pages().go(key, global).cloned() {
-            self.select(page).await;
-            return;
-        }
-        let (next, prev) = (is(&global.next_tab), is(&global.prev_tab));
-        let tabs = self.bar();
-        if tabs.is_empty() || !(next || prev) {
-            return;
-        }
-        let slot = self.active_slot();
-        let at = slot
-            .as_ref()
-            .and_then(|a| tabs.iter().position(|t| &t.id == a))
-            .unwrap_or(0);
-        let step = if next { 1 } else { tabs.len() - 1 };
-        self.select(tabs[(at + step) % tabs.len()].id.clone()).await;
     }
 
     fn wheel(&mut self, rows: isize) {
@@ -1046,6 +1197,20 @@ impl Shell {
             for _ in 0..rows.unsigned_abs().min(v.rows().len()) {
                 v.move_cursor(step);
             }
+        }
+    }
+
+    /// A plain click on a row: shows or hides its details, where the page has such.
+    async fn open_row(&mut self, row: usize) {
+        if self.popup_busy() {
+            return self.click(row, false, false);
+        }
+        let Some(v) = self.active_view_mut() else {
+            return;
+        };
+        match v.click(row).await {
+            Ok(effects) => self.run(effects, None),
+            Err(e) => self.toast(Level::Error, e.to_text()),
         }
     }
 
@@ -1084,6 +1249,10 @@ impl Shell {
                     let Some(tab) = tab.cloned() else {
                         continue;
                     };
+                    if self.status != Status::Connected && self.surface == Surface::Mobile {
+                        self.toast(Level::Error, "not connected: nothing was done");
+                        continue;
+                    }
                     let id = self.request_id();
                     if let Some(req) = e.to_request(id, &tab) {
                         self.pending.insert(
@@ -1092,6 +1261,7 @@ impl Shell {
                                 tab,
                                 action: req.action.clone(),
                                 form: form.map(str::to_owned),
+                                said: None,
                             },
                         );
                         self.outbox.push(ClientMsg::Action(req));
@@ -1139,6 +1309,11 @@ impl Shell {
             self.toast(Level::Info, format!("{} cancelled", c.action));
             return;
         }
+        if let Some(mut l) = c.launch {
+            l.understood = true;
+            self.launches.push(Launch::Agent(*l));
+            return;
+        }
         let Some(token) = c.token else {
             if let Some(v) = view {
                 v.confirm();
@@ -1152,13 +1327,14 @@ impl Shell {
                 tab: c.tab,
                 action: c.action,
                 form: c.form,
+                said: None,
             },
         );
         self.outbox.push(ClientMsg::Confirm(Confirm { id, token }));
     }
 
     /// Switches to a tab an `open_tab` effect asked for (setting its query), and runs the
-    /// queued launches, toasting how each went.
+    /// queued launches ([`Self::next_launched`] tells how each went).
     pub async fn settle(&mut self) {
         if let Some((t, query)) = self.open_tab.take() {
             self.select(t.clone()).await;
@@ -1167,9 +1343,39 @@ impl Shell {
             }
         }
         for l in std::mem::take(&mut self.launches) {
-            match self.launcher.launch(l).await {
-                Ok(m) => self.toast(Level::Success, m),
-                Err(e) => self.toast(Level::Error, e),
+            if matches!(l, Launch::Agent(_)) {
+                self.toast(Level::Info, "opening the agent…");
+            }
+            // Reading the issue takes a moment: the window goes on meanwhile.
+            let launcher = self.launcher.clone();
+            self.opening.spawn(async move { launcher.launch(l).await });
+        }
+    }
+
+    /// The next launch that ended, for [`Self::launched`]; `None` when none is under way.
+    pub async fn next_launched(&mut self) -> Option<Result<String, NotLaunched>> {
+        let ended = self.opening.join_next().await?;
+        Some(ended.unwrap_or_else(|e| Err(NotLaunched::Failed(format!("the launch failed: {e}")))))
+    }
+
+    /// Says how a launch went; one that skips every permission check asks first.
+    pub fn launched(&mut self, result: Result<String, NotLaunched>) {
+        match result {
+            Ok(m) if m.is_empty() => {}
+            Ok(m) => self.toast(Level::Success, m),
+            Err(NotLaunched::Failed(e)) => self.toast(Level::Error, e),
+            Err(NotLaunched::AskBypass(l)) => {
+                self.confirm = Some(Confirmation {
+                    tab: self.active.clone().unwrap_or_else(|| "".into()),
+                    action: "launch".into(),
+                    label: "Launch without asking".into(),
+                    page: vett_view::tilde(&l.path).into_owned(),
+                    effects: vec![vett_view::BYPASS_WARNING.to_owned()],
+                    preview: format!("{l:#?}"),
+                    token: None,
+                    form: None,
+                    launch: Some(l),
+                });
             }
         }
     }
@@ -1194,17 +1400,22 @@ impl Shell {
             focus: self.focus.projects.clone(),
             focus_group: self.focus.group.as_ref().map(|g| g.name.clone()),
             groups: self.groups.clone(),
+            standing: self.standing.clone(),
             components: self.components.clone(),
             toasts: self.toasts.clone(),
             confirm: self.confirm.clone(),
             overlay: self.overlay.clone(),
+            back: self.confirm.is_some() || self.overlay.is_some() || self.under().is_some(),
+            touch: self.surface == Surface::Mobile,
             form_errors: self.form_errors.clone(),
             busy_forms: self.busy_forms(),
             progress: {
                 let mut sent: Vec<_> = self.pending.iter().collect();
                 sent.sort_by_key(|(id, _)| **id);
-                self.running
-                    .text(sent.iter().map(|(_, p)| p.action.as_str()))
+                self.running.text(
+                    sent.iter()
+                        .map(|(_, p)| (p.action.as_str(), p.said.as_deref())),
+                )
             },
             diagnostics: self.diagnostic_lines(),
             ..Frame::default()
@@ -1245,6 +1456,7 @@ impl Shell {
         f.table = TableData {
             columns: v.snapshot().columns.clone(),
             rows: v.rows().into_iter().cloned().collect(),
+            groups: v.groups().cloned(),
             cursor: v.cursor(),
             selected: v.selected().clone(),
             error: v.snapshot().error.as_ref().map(|e| e.message.clone()),

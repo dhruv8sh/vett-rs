@@ -30,7 +30,7 @@ fn metered(
     let costs = s.costs.clone();
     let name = profile.agent.clone();
     move || {
-        let inner = agent.writer_for(&name)?;
+        let inner = agent.writer(&name)?;
         let writer: std::sync::Arc<dyn vett_core::ports::DraftWriter> =
             std::sync::Arc::new(vett_core::services::costs::MeteredWriter {
                 inner,

@@ -1,7 +1,7 @@
 //! Which pages a frontend is subscribed to, the same on every surface.
 //!
 //! Every page loads as soon as the client starts, the visible one first, so going to a page
-//! shows its rows at once. The daemon refreshes a page while somebody is subscribed to it,
+//! shows its rows at once; until it was fetched it is loading, whatever the daemon still had. The daemon refreshes a page while somebody is subscribed to it,
 //! and many sources ask GitHub: a page in the background is therefore let go once it has
 //! loaded. Showing it subscribes again, which refreshes it behind the rows already there.
 

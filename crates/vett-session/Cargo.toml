@@ -1,0 +1,29 @@
+[package]
+name = "vett-session"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Agent sessions owned by the vett daemon: their socket, its client and the host"
+categories.workspace = true
+keywords.workspace = true
+readme = "../../README.md"
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+# Running the sessions, which only the daemon does.
+host = ["dep:portable-pty", "dep:vt100", "dep:rustix"]
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+portable-pty = { version = "0.9", optional = true }
+rustix = { workspace = true, optional = true }
+vt100 = { version = "0.18", optional = true }
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

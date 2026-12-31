@@ -118,6 +118,13 @@ fn other_events_have_their_own_text_and_unrelated_ones_none() {
     .unwrap();
     assert_eq!(cap.urgency, Urgency::Critical);
     assert!(cap.title.contains("$5.00 reached"), "{}", cap.title);
+    let workflow = notification_for(&event(
+        EventKind::WorkflowRunSettled,
+        json!({"task": "fix-login", "state": "waiting", "says": "Push the branch?"}),
+    ))
+    .unwrap();
+    assert_eq!(workflow.title, "vett: workflow waits for you — fix-login");
+    assert_eq!(workflow.body, "Push the branch?");
     assert!(notification_for(&event(EventKind::TaskCreated, json!({}))).is_none());
     assert_eq!(notify::toggles(EventKind::TaskCreated), [] as [&str; 0]);
     assert_eq!(

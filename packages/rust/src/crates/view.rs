@@ -9,6 +9,8 @@ use vett_ui::{
 
 use super::TAB;
 
+pub(super) const RULES: [(&str, &str, &str); 1] = [("broken", "Unreadable", "danger")];
+
 /// The component with the highlighted crate.
 pub(super) const CRATE: &str = "crate";
 
@@ -72,6 +74,9 @@ fn actions(view: &ViewContext) -> Option<Value> {
 }
 
 pub(super) fn render(view: &ViewContext) -> Value {
+    if ui::on_phone(view) {
+        return super::mobile::render(view);
+    }
     let model = Model::of(view);
     let gui = view.surface == Surface::Gui;
     let table = ui::table(
@@ -84,7 +89,7 @@ pub(super) fn render(view: &ViewContext) -> Value {
     );
     ui::prune(ui::page(ui::Page {
         item_hints: (!gui).then(|| model.focused().is_some()),
-        header: Some(ui::counts(model, &[("broken", "Unreadable", "danger")])),
+        header: Some(ui::counts(model, &RULES)),
         main: block(Some(&ui::title(model, model.query())), table, None),
         actions: (gui && !detail_open(view)).then(|| actions(view)).flatten(),
         detail: detail_open(view).then(|| detail(model.focused())),

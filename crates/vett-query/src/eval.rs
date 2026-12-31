@@ -6,6 +6,7 @@
 //! matches no row, so an invalid query never shows rows it did not ask for.
 
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::ops::Range;
 
 use jiff::Timestamp;
@@ -60,6 +61,7 @@ pub struct Plan {
     schema: Schema,
     clauses: Vec<Vec<Check>>,
     sort: Option<(usize, bool)>,
+    group: Option<usize>,
     problems: Vec<Problem>,
 }
 
@@ -202,10 +204,16 @@ impl Plan {
                 .map_err(|m| problems.push(problem(m, &s.span)))
                 .ok()
         });
+        let group = query.group.as_ref().and_then(|g| {
+            Self::index(schema, &g.key)
+                .map_err(|m| problems.push(problem(m, &g.span)))
+                .ok()
+        });
         Plan {
             schema: schema.clone(),
             clauses,
             sort,
+            group,
             problems,
         }
     }
@@ -368,7 +376,14 @@ impl Plan {
         out
     }
 
-    /// Filters and sorts `rows`, returning the indices of those kept in display order.
+    /// The key of the field `group:` names.
+    pub fn group(&self) -> Option<&str> {
+        self.group.map(|f| self.schema.fields[f].key.as_str())
+    }
+
+    /// Filters, sorts and groups `rows`, returning the indices of those kept in display
+    /// order. A group is where its first row was sorted to, so what the sort puts first
+    /// stays first.
     pub fn apply(&self, rows: &[Row]) -> Vec<usize> {
         let mut kept: Vec<usize> = (0..rows.len())
             .filter(|&i| self.matches(&rows[i]))
@@ -402,8 +417,38 @@ impl Plan {
             });
             kept = order.into_iter().map(|i| kept[i]).collect();
         }
+        if let Some(key) = self.group() {
+            let mut at: HashMap<String, usize> = HashMap::new();
+            let mut groups: Vec<Vec<usize>> = Vec::new();
+            for i in kept {
+                let g = *at.entry(group_name(&rows[i], key)).or_insert(groups.len());
+                if g == groups.len() {
+                    groups.push(Vec::new());
+                }
+                groups[g].push(i);
+            }
+            kept = groups.concat();
+        }
         kept
     }
+}
+
+/// The name of the group `row` is in when they are grouped by `key`; empty without a value.
+pub fn group_name(row: &Row, key: &str) -> String {
+    fn text(v: &Value) -> String {
+        match v {
+            Value::String(s) => s.clone(),
+            Value::Link { label, .. } => label.clone(),
+            Value::Badge { text, .. } => text.clone(),
+            Value::Bool(b) => if *b { "yes" } else { "no" }.to_owned(),
+            Value::Int(n) => n.to_string(),
+            Value::Float(n) => n.to_string(),
+            Value::Timestamp(t) => t.strftime("%Y-%m-%d").to_string(),
+            Value::List(xs) => xs.iter().map(text).collect::<Vec<_>>().join(", "),
+            _ => String::new(),
+        }
+    }
+    row.cells.get(key).map(text).unwrap_or_default()
 }
 
 fn atoms_into(kind: &FieldKind, v: &Value, out: &mut Vec<Operand>) {
@@ -498,6 +543,32 @@ fn compare(a: &Operand, b: &Operand) -> Option<Ordering> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn groups_keep_the_sort_and_come_in_its_order() {
+        let schema = Schema::new(vec![
+            Field::new("project", FieldKind::Text),
+            Field::new("n", FieldKind::Number),
+        ]);
+        let row = |p: &str, n: i64| Row::new(format!("{p}{n}")).cell("project", p).cell("n", n);
+        let rows = [
+            row("a", 1),
+            row("b", 9),
+            row("a", 5),
+            Row::new("c"),
+            row("b", 2),
+        ];
+        let plan = |q: &str| Plan::compile(&schema, &Query::parse(q), Timestamp::UNIX_EPOCH);
+        let p = plan("group:project sort:n-desc");
+        assert_eq!(
+            (p.group(), p.apply(&rows)),
+            (Some("project"), vec![1, 4, 2, 0, 3])
+        );
+        assert_eq!(plan("sort:n-desc").apply(&rows), [1, 2, 4, 0, 3]);
+        let bad = plan("group:projct");
+        assert!(bad.problems()[0].message.contains("project"));
+        assert_eq!(bad.apply(&rows).len(), 5, "it hides nothing");
+    }
 
     #[test]
     fn numbers_durations_times_parse() {

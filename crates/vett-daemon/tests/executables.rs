@@ -11,14 +11,17 @@ use axum::http::{Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
-use vett_core::event::{EventKind, NewEvent};
+use vett_core::event::{Event, EventKind, NewEvent};
 use vett_daemon::agent::FixedAgents;
 use vett_daemon::config::Config;
 use vett_daemon::executables::ExecutableHost;
 use vett_daemon::packages::PackageRuntime;
 use vett_daemon::state::{AppState, Ports};
 use vett_paths::Paths;
-use vett_protocol::{ActionOutcome, ActionRequest, Confirm, RequestId, TabId};
+use vett_protocol::{
+    ActionOutcome, ActionRequest, Catalogue, ClientInfo, Confirm, RequestId, ServerMsg, Surface,
+    TabId,
+};
 use vett_testkit::builders::repo_info;
 use vett_testkit::fakes::{
     FakeBaseAdvisor, FakeDraftWriter, FakeForge, FakeInhibitor, FakeLoad, FakeRemoteRunner,
@@ -69,6 +72,8 @@ fn harness() -> H {
     let ports = Ports {
         store: store.clone(),
         tasks: store.clone(),
+        workflows: store.clone(),
+        steps: None,
         builds: store.clone(),
         reviews: store.clone(),
         agent: Arc::new(FixedAgents {
@@ -111,19 +116,28 @@ impl H {
 
     /// Installs and approves the script package with `permissions`.
     fn install(&self, permissions: &str, exec: &str) {
-        let source = self.home.path().join("src");
+        self.add("sh", SCRIPT, permissions, exec);
+        self.approve("sh");
+    }
+
+    /// Installs `script` as the package `name`.
+    fn add(&self, name: &str, script: &str, permissions: &str, exec: &str) {
+        let source = self.home.path().join("src").join(name);
         std::fs::create_dir_all(&source).unwrap();
-        std::fs::write(source.join("run.sh"), SCRIPT).unwrap();
+        std::fs::write(source.join("run.sh"), script).unwrap();
         std::fs::write(
             source.join("package.ron"),
             format!(
-                "(name: \"sh\", version: \"1\", binary: \"run.sh\", permissions: {permissions}, exec: {exec})"
+                "(name: \"{name}\", version: \"1\", binary: \"run.sh\", permissions: {permissions}, exec: {exec})"
             ),
         )
         .unwrap();
         vett_host::install::add(&self.paths(), &source, None, Vec::new(), false).unwrap();
-        let (_, grant, hash) = vett_host::install::pending_approval(&self.paths(), "sh").unwrap();
-        vett_host::install::approve(&self.paths(), "sh", &hash, &grant).unwrap();
+    }
+
+    fn approve(&self, name: &str) {
+        let (_, grant, hash) = vett_host::install::pending_approval(&self.paths(), name).unwrap();
+        vett_host::install::approve(&self.paths(), name, &hash, &grant).unwrap();
     }
 
     async fn start(&self) -> Arc<PackageRuntime> {
@@ -347,10 +361,18 @@ done
 
 /// Waits for the daemon to report the package in `state`.
 async fn package_state(h: &H, state: &str) {
+    package_is(h, "sh", state).await;
+}
+
+async fn package_is(h: &H, name: &str, state: &str) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let (_, b) = h.call("GET", "/v1/packages", Value::Null).await;
-        if b["packages"][0]["state"] == state {
+        let packages = b["packages"].as_array().unwrap();
+        if packages
+            .iter()
+            .any(|p| p["name"] == name && p["state"] == state)
+        {
             return;
         }
         assert!(Instant::now() < deadline, "never {state}: {b}");
@@ -433,19 +455,20 @@ async fn plugins_programs_and_a_changed_binary() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn apps_hear_when_projects_or_groups_change() {
+async fn apps_hear_when_projects_groups_or_the_status_change() {
     let h = harness();
     let _runtime = h.start().await;
     let req = Request::get("/v1/packages/events").body(Body::empty());
     let resp = h.app.clone().oneshot(req.unwrap()).await.unwrap();
     let mut notices = resp.into_body();
-    let mut heard = async || {
+    let mut heard = async |kind: &str| {
+        let notice = format!(r#"{{"type":"{kind}"}}"#);
         let wait = Duration::from_secs(5);
         loop {
             let frame = tokio::time::timeout(wait, notices.frame()).await;
             let data = frame.expect("a notice").unwrap().unwrap().into_data();
             let text = String::from_utf8_lossy(&data.unwrap()).into_owned();
-            if text.contains(r#"{"type":"projects"}"#) {
+            if text.contains(&notice) {
                 return;
             }
         }
@@ -456,12 +479,165 @@ async fn apps_hear_when_projects_or_groups_change() {
         .call("POST", "/v1/projects", json!({ "path": root }))
         .await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    heard().await;
+    heard("projects").await;
     let group = json!({ "projects": ["widget"] });
     let (s, b) = h.call("PUT", "/v1/focus-groups/Shop", group).await;
     assert_eq!(s, StatusCode::OK, "{b}");
-    heard().await;
+    heard("projects").await;
     let (s, _) = h.call("DELETE", "/v1/projects/widget", Value::Null).await;
     assert_eq!(s, StatusCode::OK);
-    heard().await;
+    heard("projects").await;
+    for kind in [EventKind::UpdateAvailable, EventKind::KeepAwakeChanged] {
+        let (seq, at) = (1, jiff::Timestamp::UNIX_EPOCH);
+        let event = Event {
+            seq,
+            at,
+            kind,
+            project: None,
+            payload: Value::Null,
+        };
+        h.state.bus.send(event).unwrap();
+        heard("status").await;
+    }
+}
+
+/// The script with these pages instead, all for phones.
+fn phone_script(pages: &[&str]) -> String {
+    let start = SCRIPT.find(r#""tabs":{"#).unwrap();
+    let end = SCRIPT.find(r#","events":"#).unwrap();
+    let tabs: serde_json::Map<String, Value> = pages
+        .iter()
+        .map(|p| {
+            let spec = json!({ "title": p, "surfaces": ["tui", "gui", "mobile"] });
+            ((*p).to_owned(), spec)
+        })
+        .collect();
+    let tabs = Value::Object(tabs);
+    format!(
+        "{}\"tabs\":{tabs},\"commands\":[]{}",
+        &SCRIPT[..start],
+        &SCRIPT[end..]
+    )
+}
+
+/// The bar as `name=page+page`, in order.
+fn bar(catalogue: &Catalogue, surface: &Surface) -> Vec<String> {
+    let pages = |tab: &TabId| {
+        let pages = catalogue.pages(tab, surface);
+        let ids: Vec<&str> = pages.iter().map(|p| p.id.0.as_str()).collect();
+        ids.join("+")
+    };
+    let bar = catalogue.bar(surface).into_iter();
+    bar.map(|t| format!("{}={}", t.bar_name(), pages(&t.id)))
+        .collect()
+}
+
+/// An app on the models socket.
+struct App {
+    session: vett_client::models::ModelSession,
+    surface: Surface,
+    catalogue: Catalogue,
+}
+
+impl App {
+    async fn connect(socket: &std::path::Path, surface: Surface) -> Self {
+        let info = ClientInfo {
+            surface: surface.clone(),
+            version: "t".into(),
+        };
+        let session = vett_client::models::connect(socket, info).await.unwrap();
+        Self {
+            catalogue: session.catalogue.clone(),
+            session,
+            surface,
+        }
+    }
+
+    fn bar(&self) -> Vec<String> {
+        bar(&self.catalogue, &self.surface)
+    }
+
+    /// Waits for a catalogue with this bar, each one newer than the last.
+    async fn until(&mut self, wanted: &[&str]) {
+        let limit = tokio::time::Instant::now() + Duration::from_secs(20);
+        while self.bar() != wanted {
+            let next = tokio::time::timeout_at(limit, self.session.messages.recv()).await;
+            let Ok(msg) = next else {
+                panic!("wanted {wanted:?}, have {:?}", self.bar());
+            };
+            if let ServerMsg::Catalogue(c) = msg.expect("the session ended") {
+                assert!(c.rev > self.catalogue.rev, "{} again", c.rev);
+                self.catalogue = c;
+            }
+        }
+    }
+}
+
+/// `mobile.ron` arranges a phone's pages, and a phone that stays connected follows what
+/// happens to the packages and to the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_phone_has_its_own_tabs_and_keeps_up() {
+    let h = harness();
+    vett_host::files::scaffold(&h.paths()).unwrap();
+    h.install("[]", "[]");
+    h.add("one", &phone_script(&["a", "b"]), "[]", "[]");
+    h.approve("one");
+    let mobile = h.paths().config_dir.join("mobile.ron");
+    let write = |text: &str| std::fs::write(&mobile, text).unwrap();
+    write(r#"(tabs: [(title: "Mine", icon: "star", pages: ["page:one:b", "page:one:a"])])"#);
+
+    let mut options = vett_host::Options::new(h.paths());
+    options.timings.watch = Duration::from_millis(50);
+    let runtime =
+        PackageRuntime::start(&h.state, Arc::new(ExecutableHost::with_options(options))).await;
+    let socket = h.home.path().join("m.sock");
+    let listener = vett_daemon::models_server::bind(&socket).unwrap();
+    tokio::spawn(vett_daemon::models_server::serve(
+        listener,
+        runtime.clone(),
+        h.state.shutdown.subscribe(),
+    ));
+
+    // Everything is there on connecting, each surface's own.
+    let mut phone = App::connect(&socket, Surface::Mobile).await;
+    let desktop = App::connect(&socket, Surface::Gui).await;
+    assert_eq!(phone.bar(), ["Mine=one:b+one:a"]);
+    assert_eq!(phone.catalogue.tabs.len(), 2, "only what a phone shows");
+    let first = phone.catalogue.bar(&Surface::Mobile)[0];
+    assert_eq!(first.icon.as_deref(), Some("star"));
+    let desktops = ["a=one:a+one:b", "Sh=sh:sh"];
+    assert_eq!(desktop.bar(), desktops);
+
+    // What HTTP says of a page has both places.
+    let (_, b) = h.call("GET", "/v1/packages", Value::Null).await;
+    let page = &b["packages"][1]["tabs"]["one:a"];
+    assert_eq!(page["parent"], Value::Null, "{b}");
+    assert_eq!(page["mobile"]["parent"], "one:b", "{b}");
+    assert!(b["packages"][0]["tabs"]["sh:sh"]["mobile"].is_null(), "{b}");
+
+    write(r#"(tabs: [(title: "New", pages: ["page:one:a", "page:one:b"])])"#);
+    phone.until(&["New=one:a+one:b"]).await;
+    assert_eq!(
+        App::connect(&socket, Surface::Tui).await.bar(),
+        desktops,
+        "mobile.ron is the phone's alone"
+    );
+
+    // Added, it waits for approval; approved, it is there.
+    h.add("two", &phone_script(&["c"]), "[]", "[]");
+    package_is(&h, "two", "needs_approval").await;
+    assert_eq!(phone.bar(), ["New=one:a+one:b"]);
+    h.approve("two");
+    phone.until(&["New=one:a+one:b", "c=two:c"]).await;
+
+    // Other pages in a new build, once that is approved.
+    let binary = h.paths().packages_dir().join("two/run.sh");
+    std::fs::write(binary, phone_script(&["d"])).unwrap();
+    phone.until(&["New=one:a+one:b"]).await;
+    h.approve("two");
+    phone.until(&["New=one:a+one:b", "d=two:d"]).await;
+
+    vett_host::install::remove(&h.paths(), "one", true).unwrap();
+    phone.until(&["d=two:d"]).await;
+    runtime.stop().await;
 }

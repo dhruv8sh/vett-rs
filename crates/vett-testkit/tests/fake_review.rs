@@ -8,6 +8,7 @@ use vett_testkit::fakes::{FakeForge, FakeReviewAgent};
 
 fn spec(url: &str) -> ReviewSpec {
     ReviewSpec {
+        agent: "claude".into(),
         model: None,
         max_comments: 30,
         cwd: PathBuf::from("/wt"),

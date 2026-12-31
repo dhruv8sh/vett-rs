@@ -13,14 +13,19 @@ pub const STATUS: &str = "/v1/status";
 /// The GitHub API budgets; `?fresh=true` asks GitHub instead of using a recent reading.
 pub const GITHUB_LIMITS: &str = "/v1/github/limits";
 pub const SHUTDOWN: &str = "/v1/daemon/shutdown";
-/// [`SHUTDOWN`], refused with 409 unless no build and no review is queued or running.
+/// [`SHUTDOWN`], refused with 409 unless no build and no review is queued or running, and no
+/// agent session is open.
 pub const SHUTDOWN_IF_IDLE: &str = "/v1/daemon/shutdown?if_idle=true";
+/// [`SHUTDOWN`], refused with 409 while an agent session is open.
+pub const SHUTDOWN_UNLESS_AGENTS: &str = "/v1/daemon/shutdown?unless_agents=true";
 pub const PROJECTS: &str = "/v1/projects";
 /// axum route pattern; build concrete paths with [`project`].
 pub const PROJECT: &str = "/v1/projects/{selector}";
 pub const FORGE_PRS: &str = "/v1/forge/prs";
 pub const FORGE_PRS_STREAM: &str = "/v1/forge/prs/stream";
 pub const FORGE_ISSUES: &str = "/v1/forge/issues";
+/// One issue with its description and comments.
+pub const FORGE_ISSUE_SHOW: &str = "/v1/forge/issues/show";
 /// The dependency graph across issues, filtered, with its views.
 pub const FORGE_ISSUE_GRAPH: &str = "/v1/forge/issues/graph";
 /// The open issues split into waves and lanes for parallel work.
@@ -274,6 +279,40 @@ pub fn task_launched(key: &str) -> String {
     format!("{}/launched", task(key))
 }
 
+/// Saved workflows: `GET` lists them, `POST` saves a new one.
+pub const WORKFLOWS: &str = "/v1/workflows";
+/// axum route pattern; build concrete paths with [`workflow`].
+pub const WORKFLOW: &str = "/v1/workflows/{id}";
+/// `POST` a [`crate::workflow::SuggestReq`].
+pub const WORKFLOW_SUGGESTIONS: &str = "/v1/workflow-suggestions";
+pub const WORKFLOW_OPTIONS: &str = "/v1/workflow-options";
+/// `GET` lists the runs, newest first ([`crate::workflow::RunsQuery`]).
+pub const WORKFLOW_RUNS: &str = "/v1/workflow-runs";
+/// `GET` says how the newest run of each task is doing, now ([`crate::workflow::RunProgressDto`]).
+pub const WORKFLOW_PROGRESS: &str = "/v1/workflow-progress";
+/// axum route pattern; build concrete paths with [`workflow_run`].
+pub const WORKFLOW_RUN: &str = "/v1/workflow-runs/{id}";
+/// axum route pattern; build concrete paths with [`task_workflow_runs`].
+pub const TASK_WORKFLOW_RUNS: &str = "/v1/tasks/{key}/workflow-runs";
+
+/// One saved workflow (`GET`, `PUT`, `DELETE`).
+pub fn workflow(id: &str) -> String {
+    format!("{WORKFLOWS}/{}", utf8_percent_encode(id, NON_ALPHANUMERIC))
+}
+
+/// One run: `GET` it, or `POST` a [`crate::workflow::RunActionReq`]. Both answer the run.
+pub fn workflow_run(id: &str) -> String {
+    format!(
+        "{WORKFLOW_RUNS}/{}",
+        utf8_percent_encode(id, NON_ALPHANUMERIC)
+    )
+}
+
+/// Makes a run of the task (`POST`).
+pub fn task_workflow_runs(key: &str) -> String {
+    format!("{}/workflow-runs", task(key))
+}
+
 /// axum route pattern; build concrete paths with [`task_launch_plan`].
 pub const TASK_LAUNCH_PLAN: &str = "/v1/tasks/{key}/launch-plan";
 
@@ -393,3 +432,26 @@ pub const PACKAGES_ACTION: &str = "/v1/packages/action";
 pub const PACKAGES_EVENTS: &str = "/v1/packages/events";
 /// Key bindings and theme (`GET`, [`crate::UiDto`]).
 pub const UI: &str = "/v1/ui";
+
+/// Paired devices (local socket): `GET` lists them.
+pub const DEVICES: &str = "/v1/devices";
+/// A paired device (local socket): `DELETE` revokes it.
+pub const DEVICE: &str = "/v1/devices/{id}";
+/// Whether devices may connect at all (local socket): `GET`, `PUT`.
+pub const DEVICES_ACCESS: &str = "/v1/devices/access";
+/// Open pairing (local socket): `POST`.
+pub const DEVICES_PAIRING: &str = "/v1/devices/pairing";
+/// Redeem a pairing code (device listener only, no token): `POST`.
+pub const DEVICES_PAIR: &str = "/v1/devices/pair";
+
+pub fn device(id: &str) -> String {
+    format!(
+        "/v1/devices/{}",
+        percent_encoding::utf8_percent_encode(id, percent_encoding::NON_ALPHANUMERIC)
+    )
+}
+
+/// The tab-model protocol for a client that cannot reach its socket: `GET` with
+/// `Upgrade: `[`MODELS_PROTOCOL`], after which the connection speaks it.
+pub const MODELS: &str = "/v1/models";
+pub const MODELS_PROTOCOL: &str = "vett-models";

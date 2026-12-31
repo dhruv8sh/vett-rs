@@ -3,31 +3,32 @@
 use serde_json::{Value, json};
 use vett_sdk::protocol::{Surface, ViewContext};
 use vett_ui::{
-    Model, Page, TableOpts, ViewState, block, button, col, counts, detail_open, empty, field_spec,
-    fill, form, kv, len, link, markdown, nothing, num, page, pair, prune, s, table, text, title,
-    toolbar, truthy, v,
+    Model, Page, TableOpts, ViewState, block, button, col, counts_noted, detail_open, empty,
+    field_spec, fill, form, kv, len, link, markdown, nothing, num, on_phone, page, pair, prune, s,
+    table, text, title, toolbar, truthy, v,
 };
 
-use super::keys::{edit_request_draft, edit_run_draft, editing, postable};
+use super::keys::{edit_request_draft, edit_run_draft, editing, postable, run};
+use super::mobile;
 
 const EFFORTS: [&str; 5] = ["", "low", "medium", "high", "max"];
 const PRIORITIES: [&str; 5] = ["", "urgent", "high", "normal", "low"];
 const VERDICTS: [&str; 2] = ["approve", "request_changes"];
 
-const REQUEST_RULES: [(&str, &str, &str); 4] = [
+pub(super) const REQUEST_RULES: [(&str, &str, &str); 4] = [
     ("ci_failing", "CI failing", "danger"),
     ("conflict", "Conflict", "danger"),
     ("drafted", "Draft to post", "info"),
     ("needs_review", "Needs review", "warning"),
 ];
 
-const RUN_RULES: [(&str, &str, &str); 3] = [
+pub(super) const RUN_RULES: [(&str, &str, &str); 3] = [
     ("failed", "Failed", "danger"),
     ("drafted", "Ready to post", "info"),
     ("running", "Running", "warning"),
 ];
 
-const DRAFT_RULES: [(&str, &str, &str); 2] = [
+pub(super) const DRAFT_RULES: [(&str, &str, &str); 2] = [
     ("changes", "Requests changes", "warning"),
     ("approves", "Approves", "success"),
 ];
@@ -186,12 +187,16 @@ fn run_in_full(r: &Value, surface: Surface, keys: &str) -> Value {
     block(Some(&heading), stacked(parts), None)
 }
 
-fn request_detail(view: &ViewContext) -> Value {
+/// Whether the pane shows the status of request `r` and not its run.
+pub(super) fn shows_status(view: &ViewContext, r: &Value) -> bool {
+    ViewState::of(view).bool("status") == Some(true) || s(&r["run_id"]).is_empty()
+}
+
+pub(super) fn request_detail(view: &ViewContext) -> Value {
     let Some(r) = Model::of(view).focused() else {
         return block(Some("PR status"), nothing("no request selected"), None);
     };
-    let status = ViewState::of(view).bool("status") == Some(true);
-    if status || s(&r["run_id"]).is_empty() {
+    if shows_status(view, r) {
         status_detail(r, view.surface)
     } else {
         request_run_detail(r, view.surface)
@@ -234,9 +239,13 @@ fn start_form(model: Model<'_>) -> Value {
     )
 }
 
-fn milestone_form(r: &Value) -> Value {
+fn milestone_form(model: Model<'_>) -> Value {
+    let r = model.target().unwrap_or(&Value::Null);
     block(
-        Some(&format!("Milestone of {}", s(&r["pr"]))),
+        Some(&format!(
+            "Milestone of {}",
+            model.about(|r| s(&r["pr"]), "pull request")
+        )),
         form(
             "milestone",
             vec![field_spec(
@@ -253,18 +262,15 @@ fn milestone_form(r: &Value) -> Value {
     )
 }
 
-fn labels_form(r: &Value) -> Value {
+fn labels_form(model: Model<'_>) -> Value {
+    let of = |r: &Value| format!("{} (now: {})", s(&r["pr"]), s(&r["labels"]));
     block(
-        Some(&format!(
-            "Labels of {} (now: {})",
-            s(&r["pr"]),
-            s(&r["labels"])
-        )),
+        Some(&format!("Labels of {}", model.about(of, "pull request"))),
         form(
             "labels",
             vec![
-                input("add", "add (space separated)"),
-                input("remove", "remove (space separated)"),
+                input("add", "add (quote one with spaces)"),
+                input("remove", "remove (quote one with spaces)"),
             ],
             "Change labels",
             "labels",
@@ -281,8 +287,7 @@ fn link_to(r: &Value) -> Option<Value> {
 
 fn request_actions(view: &ViewContext) -> Option<Value> {
     let r = Model::of(view).focused()?;
-    let state = ViewState::of(view);
-    let wizard = |label: &str, mode: &str| button(label, state.set(json!({ "mode": mode })));
+    let wizard = |label: &str, name: &str| button(label, run(name, view).unwrap_or_default());
     let mut items = vec![wizard("Start review…", "start")];
     if s(&r["run"]) == "drafted" {
         items.push(button("Edit draft…", edit_request_draft(view, r)));
@@ -326,23 +331,31 @@ fn layout(view: &ViewContext, mut page_of: Page) -> Value {
     prune(page(page_of))
 }
 
-pub(crate) fn requests(view: &ViewContext) -> Value {
+/// The open form.
+pub(super) fn request_wizard(view: &ViewContext) -> Option<Value> {
     let model = Model::of(view);
     let focused = model.focused().unwrap_or(&Value::Null);
     let state = ViewState::of(view);
-    let wizard = match state.mode() {
+    match state.mode() {
         Some("draft") => state
             .str("draft_for")
             .and_then(|key| request_draft_editor(focused, key)),
         Some("start") => Some(start_form(model)),
-        Some("milestone") => Some(milestone_form(focused)),
-        Some("labels") => Some(labels_form(focused)),
+        Some("milestone") => Some(milestone_form(model)),
+        Some("labels") => Some(labels_form(model)),
         _ => None,
-    };
+    }
+}
+
+pub(crate) fn requests(view: &ViewContext) -> Value {
+    if on_phone(view) {
+        return mobile::requests(view);
+    }
+    let model = Model::of(view);
     layout(
         view,
         Page {
-            header: Some(counts(model, &REQUEST_RULES)),
+            header: Some(counts_noted(model, &REQUEST_RULES)),
             main: table_of(
                 view,
                 "no review requests: J shows your review runs",
@@ -350,7 +363,7 @@ pub(crate) fn requests(view: &ViewContext) -> Value {
             ),
             actions: request_actions(view),
             detail: detail_open(view).then(|| request_detail(view)),
-            wizard,
+            wizard: request_wizard(view),
             ..Page::default()
         },
     )
@@ -358,7 +371,7 @@ pub(crate) fn requests(view: &ViewContext) -> Value {
 
 // ---------------------------------------------------------------- runs
 
-fn run_detail(r: Option<&Value>, surface: Surface) -> Value {
+pub(super) fn run_detail(r: Option<&Value>, surface: Surface) -> Value {
     let Some(r) = r else {
         return block(Some("Run"), nothing("no run selected"), None);
     };
@@ -419,7 +432,7 @@ fn request_draft_editor(r: &Value, run_key: &str) -> Option<Value> {
 }
 
 /// The draft editor of the highlighted run, while it is open on that run.
-fn run_draft_editor(view: &ViewContext) -> Option<Value> {
+pub(super) fn run_draft_editor(view: &ViewContext) -> Option<Value> {
     let r = Model::of(view).focused().filter(|r| editing(view, r))?;
     Some(draft_editor(r, &s(&r["id"])))
 }
@@ -442,7 +455,7 @@ fn draft_editor(r: &Value, run_key: &str) -> Value {
         field_spec(
             "summary",
             "summary",
-            "text",
+            "area",
             json!({ "value": s(&r["summary"]) }),
         ),
     ];
@@ -467,7 +480,7 @@ fn draft_editor(r: &Value, run_key: &str) -> Value {
     )
 }
 
-fn run_actions(view: &ViewContext) -> Option<Value> {
+pub(super) fn run_actions(view: &ViewContext) -> Option<Value> {
     let r = Model::of(view).focused()?;
     let state = s(&r["state"]);
     let act =
@@ -496,13 +509,16 @@ fn run_actions(view: &ViewContext) -> Option<Value> {
 }
 
 pub(crate) fn runs(view: &ViewContext) -> Value {
+    if on_phone(view) {
+        return mobile::runs(view);
+    }
     let model = Model::of(view);
     let focused = model.focused();
     let wizard = run_draft_editor(view);
     layout(
         view,
         Page {
-            header: Some(counts(model, &RUN_RULES)),
+            header: Some(counts_noted(model, &RUN_RULES)),
             main: table_of(
                 view,
                 "no review runs: s on a request starts one",
@@ -518,7 +534,7 @@ pub(crate) fn runs(view: &ViewContext) -> Value {
 
 // ---------------------------------------------------------------- drafts
 
-fn draft_detail(view: &ViewContext) -> Value {
+pub(super) fn draft_detail(view: &ViewContext) -> Value {
     let Some(r) = Model::of(view).focused() else {
         return block(Some("Draft"), nothing("no draft selected"), None);
     };
@@ -539,17 +555,19 @@ fn draft_detail(view: &ViewContext) -> Value {
     )
 }
 
+/// What the page without drafts says.
+pub(super) const NO_DRAFTS: &str = "no drafts to post: a review waits here once its agent is done";
+
 pub(crate) fn drafts(view: &ViewContext) -> Value {
+    if on_phone(view) {
+        return mobile::drafts(view);
+    }
     let model = Model::of(view);
     layout(
         view,
         Page {
-            header: Some(counts(model, &DRAFT_RULES)),
-            main: table_of(
-                view,
-                "no drafts to post: a review waits here once its agent is done",
-                &["pr", "verdict"],
-            ),
+            header: Some(counts_noted(model, &DRAFT_RULES)),
+            main: table_of(view, NO_DRAFTS, &["pr", "verdict"]),
             actions: run_actions(view),
             detail: detail_open(view).then(|| draft_detail(view)),
             wizard: run_draft_editor(view),

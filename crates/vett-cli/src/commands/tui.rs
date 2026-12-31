@@ -33,7 +33,8 @@ pub async fn run(ctx: &Ctx) -> CmdResult {
     let config = vett_daemon::config::Config::load_user(&ctx.paths).unwrap_or_default();
     let options = vett_tui::Options {
         terminal: config.terminal.command,
-        claude: config.agents.claude,
+        agents: config.agents.programs,
+        scratch: ctx.paths.data_dir.join("launchers"),
     };
     vett_tui::run(ctx.plain_client.clone(), ctx.paths.clone(), options)
         .await

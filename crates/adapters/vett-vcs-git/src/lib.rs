@@ -741,6 +741,21 @@ impl Vcs for GitVcs {
         Ok(out.success())
     }
 
+    async fn has_own_commits(&self, root: &Path, branch: &str) -> Result<bool, PortError> {
+        if !self.branch_exists(root, branch).await? {
+            return Ok(false);
+        }
+        let count = [
+            &format!("refs/heads/{branch}"),
+            "--not",
+            &format!("--exclude={branch}"),
+            "--branches",
+            &format!("--exclude=*/{branch}"),
+            "--remotes",
+        ];
+        Ok(self.count(root, &count).await? > 0)
+    }
+
     async fn delete_branch_checked(
         &self,
         root: &Path,
@@ -1031,6 +1046,85 @@ impl Vcs for GitVcs {
             diff,
             diff_truncated,
             commits,
+        })
+    }
+
+    async fn snapshot(&self, path: &Path) -> Result<String, PortError> {
+        // An index of its own: what the person staged stays as it is.
+        let dir = tempfile::Builder::new()
+            .prefix("vett-snapshot-")
+            .tempdir()
+            .map_err(|e| PortError::internal(format!("cannot make a directory: {e}")))?;
+        let index = dir.path().join("index");
+        let own = self
+            .stdout(
+                path,
+                &["rev-parse", "--path-format=absolute", "--git-path", "index"],
+                DIFF_TIMEOUT,
+                "git rev-parse",
+            )
+            .await?;
+        // Starting from it, only what changed is read. A new worktree may have none.
+        let _ = std::fs::copy(own.trim_end_matches('\n'), &index);
+        let index = index.display().to_string();
+        let env = [("GIT_INDEX_FILE", index.as_str())];
+        for (args, what) in [
+            (["add", "--all"].as_slice(), "git add"),
+            (["write-tree"].as_slice(), "git write-tree"),
+        ] {
+            let out = self.git_env(path, args, DIFF_TIMEOUT, &env).await?;
+            if !out.success() {
+                return Err(PortError::internal(format!(
+                    "{what} failed in {}: {}",
+                    path.display(),
+                    out.stderr.trim()
+                )));
+            }
+            if what == "git write-tree" {
+                return Ok(out.stdout.trim().to_owned());
+            }
+        }
+        Err(PortError::internal("git wrote no tree"))
+    }
+
+    async fn changes(
+        &self,
+        path: &Path,
+        from: &str,
+        to: &str,
+        max_diff: usize,
+    ) -> Result<vett_core::workflow::prompt::Changes, PortError> {
+        for tree in [from, to] {
+            if tree.is_empty() || !tree.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(PortError::new(
+                    PortErrorKind::Invalid,
+                    format!("`{tree}` is no snapshot"),
+                ));
+            }
+        }
+        let args = |stat: &'static str| {
+            [
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--no-renames",
+                stat,
+                from,
+                to,
+            ]
+        };
+        let stat = self
+            .stdout(path, &args("--stat=120"), DIFF_TIMEOUT, "git diff --stat")
+            .await?;
+        let diff = self
+            .stdout(path, &args("--patch"), DIFF_TIMEOUT, "git diff")
+            .await?;
+        let (diff, truncated) = authoring::cap_bytes(&diff, max_diff);
+        Ok(vett_core::workflow::prompt::Changes {
+            stat: stat.trim_end().to_owned(),
+            diff,
+            truncated,
         })
     }
 

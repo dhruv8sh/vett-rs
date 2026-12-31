@@ -21,4 +21,6 @@ pub mod selection;
 pub mod settings;
 pub mod tasks;
 pub mod update;
+mod workflow_brief;
+pub mod workflows;
 pub mod worktrees;

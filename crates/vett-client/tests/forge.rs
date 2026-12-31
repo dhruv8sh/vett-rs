@@ -10,8 +10,8 @@ use axum::http::{Method, StatusCode, Uri};
 use axum::response::IntoResponse;
 use serde_json::{Value, json};
 use vett_api::{
-    CiJobsParams, CiLogParams, CiRerunReq, CiRunsParams, ForgeMetaParams, ItemChangeDto,
-    ItemKindDto, ItemStateDto, ListParams, ViewItemsParams,
+    CiJobsParams, CiLogParams, CiRerunReq, CiRunsParams, ForgeMetaParams, IssueShowParams,
+    ItemChangeDto, ItemKindDto, ItemStateDto, ListParams, ViewItemsParams,
 };
 use vett_client::Client;
 
@@ -45,6 +45,12 @@ async fn handler(
         }], "warnings": [{"repo": "acme/gadget", "code": "internal",
                           "message": "board status unavailable: gh failed", "board": true}] }),
         ("GET", "/v1/forge/issues") => list(json!([])),
+        ("GET", "/v1/forge/issues/show") => json!({
+            "repo": "acme/widget", "kind": "issue", "number": 5, "title": "Bug", "author": "al",
+            "state": "open", "url": "i", "milestone": null, "labels": [],
+            "updated_at": "2026-11-25T00:00:00Z", "body": "broken",
+            "comments": [{ "author": "bob", "body": "Still is." }]
+        }),
         ("GET", "/v1/forge/milestones") => list(json!([{
             "repo": "acme/widget", "number": 3, "title": "v2.1", "description": "",
             "state": "open", "due_on": "2026-12-15T08:00:00Z", "open_issues": 3,
@@ -225,6 +231,22 @@ async fn forge_methods_call_their_routes() {
         serde_json::from_str::<Value>(&seen[7].2).unwrap(),
         json!({"kind": "pr", "add": ["bug"], "remove": ["wip"]})
     );
+}
+
+#[tokio::test]
+async fn an_issue_comes_with_its_text() {
+    let dir = private_tempdir();
+    let seen = Seen::default();
+    let client = Client::new(serve(dir.path(), seen.clone()));
+    let params = IssueShowParams {
+        repo: "acme/widget".into(),
+        number: 5,
+    };
+    let shown = client.issue(&params).await.unwrap();
+    assert_eq!(shown.issue.body, "broken");
+    assert_eq!(shown.comments[0].author, "bob");
+    let uri = seen.lock().unwrap()[0].1.clone();
+    assert_eq!(uri, "/v1/forge/issues/show?repo=acme%2Fwidget&number=5");
 }
 
 #[tokio::test]

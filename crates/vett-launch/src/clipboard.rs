@@ -51,7 +51,9 @@ pub fn copy(text: &str) -> Result<(), ClipboardError> {
 /// A freshly written executable can be briefly unexecutable while another
 /// thread's fork still holds an inherited write fd to it (before its exec
 /// closes it). The window is tiny, so a few short retries resolve it.
-fn spawn_retrying_busy<T>(mut spawn: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+pub(crate) fn spawn_retrying_busy<T>(
+    mut spawn: impl FnMut() -> std::io::Result<T>,
+) -> std::io::Result<T> {
     let mut attempt = 0;
     loop {
         match spawn() {

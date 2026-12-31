@@ -85,15 +85,24 @@ fn row(f: &Found, name: &str, version: &str, description: &str, problem: &str) -
     let dir = Path::new(&f.path).parent().unwrap_or(Path::new(&f.path));
     let location = f.relative.strip_suffix("Cargo.toml").unwrap_or(&f.relative);
     let location = location.trim_end_matches('/');
+    let location = if location.is_empty() { "." } else { location };
+    let about = if problem.is_empty() {
+        description
+    } else {
+        problem
+    };
     json!({
         "id": f.path,
         "project": f.project,
         "crate": name,
         "version": version,
-        "location": if location.is_empty() { "." } else { location },
-        "description": if problem.is_empty() { description } else { problem },
+        "location": location,
+        "description": about,
         "broken": !problem.is_empty(),
         "path": dir.display().to_string(),
+        // For a phone's cards, which show cells as they are.
+        "card_name": if name.is_empty() { location } else { name },
+        "card_about": if about.is_empty() { "no description" } else { about },
     })
 }
 

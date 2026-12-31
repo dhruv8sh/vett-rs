@@ -8,10 +8,11 @@ use futures::Stream;
 use futures::StreamExt;
 use vett_api::{
     BoardViewsDto, CiJobsDto, CiJobsParams, CiLogDto, CiLogParams, CiRerunReq, CiRunsParams,
-    CreateLabelReq, EditLabelsReq, ForgeItemDto, ForgeMetaParams, IssueDto, ItemUpdateDto,
-    LabelDto, ListDto, ListParams, MilestoneDto, MilestoneItemsParams, PullRequestDto,
-    SetBlockedByReq, SetDraftReq, SetMilestoneReq, SetParentReq, SetStatusReq, StateParam,
-    StreamFrameDto, ViewItemsDto, ViewItemsParams, WorkflowRunDto, routes,
+    CreateLabelReq, EditLabelsReq, ForgeItemDto, ForgeMetaParams, IssueCommentDto, IssueDto,
+    IssueShowDto, IssueShowParams, ItemUpdateDto, LabelDto, ListDto, ListParams, MilestoneDto,
+    MilestoneItemsParams, PullRequestDto, SetBlockedByReq, SetDraftReq, SetMilestoneReq,
+    SetParentReq, SetStatusReq, StateParam, StreamFrameDto, ViewItemsDto, ViewItemsParams,
+    WorkflowRunDto, routes,
 };
 use vett_core::forge::{LabelEdit, ListQuery, NewLabel, StateFilter};
 use vett_core::project::{Project, RepoSlug};
@@ -109,6 +110,24 @@ pub async fn issues(
     let scope = resolve_scope_in(&s, p.scope, p.cwd.as_deref(), p.projects.as_deref()).await?;
     let listing = s.forge_query.list_issues(scope, query(&p)).await?;
     Ok(Json(convert::listing(listing, convert::issue)))
+}
+
+/// `GET /v1/forge/issues/show?repo=&number=`: one issue with its description and comments.
+pub async fn issue(
+    State(s): State<AppState>,
+    ApiQuery(p): ApiQuery<IssueShowParams>,
+) -> Result<Json<IssueShowDto>, ApiError> {
+    let (issue, comments) = s.forge_meta.issue(&parse_repo(&p.repo)?, p.number).await?;
+    Ok(Json(IssueShowDto {
+        issue: convert::forge_item(issue),
+        comments: comments
+            .into_iter()
+            .map(|c| IssueCommentDto {
+                author: c.author,
+                body: c.body,
+            })
+            .collect(),
+    }))
 }
 
 /// The scope of a milestones or labels query: `repo`, else `project`, else `projects`, else

@@ -3,11 +3,12 @@
 use serde_json::{Value, json};
 use vett_sdk::protocol::{Command, ViewContext};
 use vett_ui::{
-    Model, ViewState, close, command, copy, detail_open, dismiss, merge, notify, on_row, open,
-    open_tab, open_url, pass, s,
+    Model, ViewState, close, command, copy, detail_open, dismiss, merge, notify, on_phone, on_row,
+    on_rows, open, open_tab, open_url, pass, s,
 };
 
 use super::{DRAFTS, REQUESTS, RUNS};
+use crate::issues::mobile::opened;
 
 #[allow(clippy::too_many_lines, reason = "a table of keys")]
 pub(crate) fn commands() -> Vec<Command> {
@@ -106,6 +107,13 @@ pub(crate) fn commands() -> Vec<Command> {
             "y",
             "copy branch",
             "copy the PR's branch name",
+            true,
+        ),
+        n(
+            "inspect",
+            "i",
+            "inspect",
+            "show or hide the run: its verdict, summary and comments",
             true,
         ),
         n(
@@ -216,8 +224,12 @@ fn open_link(row: &Value) -> Value {
     }
 }
 
-/// Shows the pane in `status` or run form, or closes it when it already shows that.
+/// Shows the pane in `status` or run form, or closes it when it already shows that (not on a
+/// phone, where it has a button for that).
 fn inspect(view: &ViewContext, status: bool) -> Value {
+    if on_phone(view) {
+        return opened(view, json!({ "status": status }));
+    }
     let state = ViewState::of(view);
     let has_run = Model::of(view)
         .focused()
@@ -335,6 +347,15 @@ fn open_editor(
     out
 }
 
+/// Shows or hides the pane; on a phone it hides with a button.
+fn toggle(view: &ViewContext) -> Value {
+    if on_phone(view) {
+        opened(view, json!({}))
+    } else {
+        ViewState::of(view).set(json!({ "detail": !detail_open(view) }))
+    }
+}
+
 /// Whether the draft editor is open on run `r`.
 pub(crate) fn editing(view: &ViewContext, r: &Value) -> bool {
     let state = ViewState::of(view);
@@ -350,8 +371,13 @@ fn requests(name: &str, view: &ViewContext) -> Option<Value> {
             json!({ "state": ViewState::of(view).with(json!({ "detail": false }), &["mode", "status", "draft_for"]) }),
         ),
         "close" => pass(),
-        "start" => on_row(view, "request", |_| {
-            open(view, "start", json!({ "force_over_cap": false }))
+        // What was chosen for another start is not for this one.
+        "start" => on_rows(view, "request", |_| {
+            let values = json!({
+                "effort": "", "model": "", "priority": "", "profile": "", "agents": "",
+                "force_over_cap": false,
+            });
+            open(view, "start", values)
         }),
         "post" => post_requests(view),
         "open" => on_row(view, "request", open_link),
@@ -364,14 +390,16 @@ fn requests(name: &str, view: &ViewContext) -> Option<Value> {
             }
         }),
         "edit" => on_row(view, "request", |r| edit_request_draft(view, r)),
-        "milestone" => on_row(view, "request", |r| {
+        "milestone" => on_rows(view, "request", |r| {
             open(
                 view,
                 "milestone",
                 json!({ "milestone": s(&r["milestone"]) }),
             )
         }),
-        "labels" => on_row(view, "request", |_| open(view, "labels", json!({}))),
+        "labels" => on_rows(view, "request", |_| {
+            open(view, "labels", json!({ "add": "", "remove": "" }))
+        }),
         "runs" => open_tab("page:github:runs"),
         "copy_branch" => on_row(view, "request", |r| copy(&s(&r["branch"]))),
         _ => return None,
@@ -393,12 +421,14 @@ fn run_action(view: &ViewContext, action: &str, states: &[&str]) -> Value {
 fn runs(name: &str, view: &ViewContext) -> Option<Value> {
     let state = ViewState::of(view);
     let ended = ["drafted", "posted", "failed", "cancelled"];
+    let toggled = || toggle(view);
     Some(match name {
+        "inspect" => on_row(view, "run", |_| toggled()),
         "edit" => on_row(view, "run", |r| {
             if s(&r["state"]) == "drafted" && !editing(view, r) {
                 return edit_run_draft(view, r);
             }
-            state.set(json!({ "detail": !detail_open(view) }))
+            toggled()
         }),
         "close" => dismiss(view, detail_open(view)),
         "post" => run_action(view, "post", &["drafted"]),
@@ -436,9 +466,7 @@ fn runs(name: &str, view: &ViewContext) -> Option<Value> {
 
 fn drafts(name: &str, view: &ViewContext) -> Option<Value> {
     Some(match name {
-        "inspect" => on_row(view, "draft", |_| {
-            ViewState::of(view).set(json!({ "detail": !detail_open(view) }))
-        }),
+        "inspect" => on_row(view, "draft", |_| toggle(view)),
         "edit" => on_row(view, "draft", |r| edit_run_draft(view, r)),
         "post" | "delete" => on_row(view, "draft", |_| json!({ "action": name })),
         "open" => on_row(view, "draft", open_link),

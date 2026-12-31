@@ -3,7 +3,7 @@
 use serde_json::{Map, Value, json};
 use vett_sdk::Host;
 use vett_sdk::protocol::Error;
-use vett_ui::{drafted, label_edit, prune, words};
+use vett_ui::{drafted, label_edit, prune, s, typed_number, words};
 
 use super::{ITEMS, MILESTONES, unknown};
 
@@ -18,17 +18,11 @@ pub(crate) fn given(args: &Value) -> Result<Value, Error> {
     let mut out: Map<String, Value> = args.as_object().cloned().unwrap_or_default();
     out.retain(|_, v| v != "" && !v.is_null());
     for key in ["by", "parent", "number"] {
-        let Some(Value::String(s)) = out.get(key) else {
-            continue;
-        };
-        let trimmed = s.trim();
         // Not a number must not read as "none": that would clear a parent.
-        let n: u64 = trimmed
-            .strip_prefix('#')
-            .unwrap_or(trimmed)
-            .parse()
-            .map_err(|_| Error::new("bad_request", format!("`{key}`: `{s}` is not a number")))?;
-        out.insert(key.into(), n.into());
+        if let Some(typed) = out.get(key) {
+            let n = typed_number(key, typed)?;
+            out.insert(key.into(), n);
+        }
     }
     for key in ["add", "remove", "labels", "only"] {
         if let Some(Value::String(s)) = out.get(key) {
@@ -69,10 +63,7 @@ fn one(rows: &[Value]) -> Result<&Value, Error> {
 }
 
 fn each(rows: &[Value], f: impl FnMut(&Value) -> Result<Value, Error>) -> Result<Value, Error> {
-    rows.iter()
-        .map(f)
-        .collect::<Result<Vec<_>, _>>()
-        .map(Value::Array)
+    vett_ui::each(rows, |r| format!("{}#{}", s(&r["repo"]), r["number"]), f)
 }
 
 /// The row's project, or its repository when it has none.
@@ -171,7 +162,7 @@ pub(crate) fn run(
 ) -> Result<Value, Error> {
     let a = given(args)?;
     let ran = match tab {
-        MILESTONES => milestone_action(host, action, rows, a),
+        MILESTONES => milestone_action(host, action, rows, a, args),
         ITEMS => item_action(host, action, rows, &a),
         _ => None,
     };
@@ -184,11 +175,18 @@ fn milestone_action(
     action: &str,
     rows: &[Value],
     a: Value,
+    raw: &Value,
 ) -> Option<Result<Value, Error>> {
     let row = || one(rows);
     Some(match action {
         "new" => new_milestone(host, &a),
         "edit" => row().and_then(|r| {
+            // The form still has the old date when clearing it is ticked.
+            let due_on = if a["clear_due"] == true {
+                &Value::Null
+            } else {
+                &a["due_on"]
+            };
             call(
                 host,
                 "milestone.edit",
@@ -196,8 +194,9 @@ fn milestone_action(
                     "repo": r["repo"],
                     "milestone": r["title"],
                     "title": a["title"],
-                    "description": a["description"],
-                    "due_on": a["due_on"],
+                    // Emptied, it is to go.
+                    "description": raw["description"],
+                    "due_on": due_on,
                     "clear_due": a["clear_due"],
                 }),
             )

@@ -7,6 +7,8 @@ use vett_sdk::Host;
 use vett_sdk::protocol::Error;
 use vett_ui::{prune, s};
 
+use crate::tasks::Tasks;
+
 /// A GitHub Projects board. Several repositories may share one.
 #[derive(Default)]
 struct Found {
@@ -167,6 +169,7 @@ pub(super) fn load(
         .map(|b| (b.title.clone(), b.key.clone()))
         .collect();
     let titles = labels(&titles);
+    let tasks = Tasks::load(host);
 
     let (mut rows, mut about, mut read) = (Vec::new(), Vec::new(), 0);
     for (board, label) in boards.iter().zip(&titles) {
@@ -214,7 +217,8 @@ pub(super) fn load(
             let (repo, number) = (s(&i["repo"]), s(&i["number"]));
             if seen.insert((repo.clone(), number.clone())) {
                 let id = format!("{}:{repo}#{number}", board.key);
-                rows.push(row(&id, label, names.get(&repo), i));
+                let task = tasks.of(&repo, &i["number"]);
+                rows.push(row(&id, label, names.get(&repo), i, task));
             }
         }
         about.push(json!({
@@ -252,7 +256,13 @@ pub(super) fn load(
     Ok((rows, extras))
 }
 
-fn row(id: &str, board: &str, project: Option<&Value>, i: &Value) -> Value {
+fn row(
+    id: &str,
+    board: &str,
+    project: Option<&Value>,
+    i: &Value,
+    task: Option<&[String]>,
+) -> Value {
     let numbers = |list: &Value| {
         let all: Vec<String> = items(list).map(|n| format!("#{n}")).collect();
         (!all.is_empty()).then_some(all)
@@ -264,6 +274,7 @@ fn row(id: &str, board: &str, project: Option<&Value>, i: &Value) -> Value {
         "repo": i["repo"],
         "board": board,
         "number": i["number"],
+        "ref": format!("#{}", s(&i["number"])),
         "title": i["title"],
         "status": i["status"]["name"],
         "state": i["state"],
@@ -272,6 +283,7 @@ fn row(id: &str, board: &str, project: Option<&Value>, i: &Value) -> Value {
         "milestone": i["milestone"],
         "labels": labels,
         "prs": numbers(&i["linked_prs"]),
+        "task": task,
         "parent": i["parent"],
         "blocked_by": numbers(&i["blocked_by"]),
         "url": i["url"],

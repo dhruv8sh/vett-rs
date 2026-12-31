@@ -5,12 +5,12 @@ use std::path::Path;
 
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 
+use crate::TASK_VAR;
 use crate::launcher::{
     LaunchEnv, LaunchError, LaunchInput, LaunchStep, Launcher, LauncherCapabilities,
     LauncherSource, PreparedLaunch, PromptDelivery,
 };
-use crate::launchers::claude_cli::check_program;
-use crate::{Mode, TASK_VAR};
+use crate::launchers::terminal_agent::check_program;
 
 /// Maximum encoded URI length before falling back to clipboard delivery for `vscode-claude`.
 const MAX_URI_BYTES: usize = 8192;
@@ -40,6 +40,8 @@ static VSCODE_CODEX_CAPS: LauncherCapabilities = LauncherCapabilities {
 /// Parameterized launcher for a VS Code extension chat window.
 pub struct VscodeLauncher {
     pub id: &'static str,
+    /// The agent whose extension it is.
+    pub agent: &'static str,
     pub display_name: &'static str,
     pub description: &'static str,
     pub extension_id: &'static str,
@@ -51,6 +53,7 @@ pub struct VscodeLauncher {
 pub fn vscode_claude() -> VscodeLauncher {
     VscodeLauncher {
         id: "vscode-claude",
+        agent: "claude",
         display_name: "Claude Code",
         description: "VS Code with the Claude Code extension (anthropic.claude-code)",
         extension_id: "anthropic.claude-code",
@@ -63,6 +66,7 @@ pub fn vscode_claude() -> VscodeLauncher {
 pub fn vscode_codex() -> VscodeLauncher {
     VscodeLauncher {
         id: "vscode-codex",
+        agent: "codex",
         display_name: "Codex",
         description: "VS Code with the OpenAI Codex extension (openai.chatgpt)",
         extension_id: "openai.chatgpt",
@@ -119,16 +123,7 @@ impl VscodeLauncher {
     }
 
     fn ignored_flag_warnings(&self, input: &LaunchInput) -> Vec<String> {
-        let mut ignored = Vec::new();
-        if input.mode != Mode::Default {
-            ignored.push(format!("mode={}", input.mode.as_str()));
-        }
-        if let Some(effort) = &input.effort {
-            ignored.push(format!("effort={effort}"));
-        }
-        if let Some(model) = &input.model {
-            ignored.push(format!("model={model}"));
-        }
+        let ignored = input.ignored(self.capabilities());
         if ignored.is_empty() {
             Vec::new()
         } else {
@@ -145,6 +140,10 @@ impl VscodeLauncher {
 impl Launcher for VscodeLauncher {
     fn id(&self) -> &str {
         self.id
+    }
+
+    fn agent(&self) -> &str {
+        self.agent
     }
 
     fn description(&self) -> &str {
@@ -198,7 +197,7 @@ impl Launcher for VscodeLauncher {
         let mut code_cmd = vec![prog.clone()];
         code_cmd.extend(code_args.iter().map(|a| a.to_string_lossy().into_owned()));
 
-        let prompt = input.full_prompt();
+        let prompt = input.noted_prompt();
         let (uri, use_clipboard) = self.build_uri(&prog, &prompt);
 
         let mut steps = vec![
@@ -259,6 +258,7 @@ impl Launcher for VscodeLauncher {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Mode;
     use std::path::PathBuf;
 
     #[test]
@@ -277,10 +277,10 @@ mod tests {
             effort: Some("high".into()),
             model: None,
             persona: None,
+            note: None,
             env: LaunchEnv {
                 vscode_cmd: fake_code.display().to_string(),
                 uri_delay_ms: 0,
-                browser_cmd: Some("firefox".into()),
                 ..LaunchEnv::default()
             },
         };
@@ -318,10 +318,10 @@ mod tests {
             effort: None,
             model: None,
             persona: None,
+            note: None,
             env: LaunchEnv {
                 vscode_cmd: fake_cursor.display().to_string(),
                 uri_delay_ms: 0,
-                browser_cmd: Some("firefox".into()),
                 ..LaunchEnv::default()
             },
         };
@@ -351,6 +351,7 @@ mod tests {
             effort: None,
             model: None,
             persona: None,
+            note: None,
             env: LaunchEnv {
                 vscode_cmd: "definitely-not-installed-code-xyz".into(),
                 ..LaunchEnv::default()
@@ -377,6 +378,7 @@ mod tests {
             effort: None,
             model: None,
             persona: None,
+            note: None,
             env: LaunchEnv {
                 vscode_cmd: fake_code.display().to_string(),
                 uri_delay_ms: 0,

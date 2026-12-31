@@ -1,9 +1,12 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::Context;
-use serde::{Deserialize, Serialize};
+use serde::de::{MapAccess, Visitor};
+use serde::ser::SerializeStruct;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use vett_core::agents;
 use vett_core::forge::BoardRef;
 use vett_core::project::RepoSlug;
 use vett_core::services::boards::BoardPrefs;
@@ -330,18 +333,15 @@ impl BuildsConfig {
 /// Bounds for `agents.max_review`; values outside are clamped.
 pub const MAX_REVIEW_RANGE: std::ops::RangeInclusive<usize> = 1..=16;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+/// `[agents]`. Besides the fields below, every agent of the catalog has a key by its name
+/// for its program, e.g. `claude: "/opt/claude"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentsConfig {
     /// How many agent reviews run at once (default 2; clamped to 1..=16).
     pub max_review: usize,
-    /// The Claude Code binary (a path, or a name looked up on `PATH`). Default: `claude`
-    /// on the daemon's `PATH`, looked up when a review starts.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub claude: Option<PathBuf>,
-    /// The Codex CLI binary (a path, or a name looked up on `PATH`). Default: `codex`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub codex: Option<PathBuf>,
+    /// Agents' programs by agent name (a path, or a name looked up on `PATH`). Default: the
+    /// agent's name on the daemon's `PATH`, looked up when it is needed.
+    pub programs: BTreeMap<String, PathBuf>,
     /// Whether review agents load your own Claude Code settings (`~/.claude/settings.json`).
     /// Default false: reviews then load no settings file at all, because your allow rules
     /// (e.g. a bare `Read`, or `additionalDirectories`) would let an agent that a pull
@@ -353,8 +353,86 @@ pub struct AgentsConfig {
     pub claude_user_settings: bool,
     /// `[agents.limits]`: most agent runs at once per provider (`claude`) or model id,
     /// across all projects. Each at least 1.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub limits: BTreeMap<String, usize>,
+}
+
+/// Written by hand for the agents' own keys: serde's `flatten` does not read RON structs.
+impl Serialize for AgentsConfig {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        let programs: Vec<_> = agents::CATALOG
+            .iter()
+            .filter_map(|a| Some((a.name, self.programs.get(a.name)?)))
+            .collect();
+        let limits = usize::from(!self.limits.is_empty());
+        let mut out = s.serialize_struct("AgentsConfig", 2 + programs.len() + limits)?;
+        out.serialize_field("max_review", &self.max_review)?;
+        for (name, program) in programs {
+            out.serialize_field(name, program)?;
+        }
+        out.serialize_field("claude_user_settings", &self.claude_user_settings)?;
+        if limits > 0 {
+            out.serialize_field("limits", &self.limits)?;
+        }
+        out.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for AgentsConfig {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        /// A key, which RON writes without quotes.
+        struct Key(String);
+        impl<'de> Deserialize<'de> for Key {
+            fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct Name;
+                impl Visitor<'_> for Name {
+                    type Value = Key;
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a field of `agents`")
+                    }
+                    fn visit_str<E: serde::de::Error>(self, s: &str) -> Result<Key, E> {
+                        Ok(Key(s.to_owned()))
+                    }
+                }
+                d.deserialize_identifier(Name)
+            }
+        }
+        struct Fields;
+        impl<'de> Visitor<'de> for Fields {
+            type Value = AgentsConfig;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("the `agents` settings")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<AgentsConfig, A::Error> {
+                let mut out = AgentsConfig::default();
+                let mut seen = BTreeSet::new();
+                while let Some(Key(key)) = map.next_key()? {
+                    match key.as_str() {
+                        "max_review" => out.max_review = map.next_value()?,
+                        "claude_user_settings" => out.claude_user_settings = map.next_value()?,
+                        "limits" => out.limits = map.next_value()?,
+                        agent if agents::find(agent).is_some() => {
+                            if let Some(program) = map.next_value::<Option<PathBuf>>()? {
+                                out.programs.insert(key.clone(), program);
+                            }
+                        }
+                        _ => {
+                            let known: Vec<_> = agents::CATALOG.iter().map(|a| a.name).collect();
+                            return Err(serde::de::Error::custom(format!(
+                                "unknown field `{key}`, expected `max_review`, \
+                                 `claude_user_settings`, `limits` or an agent ({})",
+                                known.join(", ")
+                            )));
+                        }
+                    }
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom(format!("duplicate field `{key}`")));
+                    }
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_struct("AgentsConfig", &[], Fields)
+    }
 }
 
 impl Default for AgentsConfig {
@@ -362,8 +440,7 @@ impl Default for AgentsConfig {
         Self {
             max_review: 2,
             limits: BTreeMap::new(),
-            claude: None,
-            codex: None,
+            programs: BTreeMap::new(),
             claude_user_settings: false,
         }
     }
@@ -583,7 +660,7 @@ mod tests {
     fn agents_section_defaults_and_clamps() {
         let cfg: Config = toml::from_str("").unwrap();
         assert_eq!(cfg.agents.max_review(), 2);
-        assert_eq!(cfg.agents.claude, None);
+        assert!(cfg.agents.programs.is_empty());
         assert!(!cfg.agents.claude_user_settings);
         let cfg: Config = toml::from_str("[agents]\nclaude_user_settings = true\n").unwrap();
         assert!(cfg.agents.claude_user_settings);
@@ -592,12 +669,40 @@ mod tests {
                 .unwrap();
         assert_eq!(cfg.agents.max_review(), 1);
         assert_eq!(
-            cfg.agents.claude.as_deref(),
-            Some(Path::new("/opt/claude/bin/claude"))
+            cfg.agents.programs["claude"],
+            Path::new("/opt/claude/bin/claude")
         );
         let cfg: Config = toml::from_str("[agents]\nmax_review = 99\n").unwrap();
         assert_eq!(cfg.agents.max_review(), 16);
-        assert!(toml::from_str::<Config>("[agents]\nmax_reviews = 3\n").is_err());
+        let e = toml::from_str::<Config>("[agents]\nmax_reviews = 3\n").unwrap_err();
+        assert!(e.to_string().contains("unknown field `max_reviews`"), "{e}");
+    }
+
+    #[test]
+    fn any_agent_of_the_catalog_has_a_program_in_both_formats() {
+        let mut cfg = Config::default();
+        for a in agents::CATALOG {
+            let program = PathBuf::from(format!("/opt/{}", a.name));
+            cfg.agents.programs.insert(a.name.to_owned(), program);
+        }
+        cfg.agents.limits.insert("claude".into(), 2);
+        let ron = to_ron(&cfg).unwrap();
+        assert!(ron.contains("gemini: \"/opt/gemini\""), "{ron}");
+        let dir = tempfile::tempdir().unwrap();
+        for file in ["config.ron", "config.toml"] {
+            let path = dir.path().join(file);
+            cfg.save(&path).unwrap();
+            assert_eq!(Config::load(&path).unwrap(), cfg, "{file}");
+        }
+        for ron in [
+            "(agents: (codex: Some(\"/c\")))",
+            "(agents: (codex: \"/c\"))",
+        ] {
+            let path = dir.path().join("config.ron");
+            std::fs::write(&path, format!("#![enable(implicit_some)]\n{ron}")).unwrap();
+            let read = Config::load(&path).unwrap();
+            assert_eq!(read.agents.programs["codex"], Path::new("/c"));
+        }
     }
 
     #[test]

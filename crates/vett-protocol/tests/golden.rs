@@ -211,6 +211,7 @@ fn snapshot_with_every_value_kind() {
             kind: ValueKind::String,
             sortable: true,
             width: Some(40),
+            cut_middle: false,
         }],
         rows: vec![row],
         rule_counts: BTreeMap::from([("stale".into(), 1)]),

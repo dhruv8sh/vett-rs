@@ -2,6 +2,7 @@
 
 pub mod agent;
 pub mod agent_adapter;
+pub mod agents;
 pub mod authoring;
 pub mod base;
 pub mod build;
@@ -28,5 +29,6 @@ pub mod settings;
 pub mod task;
 pub mod update;
 pub mod vcs;
+pub mod workflow;
 
 pub use jiff::Timestamp;

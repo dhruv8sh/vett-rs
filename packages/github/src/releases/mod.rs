@@ -2,12 +2,15 @@
 
 mod actions;
 mod commands;
+mod mobile;
 mod rows;
 mod view;
 
 use serde_json::{Map, Value};
 use vett_sdk::protocol::{Declaration, Error, ViewContext};
 use vett_sdk::{Host, Package};
+
+pub(crate) use commands::show_items;
 
 const TAB: &str = "releases";
 

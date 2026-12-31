@@ -28,6 +28,7 @@ pub enum Icon {
     Terminal,
     Edit,
     Close,
+    Back,
     ArrowUp,
     ArrowDown,
     Refresh,
@@ -37,6 +38,7 @@ pub enum Icon {
     Check,
     Chevron,
     Keyboard,
+    Workflow,
 }
 
 impl Icon {
@@ -273,6 +275,10 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
             line(&[(3.5, 3.5), (12.5, 12.5)]);
             line(&[(12.5, 3.5), (3.5, 12.5)]);
         }
+        Icon::Back => {
+            line(&[(13.5, 8.0), (2.5, 8.0)]);
+            line(&[(7.0, 3.5), (2.5, 8.0), (7.0, 12.5)]);
+        }
         Icon::ArrowUp => {
             line(&[(8.0, 13.5), (8.0, 2.5)]);
             line(&[(3.5, 7.0), (8.0, 2.5), (12.5, 7.0)]);
@@ -330,6 +336,14 @@ pub fn paint(p: &Painter, rect: Rect, icon: Icon, color: Color32) {
         }
         Icon::Check => {
             line(&[(2.5, 8.5), (6.0, 12.0), (13.5, 4.0)]);
+        }
+        Icon::Workflow => {
+            // One step, then two side by side.
+            rrect(1.5, 5.5, 6.0, 10.5, 1.2);
+            rrect(10.0, 1.5, 14.5, 6.0, 1.2);
+            rrect(10.0, 10.0, 14.5, 14.5, 1.2);
+            line(&[(6.0, 8.0), (8.0, 8.0), (8.0, 3.8), (10.0, 3.8)]);
+            line(&[(8.0, 8.0), (8.0, 12.2), (10.0, 12.2)]);
         }
         Icon::Dot => {
             dot(8.0, 8.0, 3.0);

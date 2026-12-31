@@ -1,10 +1,11 @@
-//! The pages of a tab and the keys that turn them, the same on every surface. Shells ask
-//! after the view had its chance at a key, so a page that uses `[` itself keeps it, and the
-//! switcher names the pair that is left.
+//! The pages of a tab and the keys that turn them, the same on every surface: `]` goes to the
+//! next page and from a tab's last page to the next tab, `[` the other way. They are the
+//! shell's alone: it takes them before the page does ([`GlobalKeys::turns_pages`]). A bare
+//! digit is the page's; `ctrl+1` and `alt+1` go to a tab ([`crate::tab_chord`]).
 
 use vett_protocol::{Catalogue, Surface, TabId, TabInfo};
 
-use crate::{GlobalKeys, KeyHelp};
+use crate::GlobalKeys;
 
 /// The switcher of the tab being shown.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -13,20 +14,17 @@ pub struct Pages {
     pub pages: Vec<(TabId, String)>,
     /// Which of them is shown (0-based).
     pub shown: usize,
-    /// The keys that turn them here (`[ ]`); `None` when the page uses all of them itself.
+    /// The keys that turn them (`[ ]`); `None` when there is no such pair.
     pub keys: Option<String>,
-    /// Whether a digit picks one: only while the first pair turns the pages.
-    pub digits: bool,
 }
 
 impl Pages {
-    /// The pages of `active`'s tab, on a page whose view binds the keys `used`.
+    /// The pages of `active`'s tab.
     pub fn of(
         catalogue: &Catalogue,
         active: &TabId,
         surface: &Surface,
         global: &GlobalKeys,
-        used: &[KeyHelp],
     ) -> Pages {
         let pages: Vec<_> = catalogue
             .pages(active, surface)
@@ -37,36 +35,43 @@ impl Pages {
         let Some(shown) = shown.filter(|_| pages.len() > 1) else {
             return Pages::default();
         };
-        let taken = |key: &str| used.iter().any(|k| k.from_view() && k.key == key);
-        let free = |keys: &[String]| keys.iter().find(|k| !taken(k)).cloned();
-        let pair = |prev, next| Some(format!("{} {}", free(prev)?, free(next)?));
-        let first = pair(&global.prev_page, &global.next_page);
         Pages {
             pages,
             shown,
-            digits: first.is_some(),
-            keys: first.or_else(|| pair(&global.prev_page_alt, &global.next_page_alt)),
+            keys: global.page_pair(),
         }
     }
+}
 
-    /// The page `key` goes to.
-    pub fn go(&self, key: &str, global: &GlobalKeys) -> Option<&TabId> {
-        let n = self.pages.len();
-        if n < 2 {
-            return None;
-        }
-        let any = |a: &[String], b: &[String]| a.iter().chain(b).any(|k| k == key);
-        let to = if any(&global.next_page, &global.next_page_alt) {
-            (self.shown + 1) % n
-        } else if any(&global.prev_page, &global.prev_page_alt) {
-            (self.shown + n - 1) % n
-        } else if self.digits && key.len() == 1 {
-            key.parse::<usize>().ok()?.checked_sub(1)?
-        } else {
-            return None;
-        };
-        self.pages.get(to).map(|(id, _)| id)
+/// The page `key` goes to from `active`: the one beside it, in its tab or the next one's
+/// first or the previous one's last. The order goes round. `None`: no such key, or nowhere
+/// else to go.
+pub fn turn(
+    catalogue: &Catalogue,
+    active: &TabId,
+    surface: &Surface,
+    global: &GlobalKeys,
+    key: &str,
+) -> Option<TabId> {
+    let any = |keys: &[String]| keys.iter().any(|k| k == key);
+    let (next, prev) = (any(&global.next_page), any(&global.prev_page));
+    if !(next || prev) {
+        return None;
     }
+    let all: Vec<&TabId> = catalogue
+        .bar(surface)
+        .into_iter()
+        .flat_map(|tab| catalogue.pages(&tab.id, surface))
+        .map(|page| &page.id)
+        .collect();
+    let to = match all.iter().position(|id| *id == active) {
+        None => 0,
+        Some(at) if next => (at + 1) % all.len(),
+        Some(at) => (at + all.len() - 1) % all.len(),
+    };
+    all.get(to)
+        .filter(|id| **id != active)
+        .map(|id| (*id).clone())
 }
 
 /// Why the page `id` cannot be gone to.
@@ -81,7 +86,7 @@ fn name(t: &TabInfo) -> (TabId, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Scope, UiConfig};
+    use crate::UiConfig;
     use serde_json::json;
 
     fn catalogue() -> Catalogue {
@@ -95,68 +100,42 @@ mod tests {
         .unwrap()
     }
 
-    fn used(keys: &[&str]) -> Vec<KeyHelp> {
-        keys.iter()
-            .map(|k| KeyHelp {
-                key: (*k).to_owned(),
-                help: "its own".into(),
-                short: None,
-                scope: Scope::Package,
-                from: None,
-            })
-            .collect()
+    fn pages(active: &str) -> Pages {
+        let global = UiConfig::default().global;
+        Pages::of(&catalogue(), &active.into(), &Surface::Tui, &global)
     }
 
-    fn pages(active: &str, keys: &[&str]) -> Pages {
+    fn go(active: &str, key: &str) -> Option<String> {
         let global = UiConfig::default().global;
-        Pages::of(
-            &catalogue(),
-            &active.into(),
-            &Surface::Tui,
-            &global,
-            &used(keys),
-        )
-    }
-
-    fn go(active: &str, keys: &[&str], key: &str) -> Option<String> {
-        let global = UiConfig::default().global;
-        pages(active, keys).go(key, &global).map(|t| t.0.clone())
+        let to = turn(&catalogue(), &active.into(), &Surface::Tui, &global, key);
+        to.map(|t| t.0)
     }
 
     #[test]
     fn a_tab_of_several_has_a_switcher() {
-        let p = pages("b", &[]);
+        let p = pages("b");
         let names: Vec<&str> = p.pages.iter().map(|(_, n)| n.as_str()).collect();
         assert_eq!(names, ["a", "b", "c"]);
         assert_eq!((p.shown, p.keys.as_deref()), (1, Some("[ ]")));
-        assert_eq!(pages("alone", &[]), Pages::default());
+        assert_eq!(pages("alone"), Pages::default());
     }
 
     #[test]
-    fn keys_turn_and_digits_pick() {
+    fn keys_turn_the_pages_and_go_on_in_the_next_tab() {
         for (from, key, to) in [
             ("a", "]", Some("b")),
-            ("a", "[", Some("c")),
-            ("c", "}", Some("a")),
-            ("b", "{", Some("a")),
-            ("a", "3", Some("c")),
-            ("a", "4", None),
-            ("a", "0", None),
+            ("a", "[", Some("alone")),
+            ("c", "]", Some("alone")),
+            ("b", "[", Some("a")),
+            ("a", "}", None),
+            ("a", "3", None),
             ("a", "x", None),
-            ("alone", "]", None),
+            ("alone", "]", Some("a")),
+            ("alone", "[", Some("c")),
             ("alone", "1", None),
         ] {
-            assert_eq!(go(from, &[], key).as_deref(), to, "{from} {key}");
+            assert_eq!(go(from, key).as_deref(), to, "{from} {key}");
         }
-    }
-
-    #[test]
-    fn a_page_that_uses_the_brackets_leaves_the_other_pair() {
-        let p = pages("a", &["]"]);
-        assert_eq!(p.keys.as_deref(), Some("{ }"));
-        assert_eq!(go("a", &["]"], "2"), None, "digits go with the brackets");
-        assert_eq!(go("a", &["]"], "}").as_deref(), Some("b"));
-        assert_eq!(pages("a", &["]", "{"]).keys, None);
     }
 
     #[test]
@@ -165,37 +144,16 @@ mod tests {
         let mut global = UiConfig::default().global;
         global.prev_page = keys(&["<", "left"]);
         global.next_page = keys(&[">", "right"]);
-        let of =
-            |used: &[KeyHelp]| Pages::of(&catalogue(), &"a".into(), &Surface::Tui, &global, used);
-        let p = of(&[]);
+        let p = Pages::of(&catalogue(), &"a".into(), &Surface::Tui, &global);
         assert_eq!(p.keys.as_deref(), Some("< >"));
-        for (key, to) in [(">", Some("b")), ("left", Some("c")), ("]", None)] {
-            assert_eq!(p.go(key, &global).map(|t| t.0.as_str()), to, "{key}");
+        for (key, to) in [(">", Some("b")), ("left", Some("alone")), ("]", None)] {
+            let at = turn(&catalogue(), &"a".into(), &Surface::Tui, &global, key);
+            assert_eq!(at.as_ref().map(|t| t.0.as_str()), to, "{key}");
         }
-        assert_eq!(of(&used(&["<"])).keys.as_deref(), Some("left >"));
+        assert!(global.turns_pages("left") && !global.turns_pages("]"));
         global.next_page.clear();
-        let p = Pages::of(&catalogue(), &"a".into(), &Surface::Tui, &global, &[]);
-        assert_eq!(p.keys.as_deref(), Some("{ }"), "half a pair is none");
-    }
-
-    #[test]
-    fn a_digit_reaches_the_ninth_page_and_the_brackets_the_rest() {
-        let tabs: Vec<_> = (1..=11)
-            .map(|i| {
-                json!({ "id": format!("p{i}"), "title": "", "package": "p", "surfaces": ["tui"],
-                    "position": i, "parent": (i > 1).then_some("p1") })
-            })
-            .collect();
-        let c: Catalogue = serde_json::from_value(json!({ "rev": 1, "tabs": tabs })).unwrap();
-        let global = UiConfig::default().global;
-        let go = |from: &str, key| {
-            let p = Pages::of(&c, &from.into(), &Surface::Tui, &global, &[]);
-            assert_eq!(p.pages.len(), 11);
-            p.go(key, &global).unwrap().0.clone()
-        };
-        assert_eq!(go("p1", "9"), "p9");
-        assert_eq!(go("p9", "]"), "p10");
-        assert_eq!(go("p1", "["), "p11");
+        let p = Pages::of(&catalogue(), &"a".into(), &Surface::Tui, &global);
+        assert_eq!(p.keys, None, "half a pair is none");
     }
 
     #[test]
@@ -208,11 +166,7 @@ mod tests {
             }
         }
         let global = UiConfig::default().global;
-        let on = |surface| {
-            Pages::of(&c, &"a".into(), &surface, &global, &[])
-                .pages
-                .len()
-        };
+        let on = |surface| Pages::of(&c, &"a".into(), &surface, &global).pages.len();
         assert_eq!((on(Surface::Tui), on(Surface::Gui)), (0, 2));
     }
 }

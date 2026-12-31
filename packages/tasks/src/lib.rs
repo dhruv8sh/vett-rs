@@ -1,7 +1,9 @@
 //! The `tasks` package: tasks of every registered project, most urgent first.
 
+mod mobile;
 mod model;
 mod views;
+mod workflow;
 
 use serde_json::{Map, Value};
 use vett_sdk::protocol::{Declaration, Error, ViewContext};
@@ -45,6 +47,9 @@ impl Package for Tasks {
     }
 
     fn render(&self, _host: &Host, view: ViewContext) -> Result<Value, Error> {
+        if vett_ui::on_phone(&view) {
+            return Ok(mobile::render(&view));
+        }
         Ok(views::render(&view))
     }
 
@@ -66,6 +71,17 @@ impl Package for Tasks {
     ) -> Result<Value, Error> {
         if let Some(launched) = views::launched(&view, &result) {
             return Ok(launched);
+        }
+        if let Some(closed) = mobile::deleted(&view, &result) {
+            return Ok(closed);
+        }
+        // The toast says that it was created; the pick is worth saying too.
+        let made = &result["value"];
+        if result["action"] == "create"
+            && result["ok"] == true
+            && made["suggested_base"].is_object()
+        {
+            return Ok(vett_ui::notify(vett_ui::task_created(made)));
         }
         Ok(vett_ui::draft_result(
             &view,

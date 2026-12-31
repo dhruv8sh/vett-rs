@@ -98,6 +98,7 @@ pub fn toggles(kind: EventKind) -> &'static [&'static str] {
         EventKind::PrCreated | EventKind::IssueCreated => &["notifications.created"],
         EventKind::PrMerged => &["notifications.merged"],
         EventKind::CostCap => &["notifications.cost_cap"],
+        EventKind::WorkflowRunSettled => &["notifications.workflow"],
         EventKind::WorktreeRemovable => &[WORKTREE_REMOVABLE_KEY],
         EventKind::UpdateAvailable | EventKind::Updated => &[crate::update::NOTIFY_KEY],
         _ => &[],
@@ -276,6 +277,25 @@ pub fn notification_for(event: &Event) -> Option<Notification> {
                 } else {
                     Urgency::Normal
                 },
+            )
+        }
+        EventKind::WorkflowRunSettled => {
+            let task = text(p, "task").unwrap_or("?");
+            let what = match text(p, "state") {
+                Some("draft") => "workflow to approve",
+                Some("done") => "workflow done",
+                Some("failed") => "workflow failed",
+                _ => "workflow waits for you",
+            };
+            let urgency = match text(p, "state") {
+                Some("done") => Urgency::Low,
+                _ => Urgency::Normal,
+            };
+            Notification::new(
+                tag,
+                format!("vett: {what} — {task}"),
+                one_line(text(p, "says").unwrap_or(""), 160),
+                urgency,
             )
         }
         EventKind::WorktreeRemovable => {

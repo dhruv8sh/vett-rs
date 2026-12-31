@@ -4,18 +4,19 @@ use serde_json::{Value, json};
 use vett_sdk::protocol::{Surface, ViewContext};
 use vett_ui::{
     Model, Page, TableOpts, ViewState, beside_detail, block, button, col, counts, detail_open,
-    empty_text, field_spec, fill, form, kv, len, link, list, nothing, page, pair, prune, s, table,
-    text, title, toolbar,
+    empty_text, field_spec, fill, form, kv, len, link, list, nothing, on_phone, page, pair, prune,
+    s, table, text, title, toolbar,
 };
 
 use super::actions::{has_notes, target};
 use super::commands::{ask_discard, ask_notes, edit, row_of, show_items};
+use super::mobile;
 use super::rows::count;
+use crate::milestones::due_tone;
 
-const RULES: [(&str, &str, &str); 3] = [
+const RULES: [(&str, &str, &str); 2] = [
     ("ready", "Ready", "success"),
     ("overdue", "Overdue", "danger"),
-    ("high_open", "P0/P1 open", "warning"),
 ];
 
 fn items(n: u64) -> String {
@@ -24,16 +25,13 @@ fn items(n: u64) -> String {
 
 /// What is still open in `r`, in a sentence; `None`: nothing.
 fn still_open(r: &Value) -> Option<String> {
-    let (open, high) = (count(&r["open"]), count(&r["high"]));
-    let high = match high {
-        0 => String::new(),
-        n => format!(", {n} of them P0/P1"),
-    };
-    (open > 0).then(|| format!("{} still open{high}", items(open)))
+    let open = count(&r["open"]);
+    (open > 0).then(|| format!("{} still open", items(open)))
 }
 
 /// What the detail pane says of the open items: the list, or why there is none.
-fn open_list(model: Model<'_>, r: &Value) -> Value {
+fn open_list(view: &ViewContext, r: &Value) -> Value {
+    let model = Model::of(view);
     let id = s(&r["id"]);
     let extras = model.extras();
     if count(&r["open"]) == 0 {
@@ -44,7 +42,12 @@ fn open_list(model: Model<'_>, r: &Value) -> Value {
         });
     }
     if s(&r["state"]) != "open" {
-        return nothing("closed with these left open: o shows them on GitHub");
+        let on_github = if on_phone(view) {
+            "Open on GitHub shows them"
+        } else {
+            "o shows them on GitHub"
+        };
+        return nothing(format!("closed with these left open: {on_github}"));
     }
     if !extras["failed"][&id].is_null() {
         let why = s(&extras["failed"][&id]);
@@ -68,23 +71,23 @@ fn open_list(model: Model<'_>, r: &Value) -> Value {
     list(shown.collect(), None)
 }
 
-fn detail(view: &ViewContext) -> Value {
+pub(super) fn detail(view: &ViewContext) -> Value {
     let model = Model::of(view);
     let Some(r) = model.focused() else {
         return block(Some("Release"), nothing("no milestone selected"), None);
     };
     let id = s(&r["id"]);
-    let overdue = r["tag"]["rule"] == "overdue";
+    let due_tone = due_tone(&r["due"], &r["state"], jiff::Timestamp::now());
     let due: String = s(&r["due"]).chars().take(10).collect();
     let notes = if has_notes(view, &id) {
         "kept here, not released yet"
     } else {
         ""
     };
-    let (open, closed, high) = (count(&r["open"]), count(&r["closed"]), count(&r["high"]));
+    let (open, closed) = (count(&r["open"]), count(&r["closed"]));
     let facts = vec![
         pair("project", s(&r["project"]), None),
-        pair("due", due, overdue.then_some("danger")),
+        pair("due", due, due_tone),
         pair(
             "done",
             format!("{closed} of {} ({}%)", open + closed, count(&r["progress"])),
@@ -95,12 +98,11 @@ fn detail(view: &ViewContext) -> Value {
     ];
     let facts = kv(facts);
     let height = facts["pairs"].as_array().map_or(0, Vec::len);
-    let left = match (open, high) {
-        (0, _) => text("still open", Some("muted")),
-        (_, 0) => text(format!("{open} still open"), Some("warning")),
-        _ => text(format!("{open} still open, {high} P0/P1"), Some("warning")),
+    let left = match open {
+        0 => text("still open", Some("muted")),
+        _ => text(format!("{open} still open"), Some("warning")),
     };
-    let mut children = vec![facts, left, open_list(model, r)];
+    let mut children = vec![facts, left, open_list(view, r)];
     let mut sizes = vec![len(u16::try_from(height).unwrap_or(5)), len(1), fill(1)];
     if view.surface == Surface::Tui {
         children.push(text("n notes · e edit · i items", Some("muted")));
@@ -111,7 +113,7 @@ fn detail(view: &ViewContext) -> Value {
 }
 
 /// The draft release made here for row `id` (`""`: none). vett cannot list the others.
-fn released(view: &ViewContext, id: &str) -> String {
+pub(super) fn released(view: &ViewContext, id: &str) -> String {
     s(&ViewState::of(view).get("released")[id])
 }
 
@@ -136,7 +138,7 @@ fn over(view: &ViewContext, lines: Vec<(String, &str)>, form: Value) -> Value {
 }
 
 /// The open form, by `state.mode`: `KIND:ID`.
-fn wizard(view: &ViewContext) -> Option<Value> {
+pub(super) fn wizard(view: &ViewContext) -> Option<Value> {
     let state = ViewState::of(view);
     let mode = state.mode()?;
     let (kind, id) = mode.split_once(':')?;
@@ -159,7 +161,10 @@ fn wizard(view: &ViewContext) -> Option<Value> {
                 .as_ref()
                 .is_some_and(|(why, _)| why.contains("daily cost cap"));
             let mut lines = vec![(
-                "An agent reads what was closed and writes the notes. It costs money and can take a few minutes; esc leaves it working. You edit the notes before anything goes to GitHub.".to_owned(),
+                format!(
+                    "An agent reads what was closed and writes the notes. It costs money and can take a few minutes; {} leaves it working. You edit the notes before anything goes to GitHub.",
+                    if on_phone(view) { "going back" } else { "esc" }
+                ),
                 "muted",
             )];
             lines.extend(open.map(|o| (format!("{o}: the notes leave them out."), "warning")));
@@ -231,9 +236,11 @@ fn wizard(view: &ViewContext) -> Option<Value> {
     })
 }
 
-/// What the highlighted milestone can do (desktop).
-fn buttons(view: &ViewContext) -> Option<Value> {
-    let r = Model::of(view).focused()?;
+/// What the highlighted milestone can do (desktop and phone).
+pub(super) fn buttons(view: &ViewContext) -> Vec<Value> {
+    let Some(r) = Model::of(view).focused() else {
+        return Vec::new();
+    };
     let mut out = if has_notes(view, &s(&r["id"])) {
         vec![
             button("Edit release…", edit(view, r)),
@@ -249,10 +256,25 @@ fn buttons(view: &ViewContext) -> Option<Value> {
     if !s(&r["url"]).is_empty() {
         out.push(link("Open on GitHub", s(&r["url"])));
     }
-    toolbar(out)
+    out
+}
+
+/// The counts, and which repositories could not be read.
+pub(super) fn header(model: Model<'_>) -> Value {
+    let mut header = counts(model, &RULES);
+    let missing = model.extras()["missing"].as_array().into_iter().flatten();
+    if let Some(spans) = header["spans"].as_array_mut() {
+        spans.extend(missing.map(
+            |why| json!({ "text": format!("  could not read {}", s(why)), "tone": "danger" }),
+        ));
+    }
+    header
 }
 
 pub(crate) fn render(view: &ViewContext) -> Value {
+    if on_phone(view) {
+        return mobile::render(view);
+    }
     let model = Model::of(view);
     let gui = view.surface == Surface::Gui;
     let detailed = detail_open(view);
@@ -261,21 +283,16 @@ pub(crate) fn render(view: &ViewContext) -> Value {
         TableOpts {
             align: gui.then_some("left"),
             columns: beside_detail(view, detailed, &["title", "open", "ready"]),
-            ..TableOpts::default()
+            // The colour of `due` and the column `ready` say it.
+            show_tags: Some(false),
+            tint: Some(false),
         },
     );
-    let mut header = counts(model, &RULES);
-    let missing = model.extras()["missing"].as_array().into_iter().flatten();
-    if let Some(spans) = header["spans"].as_array_mut() {
-        spans.extend(missing.map(
-            |why| json!({ "text": format!("  could not read {}", s(why)), "tone": "danger" }),
-        ));
-    }
     prune(page(Page {
-        header: Some(header),
+        header: Some(header(model)),
         main: block(Some(&title(model, model.query())), rows, None),
         detail: detailed.then(|| detail(view)),
-        actions: if gui { buttons(view) } else { None },
+        actions: if gui { toolbar(buttons(view)) } else { None },
         wizard: wizard(view),
         item_hints: (!gui).then(|| model.focused().is_some()),
         ..Page::default()

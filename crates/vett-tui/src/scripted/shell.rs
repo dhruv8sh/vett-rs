@@ -66,7 +66,7 @@ const SEND_KEYS: [&str; 3] = ["ctrl+enter", "ctrl+j", "alt+enter"];
 /// How long a success or information message stays.
 pub const NOTICE_TTL: Duration = Duration::from_secs(3);
 /// Two clicks on a row within this are a double click.
-const DOUBLE_CLICK: Duration = Duration::from_millis(400);
+pub(super) const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 /// How long an error stays.
 pub const ERROR_TTL: Duration = Duration::from_secs(10);
@@ -108,6 +108,8 @@ pub enum Mode {
         title: String,
         preview: Json,
     },
+    /// An agent session that would skip every permission check: y launches it.
+    LaunchConfirm(Box<vett_view::AgentLaunch>),
     /// A dry run's preview; any key closes.
     Preview {
         action: String,
@@ -124,6 +126,8 @@ struct Pending {
     tab: TabId,
     action: String,
     form: Option<String>,
+    /// What it says while it runs, if the form has its own text.
+    said: Option<String>,
     subject: String,
 }
 
@@ -160,6 +164,8 @@ pub struct ScriptedApp {
     mode: Mode,
     focus: Focus,
     groups: Vec<FocusGroupDto>,
+    /// What the end of the status line says.
+    standing: vett_view::Standing,
     components: Option<Components>,
     /// The component pressed last, and its page.
     component: Option<(TabId, String)>,
@@ -200,6 +206,7 @@ impl ScriptedApp {
             mode: Mode::Normal,
             focus: Focus::default(),
             groups: Vec::new(),
+            standing: vett_view::Standing::default(),
             components: None,
             component: None,
             projects: Vec::new(),
@@ -314,9 +321,7 @@ impl ScriptedApp {
         let (Some(c), Some(a)) = (&self.catalogue, &self.active) else {
             return Pages::default();
         };
-        let used = self.active_tab().map(|t| t.view.key_help());
-        let used = used.unwrap_or_default();
-        Pages::of(c, a, &Surface::Tui, &self.ui.global, &used)
+        Pages::of(c, a, &Surface::Tui, &self.ui.global)
     }
 
     /// The registered projects for the focus picker.
@@ -338,7 +343,7 @@ impl ScriptedApp {
             NOTICE_TTL
         };
         self.notice = Some(Notice {
-            text: text.into(),
+            text: vett_view::tilde(&text.into()).into_owned(),
             kind,
             until: Instant::now() + ttl,
         });
@@ -624,9 +629,7 @@ impl ScriptedApp {
                         outs
                     }
                     Ok(None) => match key {
-                        Some(key) if self.active.as_ref() == Some(&tab) => {
-                            self.shell_key(&key).await
-                        }
+                        Some(key) if self.active.as_ref() == Some(&tab) => self.shell_key(&key),
                         _ => Vec::new(),
                     },
                     Err(e) => {
@@ -665,6 +668,10 @@ impl ScriptedApp {
                 if changed {
                     self.apply_focus().await;
                 }
+                Vec::new()
+            }
+            ViewEvent::Standing(standing) => {
+                self.standing = standing;
                 Vec::new()
             }
             // Every event draws again.
@@ -731,7 +738,9 @@ impl ScriptedApp {
             .component
             .as_ref()
             .filter(|(at, id)| at == tab && key != "ctrl+c" && components.wants_keys(&tab.0, id));
-        let takes = tree.and_then(|t| t.component_for(key));
+        let takes = tree
+            .filter(|_| !self.ui.global.turns_pages(key))
+            .and_then(|t| t.component_for(key));
         let Some(id) = typed.map(|(_, id)| id.as_str()).or(takes) else {
             return false;
         };
@@ -876,11 +885,28 @@ impl ScriptedApp {
         }
     }
 
+    /// Hands `l` to the runtime; opening an agent takes a moment, so it is said.
+    fn launch(&mut self, l: vett_view::Launch) -> Out {
+        if matches!(l, vett_view::Launch::Agent(_)) {
+            self.say(NoticeKind::Info, "opening the agent…");
+        }
+        Out::Launch(l)
+    }
+
     /// How a [`Out::Launch`] went: the runtime's notice, or the error.
     pub fn launched(&mut self, result: Result<String, String>) {
         match result {
             Ok(t) => self.say(NoticeKind::Success, t),
             Err(e) => self.say(NoticeKind::Error, e),
+        }
+    }
+
+    /// How opening an agent session went; one that skips every permission check asks first.
+    pub fn agent_launched(&mut self, result: Result<String, vett_view::NotLaunched>) {
+        match result {
+            Err(vett_view::NotLaunched::AskBypass(l)) => self.mode = Mode::LaunchConfirm(l),
+            Err(vett_view::NotLaunched::Failed(e)) => self.launched(Err(e)),
+            Ok(t) => self.launched(Ok(t)),
         }
     }
 
@@ -918,6 +944,7 @@ impl ScriptedApp {
                             tab,
                             action,
                             form,
+                            said: None,
                             subject,
                         },
                     );
@@ -936,6 +963,15 @@ impl ScriptedApp {
                 } else {
                     self.say(NoticeKind::Info, format!("{title}: cancelled"));
                 }
+                return Vec::new();
+            }
+            Mode::LaunchConfirm(mut l) => {
+                self.mode = Mode::Normal;
+                if matches!(name.as_str(), "y" | "Y") {
+                    l.understood = true;
+                    return vec![self.launch(vett_view::Launch::Agent(*l))];
+                }
+                self.say(NoticeKind::Info, "launch: cancelled");
                 return Vec::new();
             }
             Mode::Preview { .. } | Mode::Help => {
@@ -996,20 +1032,61 @@ impl ScriptedApp {
     }
 
     async fn plain_key(&mut self, name: &str) -> Vec<Out> {
+        if self.ui.global.turns_pages(name) {
+            let (c, a) = (self.catalogue.as_ref(), self.active.as_ref());
+            let page = c
+                .zip(a)
+                .and_then(|(c, a)| vett_view::turn(c, a, &Surface::Tui, &self.ui.global, name));
+            return match page {
+                Some(page) => self.switch(&page).await,
+                None => Vec::new(),
+            };
+        }
         let Some(id) = self.active.clone() else {
-            return self.shell_key(name).await;
+            return self.shell_key(name);
         };
         let Some(tab) = self.tabs.get_mut(&id) else {
             return Vec::new();
         };
         tab.key_error = None;
         let before = (tab.view.cursor(), tab.view.state().clone());
-        match tab.view.key(name).await {
+        let answer = tab.view.key(name).await;
+        self.answered(&id, name, before, answer).await
+    }
+
+    /// A plain click on row `row`: shows or hides its details, where the page has such.
+    async fn open_row(&mut self, row: usize) -> Vec<Out> {
+        let Some(id) = self.active.clone() else {
+            return Vec::new();
+        };
+        let Some(tab) = self.tabs.get_mut(&id) else {
+            return Vec::new();
+        };
+        tab.ui.focus = None;
+        tab.key_error = None;
+        let before = (tab.view.cursor(), tab.view.state().clone());
+        let answer = tab.view.click(row).await.map(Some);
+        self.answered(&id, "", before, answer).await
+    }
+
+    /// Goes on with what the view of tab `id` said to key `name`; `before` are its cursor
+    /// and state from before.
+    async fn answered(
+        &mut self,
+        id: &TabId,
+        name: &str,
+        before: (Option<usize>, Json),
+        answer: Result<Option<Vec<Effect>>, ViewError>,
+    ) -> Vec<Out> {
+        let Some(tab) = self.tabs.get_mut(id) else {
+            return Vec::new();
+        };
+        match answer {
             Ok(Some(effects)) => {
                 let moved = effects.is_empty()
                     && tab.view.cursor() != before.0
                     && *tab.view.state() == before.1;
-                let out = self.effects(&id, effects).await;
+                let out = self.effects(id, effects).await;
                 if moved {
                     self.refresh_soon();
                 } else {
@@ -1017,7 +1094,7 @@ impl ScriptedApp {
                 }
                 out
             }
-            Ok(None) => self.shell_key(name).await,
+            Ok(None) => self.shell_key(name),
             Err(e) => {
                 tab.key_error = Some(e);
                 Vec::new()
@@ -1026,27 +1103,12 @@ impl ScriptedApp {
     }
 
     /// Keys no view and no built-in took.
-    async fn shell_key(&mut self, name: &str) -> Vec<Out> {
-        let bar: Vec<TabId> = self.bar().iter().map(|t| t.id.clone()).collect();
-        let slot = self.active_slot();
-        let at = slot.as_ref().and_then(|a| bar.iter().position(|b| b == a));
+    fn shell_key(&mut self, name: &str) -> Vec<Out> {
         let is = |keys: &[String]| keys.iter().any(|k| k == name);
         let global = &self.ui.global;
         if is(&global.quit) {
             self.quit = true;
             return vec![Out::Quit];
-        }
-        if !bar.is_empty() && (is(&global.next_tab) || is(&global.prev_tab)) {
-            let n = bar.len();
-            let i = match (at, is(&global.next_tab)) {
-                (None, _) => 0,
-                (Some(i), true) => (i + 1) % n,
-                (Some(i), false) => (i + n - 1) % n,
-            };
-            return self.switch(&bar[i].clone()).await;
-        }
-        if let Some(page) = self.pages().go(name, global).cloned() {
-            return self.switch(&page).await;
         }
         if is(&global.focus_projects) {
             let dialog = FocusDialog::new(&self.groups, &self.projects, &self.focus);
@@ -1113,7 +1175,11 @@ impl ScriptedApp {
         match (&self.mode, on) {
             // Any key answers or closes these; scrolling must not.
             (
-                Mode::Confirm { .. } | Mode::ViewConfirm { .. } | Mode::Preview { .. } | Mode::Help,
+                Mode::Confirm { .. }
+                | Mode::ViewConfirm { .. }
+                | Mode::LaunchConfirm(_)
+                | Mode::Preview { .. }
+                | Mode::Help,
                 _,
             ) => Vec::new(),
             (Mode::Normal | Mode::Query { .. }, Some(Click::Scroll { key, at, max })) => {
@@ -1184,7 +1250,7 @@ impl ScriptedApp {
             Click::Nothing | Click::Scroll { .. } | Click::Component { .. } => {}
             Click::Tab(id) => return self.switch(&id).await,
             Click::Key(k) => return self.plain_key(&k).await,
-            Click::Shell(k) => return self.shell_key(&k).await,
+            Click::Shell(k) => return self.shell_key(&k),
             Click::Dialog(k) => {
                 let code = match k.as_str() {
                     "enter" => KeyCode::Enter,
@@ -1213,10 +1279,16 @@ impl ScriptedApp {
                 let plain = ev.modifiers.is_empty();
                 let double = last.is_some_and(|(r, t)| r == i && now - t < DOUBLE_CLICK);
                 if plain && double {
-                    return self.plain_key("enter").await;
+                    let click = self.active_tab().and_then(|t| t.view.click_key());
+                    return match click {
+                        // The first click did it.
+                        Some("enter") => Vec::new(),
+                        _ => self.plain_key("enter").await,
+                    };
                 }
                 if plain {
                     self.clicked = Some((i, now));
+                    return self.open_row(i).await;
                 }
                 self.click_row(i, ev.modifiers).await;
             }
@@ -1375,7 +1447,7 @@ impl ScriptedApp {
         let mut out = Vec::new();
         for e in effects {
             match e {
-                Effect::Action { .. } => out.extend(self.send_action(tab, &e, None)),
+                Effect::Action { .. } => out.extend(self.send_action(tab, &e, None, None)),
                 Effect::OpenTab(t) => out.extend(self.switch(&TabId::from(t)).await),
                 Effect::Notify(t) => self.say(NoticeKind::Info, t),
                 Effect::Copy(t) => {
@@ -1406,7 +1478,7 @@ impl ScriptedApp {
                         out.push(Out::Send(ClientMsg::Refresh { tab: tab.clone() }));
                     }
                 }
-                Effect::Launch(l) => out.push(Out::Launch(l)),
+                Effect::Launch(l) => out.push(self.launch(l)),
                 // Already applied by the view.
                 Effect::Query(_) => {}
                 // `Effect` is non-exhaustive: a new effect this shell does not know yet is
@@ -1420,7 +1492,13 @@ impl ScriptedApp {
         out
     }
 
-    fn send_action(&mut self, tab: &TabId, e: &Effect, form: Option<String>) -> Option<Out> {
+    fn send_action(
+        &mut self,
+        tab: &TabId,
+        e: &Effect,
+        form: Option<String>,
+        said: Option<String>,
+    ) -> Option<Out> {
         let id = self.request_id();
         let req = e.to_request(id, tab)?;
         let subject = self
@@ -1434,6 +1512,7 @@ impl ScriptedApp {
                 tab: tab.clone(),
                 action: req.action.clone(),
                 form,
+                said,
                 subject,
             },
         );
@@ -1509,7 +1588,10 @@ impl ScriptedApp {
     fn busy_forms(&self, tab: &TabId) -> BTreeMap<String, String> {
         let of_tab = self.pending.values().filter(|p| p.tab == *tab);
         of_tab
-            .filter_map(|p| Some((p.form.clone()?, in_progress(&p.action))))
+            .filter_map(|p| {
+                let said = p.said.clone().unwrap_or_else(|| in_progress(&p.action));
+                Some((p.form.clone()?, said))
+            })
             .collect()
     }
 
@@ -1771,11 +1853,13 @@ impl ScriptedApp {
                 set(tab, form, &f.key, field_value(&Map::new(), f));
             }
         }
+        let values = tab.view.form_values(form);
+        let said = submit.progress.as_ref().and_then(|p| p.said(&values));
         let args = submit.args.clone().unwrap_or(Json::Null);
         match tab.view.form_submit(form, &submit.action, args) {
             Ok(e) => {
                 tab.ui.errors.remove(form);
-                self.send_action(id, &e, Some(form.to_owned()))
+                self.send_action(id, &e, Some(form.to_owned()), said)
                     .into_iter()
                     .collect()
             }
@@ -1814,6 +1898,13 @@ impl ScriptedApp {
             frame.render_widget(q, qline);
             drawn.hit(qline, Click::Query);
         }
+        let standing = self.standing_line();
+        let room = status
+            .width
+            .saturating_sub(u16::try_from(standing.width()).unwrap_or(u16::MAX));
+        let [status, right] =
+            Layout::horizontal([Constraint::Length(room), Constraint::Fill(1)]).areas(status);
+        frame.render_widget(standing, right);
         let line = self.status_line();
         mouse::keys(&line, status, Click::Shell, &mut drawn.hits);
         frame.render_widget(line, status);
@@ -1863,6 +1954,28 @@ impl ScriptedApp {
                     preview_lines(preview),
                     answers(title),
                     Style::new().yellow(),
+                    &mut drawn,
+                );
+            }
+            Mode::LaunchConfirm(l) => {
+                drawn.hit(area, Click::Nothing);
+                let label = "Launch without asking";
+                dialog(
+                    frame,
+                    &format!(" {label}? "),
+                    [
+                        vett_view::BYPASS_WARNING.to_owned(),
+                        format!("in {}", vett_view::tilde(&l.path)),
+                    ]
+                    .iter()
+                    .flat_map(|t| {
+                        let width = usize::from(dialog_width(area).saturating_sub(4));
+                        render::wrap2(t, width)
+                    })
+                    .map(Line::from)
+                    .collect(),
+                    answers(label),
+                    Style::new().red(),
                     &mut drawn,
                 );
             }
@@ -1979,12 +2092,8 @@ impl ScriptedApp {
         let first = |k: &[String]| self.reachable(k);
         let mut out = vec![
             (
-                [first(&g.next_tab), first(&g.prev_tab)].join("/"),
-                "next / previous tab",
-            ),
-            (
-                self.pages().keys.unwrap_or_default(),
-                "previous / next page of the tab",
+                g.page_pair().unwrap_or_default(),
+                "previous / next page, then tab",
             ),
             ("ctrl+1-9 (or alt+)".into(), "go to tab"),
             (
@@ -2184,6 +2293,25 @@ impl ScriptedApp {
         Some(Line::from(spans))
     }
 
+    /// At the end of the status line: a newer vett or a pending restart, and a cup while the
+    /// machine is kept awake.
+    fn standing_line(&self) -> Line<'static> {
+        let mut spans = Vec::new();
+        if let Some((label, _)) = self.standing.version() {
+            let mark = if self.standing.restarts { "⟳" } else { "↑" };
+            let how = if self.standing.restarts {
+                ""
+            } else {
+                " (`vett update`)"
+            };
+            spans.push(Span::from(format!("  {mark} {label}{how}")).magenta());
+        }
+        if self.standing.awake.is_some() {
+            spans.push(Span::from("  ☕").yellow());
+        }
+        Line::from(spans)
+    }
+
     fn status_line(&self) -> Line<'static> {
         let notice = self.notice.as_ref().map(|n| {
             let s = Span::from(n.text.clone());
@@ -2193,7 +2321,8 @@ impl ScriptedApp {
                 NoticeKind::Error => s.red(),
             }
         });
-        let actions = self.pending.values().map(|p| p.action.as_str());
+        let sent = self.pending.values();
+        let actions = sent.map(|p| (p.action.as_str(), p.said.as_deref()));
         let progress = self.running.text(actions).map(|t| Span::from(t).yellow());
         match (notice, progress) {
             (None, None) => {}
@@ -2207,7 +2336,7 @@ impl ScriptedApp {
         let g = &self.ui.global;
         let first = |k: &[String]| self.reachable(k);
         for (k, h) in [
-            (first(&g.next_tab), "next tab"),
+            (g.page_pair().unwrap_or_default(), "page"),
             ("ctrl+1-9".to_owned(), "tab"),
             (first(&g.focus_projects), "focus"),
             (first(&g.diagnostics), "diagnostics"),
@@ -2329,28 +2458,25 @@ fn page_labels(pages: &Pages, counts: &[Option<usize>], room: usize) -> PageLabe
     let names = |pad: usize, rows: bool, keep: Option<usize>| -> Vec<String> {
         let each = pages.pages.iter().zip(counts).enumerate();
         each.map(|(i, ((_, name), count))| {
-            // Only where the digit goes there.
-            let number = (pages.digits && i < 9).then(|| (i + 1).to_string());
             let name = match keep {
-                Some(0) if i != pages.shown && number.is_some() => None,
                 Some(n) if i != pages.shown && name.chars().count() > n => {
                     let head: String = name.chars().take(n.max(1)).collect();
-                    Some(format!("{}…", head.trim_end()))
+                    format!("{}…", head.trim_end())
                 }
-                _ => Some(name.clone()),
+                _ => name.clone(),
             };
             let rows = count.filter(|_| rows).map(|n| format!("({n})"));
-            let label: Vec<String> = [number, name, rows].into_iter().flatten().collect();
+            let label: Vec<String> = [Some(name), rows].into_iter().flatten().collect();
             format!("{0}{1}{0}", " ".repeat(pad), label.join(" "))
         })
         .collect()
     };
     let cells = |labels: &[String]| labels.iter().map(|l| width(l) + 1).sum::<usize>();
     let keys = pages.keys.clone().unwrap_or_default();
-    let words = match (keys.is_empty(), pages.digits) {
-        (true, _) => String::new(),
-        (_, true) => format!("{keys} or 1-{}  switch page", pages.pages.len().min(9)),
-        (_, false) => format!("{keys}  switch page"),
+    let words = if keys.is_empty() {
+        String::new()
+    } else {
+        format!("{keys}  switch page")
     };
     let longest = pages.pages.iter().map(|(_, n)| n.chars().count()).max();
     let mut looks = vec![(PAGE_PAD, true, None, &words), (1, true, None, &keys)];
@@ -2551,7 +2677,7 @@ fn subject(rows: &[&Row], ids: &[RowId]) -> String {
             .iter()
             .find(|r| &r.id == id)
             .and_then(|r| {
-                ["slug", "title", "name", "command", "path", "project"]
+                ["title", "name", "slug", "command", "path", "project"]
                     .iter()
                     .find_map(|k| match r.cells.get(*k) {
                         Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),

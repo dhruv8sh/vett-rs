@@ -17,10 +17,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value as Json, json};
 use tokio::sync::broadcast;
-use vett_engine::{CallOpts, Effect, ErrKind, Initiator, Journal, Mode, PrimError};
+use vett_engine::{CallOpts, Effect, ErrKind, Initiator, Journal, Mode, PrimError, Reach};
 use vett_protocol::{
     ActionOutcome, ActionRequest, ActionResponse, Catalogue, Confirm, ConfirmToken, Diagnostic,
-    ModelDelta, ModelError, ModelSnapshot, Row, RowId, Severity, TabId,
+    ModelDelta, ModelError, ModelSnapshot, Row, RowId, Severity, Surface, TabId,
 };
 
 use crate::code::{TabCode, TabDecl};
@@ -94,11 +94,83 @@ fn dry(trace: Option<u64>) -> CallOpts {
         initiator: Initiator::Unattended,
         mode: Mode::DryRun,
         trace,
+        reach: Reach::Everything,
     }
+}
+
+/// One action to run, or to preview.
+struct Run<'a> {
+    slot: &'a Slot,
+    action: &'a str,
+    rows: &'a [Row],
+    args: &'a Json,
+    reach: Reach,
+}
+
+impl Run<'_> {
+    async fn call(&self, opts: CallOpts) -> Result<Json, PrimError> {
+        let ctx = json!({
+            "tab": self.slot.tab.id.0,
+            "rows": self.rows.iter().map(rows::row_json).collect::<Vec<_>>(),
+            "args": self.args,
+            "dry_run": opts.mode == Mode::DryRun,
+        });
+        self.slot.code.action(self.action, ctx, opts).await
+    }
+}
+
+/// An action changes something, and a package may do that by its own means (a file it
+/// keeps), so who may only read never gets as far as the package.
+fn may_act(reach: Reach) -> Result<(), PrimError> {
+    if reach > Reach::Read {
+        return Ok(());
+    }
+    Err(PrimError::new(
+        ErrKind::Denied,
+        "this device may only read; pair it with `vett device pair --write` to act",
+    ))
 }
 
 fn not_found(what: String) -> PrimError {
     PrimError::new(ErrKind::NotFound, what)
+}
+
+/// A sub-tab of a tab that did not load (or of a sub-tab) shows on its own, on a phone too.
+fn adopt_orphans(slots: &mut BTreeMap<TabId, Arc<Slot>>, diagnostics: &mut Vec<Diagnostic>) {
+    let parent = |spec: &TabSpec, phone: bool| match (&spec.mobile, phone) {
+        (Some(place), true) => place.parent.clone(),
+        (None, true) => None,
+        (_, false) => spec.parent.clone(),
+    };
+    for phone in [false, true] {
+        let ids: Vec<TabId> = slots.keys().cloned().collect();
+        for id in ids {
+            let Some(p) = parent(&slots[&id].tab.spec, phone) else {
+                continue;
+            };
+            let ok = slots.get(&TabId::from(p.as_str())).is_some_and(|s| {
+                (!phone || s.tab.spec.mobile.is_some()) && parent(&s.tab.spec, phone).is_none()
+            });
+            if ok {
+                continue;
+            }
+            let place = if phone { " on a phone" } else { "" };
+            diagnostics.push(diag(
+                Some(&slots[&id].tab.package),
+                format!(
+                    "tab `{id}`: parent `{p}` is not a loaded top-level tab{place}; showing it on its own"
+                ),
+                Severity::Warning,
+            ));
+            if let Some(slot) = slots.get_mut(&id).and_then(Arc::get_mut) {
+                let spec = &mut slot.tab.spec;
+                match (&mut spec.mobile, phone) {
+                    (Some(place), true) => place.parent = None,
+                    _ => spec.parent = None,
+                }
+            }
+        }
+    }
 }
 
 impl Models {
@@ -184,26 +256,7 @@ impl Models {
                 })),
             }
         }
-        // A sub-tab of a tab that did not load (or of a sub-tab) shows on its own.
-        let ids: Vec<TabId> = slots.keys().cloned().collect();
-        for id in ids {
-            let parent = slots[&id].tab.spec.parent.clone();
-            if let Some(p) = parent {
-                let ok = slots
-                    .get(&TabId::from(p.as_str()))
-                    .is_some_and(|s| s.tab.spec.parent.is_none());
-                if !ok {
-                    diagnostics.push(diag(
-                        Some(&slots[&id].tab.package),
-                        format!("tab `{id}`: parent `{p}` is not a loaded top-level tab; showing it on its own"),
-                        Severity::Warning,
-                    ));
-                    if let Some(slot) = slots.get_mut(&id).and_then(Arc::get_mut) {
-                        slot.tab.spec.parent = None;
-                    }
-                }
-            }
-        }
+        adopt_orphans(&mut slots, &mut diagnostics);
         Models {
             journal,
             slots,
@@ -220,6 +273,7 @@ impl Models {
     #[must_use]
     pub fn continuing(mut self, old: &Models) -> Models {
         self.pending = old.pending.clone();
+        self.rev = AtomicU64::new(old.rev.load(Ordering::Relaxed) + 1);
         for (id, slot) in &self.slots {
             let Some(was) = old.slots.get(id) else {
                 continue;
@@ -244,11 +298,26 @@ impl Models {
         &self.diagnostics
     }
 
+    /// The tabs of the terminal and the desktop.
     pub fn catalogue(&self) -> Catalogue {
+        self.catalogue_for(&Surface::Tui)
+    }
+
+    /// The tabs `surface` has: a phone's are arranged by `mobile.ron`.
+    pub fn catalogue_for(&self, surface: &Surface) -> Catalogue {
         Catalogue {
-            tabs: self.slots.values().map(|s| s.tab.info()).collect(),
+            tabs: self
+                .slots
+                .values()
+                .filter_map(|s| s.tab.info_for(surface))
+                .collect(),
             rev: self.rev.load(Ordering::Relaxed),
         }
+    }
+
+    /// Every loaded tab, whichever surface has it.
+    pub fn ids(&self) -> Vec<TabId> {
+        self.slots.keys().cloned().collect()
     }
 
     pub fn tab(&self, id: &TabId) -> Option<&Tab> {
@@ -431,27 +500,16 @@ impl Models {
             .collect()
     }
 
-    async fn run(
-        slot: &Slot,
-        action: &str,
-        rows: &[Row],
-        args: &Json,
-        opts: CallOpts,
-    ) -> Result<Json, PrimError> {
-        let ctx = json!({
-            "tab": slot.tab.id.0,
-            "rows": rows.iter().map(rows::row_json).collect::<Vec<_>>(),
-            "args": args,
-            "dry_run": opts.mode == Mode::DryRun,
-        });
-        slot.code.action(action, ctx, opts).await
-    }
-
     /// Runs an action a person asked for: a preview when `dry_run`, a confirmation request
     /// when its dry run is destructive, else the live run.
     pub async fn action(&self, req: ActionRequest) -> ActionResponse {
+        self.action_within(req, Reach::Everything).await
+    }
+
+    /// [`Self::action`] for somebody who may do no more than `reach`.
+    pub async fn action_within(&self, req: ActionRequest, reach: Reach) -> ActionResponse {
         let outcome = self
-            .action_outcome(&req)
+            .action_outcome(&req, reach)
             .await
             .unwrap_or_else(|error| ActionOutcome::Failed { error });
         ActionResponse {
@@ -460,7 +518,12 @@ impl Models {
         }
     }
 
-    async fn action_outcome(&self, req: &ActionRequest) -> Result<ActionOutcome, PrimError> {
+    async fn action_outcome(
+        &self,
+        req: &ActionRequest,
+        reach: Reach,
+    ) -> Result<ActionOutcome, PrimError> {
+        may_act(reach)?;
         let slot = self.slot(&req.tab)?.clone();
         let spec = slot.tab.spec.actions.get(&req.action).ok_or_else(|| {
             not_found(format!(
@@ -474,7 +537,14 @@ impl Models {
             ))
         })?;
         let rows = Self::selection(&slot, spec.rows, &req.rows)?;
-        let (preview, destructive) = self.preview(&slot, &req.action, &rows, &req.args).await?;
+        let run = Run {
+            slot: &slot,
+            action: &req.action,
+            rows: &rows,
+            args: &req.args,
+            reach,
+        };
+        let (preview, destructive) = self.preview(&run).await?;
         if req.dry_run {
             return Ok(ActionOutcome::Preview { preview });
         }
@@ -509,24 +579,19 @@ impl Models {
                 token: ConfirmToken(token),
             });
         }
-        self.live(&slot, &req.action, &rows, &req.args).await
+        self.live(&run).await
     }
 
     /// What an action would do, and whether some of it is destructive.
-    async fn preview(
-        &self,
-        slot: &Slot,
-        action: &str,
-        rows: &[Row],
-        args: &Json,
-    ) -> Result<(Json, bool), PrimError> {
+    async fn preview(&self, run: &Run<'_>) -> Result<(Json, bool), PrimError> {
         let trace = self.journal.new_trace();
         let opts = CallOpts {
             initiator: Initiator::Person,
             mode: Mode::DryRun,
             trace: Some(trace),
+            reach: run.reach,
         };
-        let result = Self::run(slot, action, rows, args, opts).await?;
+        let result = run.call(opts).await?;
         let effects = self.journal.for_trace(trace);
         let preview = json!({
             "result": result,
@@ -538,19 +603,15 @@ impl Models {
         Ok((preview, destructive))
     }
 
-    async fn live(
-        &self,
-        slot: &Slot,
-        action: &str,
-        rows: &[Row],
-        args: &Json,
-    ) -> Result<ActionOutcome, PrimError> {
+    async fn live(&self, run: &Run<'_>) -> Result<ActionOutcome, PrimError> {
         let opts = CallOpts {
             initiator: Initiator::Person,
             mode: Mode::Live,
             trace: None,
+            reach: run.reach,
         };
-        let result = Self::run(slot, action, rows, args, opts).await?;
+        let slot = run.slot;
+        let result = run.call(opts).await?;
         // The action likely changed what the tab shows. Its result stands even if this fails.
         if let Err(e) = self.refresh(&slot.tab.id).await {
             tracing::warn!(tab = %slot.tab.id, error = %e.message, "refresh after action failed");
@@ -560,14 +621,20 @@ impl Models {
 
     /// Runs a confirmed action live. The token is used up whatever happens.
     pub async fn confirm(&self, c: Confirm) -> ActionResponse {
+        self.confirm_within(c, Reach::Everything).await
+    }
+
+    /// [`Self::confirm`] for somebody who may do no more than `reach`.
+    pub async fn confirm_within(&self, c: Confirm, reach: Reach) -> ActionResponse {
         let outcome = self
-            .confirm_outcome(&c)
+            .confirm_outcome(&c, reach)
             .await
             .unwrap_or_else(|error| ActionOutcome::Failed { error });
         ActionResponse { id: c.id, outcome }
     }
 
-    async fn confirm_outcome(&self, c: &Confirm) -> Result<ActionOutcome, PrimError> {
+    async fn confirm_outcome(&self, c: &Confirm, reach: Reach) -> Result<ActionOutcome, PrimError> {
+        may_act(reach)?;
         let p = lock(&self.pending)
             .remove(&c.token.0)
             .ok_or_else(|| not_found("unknown or already used confirmation".to_owned()))?;
@@ -587,16 +654,22 @@ impl Models {
                 ));
             }
         }
+        let run = Run {
+            slot: &slot,
+            action: &p.action,
+            rows: &p.rows,
+            args: &p.args,
+            reach,
+        };
         // The packages loaded again since: it must still do what the person agreed to.
         if !std::ptr::eq(p.slot.as_ptr(), Arc::as_ptr(&slot))
-            && (p.package != slot.tab.package
-                || self.preview(&slot, &p.action, &p.rows, &p.args).await?.0 != p.preview)
+            && (p.package != slot.tab.package || self.preview(&run).await?.0 != p.preview)
         {
             return Err(PrimError::new(
                 ErrKind::Conflict,
                 "the package changed since the preview; run the action again to see the new preview",
             ));
         }
-        self.live(&slot, &p.action, &p.rows, &p.args).await
+        self.live(&run).await
     }
 }
